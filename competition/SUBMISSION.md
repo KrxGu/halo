@@ -15,14 +15,16 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-Text-mode tokenization is now a batched map through the fast tokenizer's Rust `encode_batch_fast`, instead of one Python tokenizer call per document. `resolve_text_ids_encoder` (`halo/model_loading/tokenizer_backend.py`) picks the encoder, `build_text_batch_processor` (`halo/data/pipeline/text_rows.py`) builds the batch map, and `_tokenize_text` (`halo/data/preprocessed/tokenization.py`) uses it. Empty documents are dropped inside the same map, so there is no second filter pass over the dataset. The cost of the Python-to-Rust call per document goes away. A test (`tests/cpu/data/test_text_batch_tokenization.py`) pins the batch output to the per-document encoder.
+Text-mode tokenization is a batched map: one call per batch through the fast tokenizer's Rust `encode_batch_fast`, or, behind an exact-id probe, through gigatoken (`resolve_text_ids_encoder` in `halo/model_loading/tokenizer_backend.py`). The probe compares ids with the HF tokenizer on test texts and falls back to HF on any mismatch or error. Empty documents are dropped inside the same map (`build_text_batch_processor`, `halo/data/pipeline/text_rows.py`), so there is no second filter pass.
+
+Two changes cut the fixed costs around the map. Under the fork start method, `_PickledOnceCallable` (`halo/data/pipeline/coordinated_map.py`) registers the callable before the pool forks and tasks carry its sha256 digest, so no worker unpickles an 11 MB tokenizer or rebuilds the gigatoken encoder; other start methods send the bytes as before. The text batch is returned as Arrow `list<int64>` columns built from one flat values array and offsets, so the writer casts no Python lists. Tests: `tests/cpu/data/test_text_batch_tokenization.py`, `tests/cpu/data/test_fork_inherited_map_callable.py`.
 
 ## Result
 
-Row `inkling2-small-tokenization-cpu16` (CPU only, 16 pinned CPUs, Modal), base 6fe2d75d vs this branch in one job, 5 interleaved repeats per side, 1 warm-up launch each:
+Both reference rows (CPU only, 16 pinned CPUs, Modal), base db5cca3f2 vs this branch (bc697720) in one job each, 5 interleaved repeats per side, 1 warm-up launch each, checks ok on every repeat (inputs, batch_digests, cold_launches, whole_launch):
 
-- Tokenization: 3,518,508.1 to 5,842,094.4 text-tokens/s, 1.660x, noise margin 6.05%, checks ok (inputs, batch_digests, cold_launches).
-- Data-processing row (not the submitted category): 2,828.7 to 3,727.6 rows/s, 1.318x, noise margin 7.05%, checks ok. Held in `notes` and `artifacts`.
+- Tokenization (submitted category): 3,323,020.7 to 11,951,298.2 text-tokens/s, 3.597x, noise margin 21.24%.
+- Data-processing row (not the submitted category): 2,527.4 to 6,837.6 rows/s, 2.705x, noise margin 14.06%. Held in `notes` and `artifacts`.
 
 Logs and `result.json` are under `competition/artifacts/text-tokenize-batch/`.
 
@@ -36,11 +38,11 @@ CPU only, no GPU. Runs on 16 CPUs. Minutes and hardware: TODO (not yet measured 
 
 ## What it builds on
 
-Nothing.
+gigatoken 0.9.0 (MIT, github.com/marcelroed/gigatoken) for the encoding itself. The probe with HF fallback, the batch map, the fork-inherited callable, the Arrow columns and the measurements are ours.
 
 ## Limits
 
-Text mode only; chat-formatted rows are unchanged. Needs a fast tokenizer with `encode_batch_fast`. Not measured on a GPU row. Trajectories: TODO (humans).
+Text mode only; chat-formatted rows are unchanged. Needs a fast tokenizer with `encode_batch_fast`, and gigatoken (optional extra) in the image, else it runs on HF. Not measured on a GPU row. Trajectories: TODO (humans).
 
 ## Acknowledgment
 
