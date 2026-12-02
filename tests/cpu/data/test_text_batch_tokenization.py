@@ -177,12 +177,18 @@ def _reversed_tokenizer(tokenizer):
 @pytest.mark.parametrize("fallback", [False, True], ids=["fast_encoder", "per_text_fallback"])
 @pytest.mark.parametrize("truncate", [True, False])
 @pytest.mark.parametrize("add_eos", [True, False])
-@pytest.mark.parametrize("texts", [[*_texts(40), "", None, 7, "x" * 300], ["", None], []], ids=["mixed", "all_empty", "none"])
+@pytest.mark.parametrize(
+    "texts", [[*_texts(40), "", None, 7, "x" * 300], ["", None], []], ids=["mixed", "all_empty", "none"]
+)
 def test_text_batch_processor_matches_the_list_path(tokenizer, fallback, truncate, add_eos, texts):
     """The Arrow batch holds the list path's ids, mask and row order, as ``list<int64>`` columns, even when empty."""
     tokenizer = _reversed_tokenizer(tokenizer) if fallback else tokenizer
     process = build_text_batch_processor(
-        resolve_text_ids_encoder(tokenizer), tokenizer.eos_token_id, max_length=16, append_eos=add_eos, truncate=truncate
+        resolve_text_ids_encoder(tokenizer),
+        tokenizer.eos_token_id,
+        max_length=16,
+        append_eos=add_eos,
+        truncate=truncate,
     )
     table = process({"text": texts})
     cap = (15 if add_eos else 16) if truncate else None
