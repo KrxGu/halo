@@ -26,10 +26,10 @@
   15
  ],
  "warm_up": "run",
- "base_commit": "6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2",
- "head_commit": "c0e3bb974586b28ada425feeb3a8d94bfdd9455d",
+ "base_commit": "db5cca3f2f529557a50dc9c76d116469dfbbdb32",
+ "head_commit": "dc251f0130ec3b56c04d8fc211b1edc15995806e",
  "head": {
-  "commit": "c0e3bb974586b28ada425feeb3a8d94bfdd9455d",
+  "commit": "dc251f0130ec3b56c04d8fc211b1edc15995806e",
   "modified": true,
   "changes_sha256": "624875dfcdc35eaa073b2d00e45b96daf2d1da33490312df5ce151cd9b8e906e"
  },
@@ -41,8 +41,8 @@
    "base": "334a061279052b0dcccd49f5812c45c4071773c7648d0c2396c847d108c415ec"
   },
   "scripts/benchmarks/reference/compare.py": {
-   "head": "5027b409b069a992984933ce7a6ea21fd4343eafbd4ad1b89f62de4a831c3d55",
-   "base": "5027b409b069a992984933ce7a6ea21fd4343eafbd4ad1b89f62de4a831c3d55"
+   "head": "efa3e05b0ca11f247a03fbe4b2fd40e36817fe54b2347093ef78a568c124f1d2",
+   "base": "efa3e05b0ca11f247a03fbe4b2fd40e36817fe54b2347093ef78a568c124f1d2"
   },
   "scripts/benchmarks/reference/configs/gemma4-26b-a4b-dpo-lora-ep8.yaml": {
    "head": "ae516465079fa62e1abc12b6e299258bbd7ea8e400dc15e2680281ad45312931",
@@ -252,33 +252,37 @@
    "head": "6612ccef1a3e1f726aaf0b6d9534cae97c51023ac8757ce21a0f581508c74ef8",
    "base": "6612ccef1a3e1f726aaf0b6d9534cae97c51023ac8757ce21a0f581508c74ef8"
   },
+  "scripts/benchmarks/reference/host.py": {
+   "head": "5f574446dd8618078d6085160a1425649212ef2df420024234b5b930e5bd33a5",
+   "base": "5f574446dd8618078d6085160a1425649212ef2df420024234b5b930e5bd33a5"
+  },
   "scripts/benchmarks/reference/judging.py": {
-   "head": "e90a233b85e6bbc0609a65a9abe54cd31af876748c5a06cc413ecd625664c3f6",
-   "base": "e90a233b85e6bbc0609a65a9abe54cd31af876748c5a06cc413ecd625664c3f6"
+   "head": "37f3181cfbd2abbc6168be30afe6be374cdb2a24ab9167dcf576d33b9b0ddabc",
+   "base": "37f3181cfbd2abbc6168be30afe6be374cdb2a24ab9167dcf576d33b9b0ddabc"
   },
   "scripts/benchmarks/reference/labelled_data.py": {
    "head": "5f805ca7d197b885c8a89590a7e0ab9441c137e8d6f9771527d6178c18db50bc",
    "base": "5f805ca7d197b885c8a89590a7e0ab9441c137e8d6f9771527d6178c18db50bc"
   },
   "scripts/benchmarks/reference/launching.py": {
-   "head": "bb11707d42c0f649c949770e672a11a13c49eabcd9474ed20f01b73a8fcb10d6",
-   "base": "bb11707d42c0f649c949770e672a11a13c49eabcd9474ed20f01b73a8fcb10d6"
+   "head": "c785ce19cb84d6ff03142c3f34a06107cf204883d5682f9ad1bf3f40f166bd77",
+   "base": "c785ce19cb84d6ff03142c3f34a06107cf204883d5682f9ad1bf3f40f166bd77"
   },
   "scripts/benchmarks/reference/preference_data.py": {
    "head": "c7ba841ee4e64ef36878e51173814565fc6e4b5efada06509e70ab75fbfa29e8",
    "base": "c7ba841ee4e64ef36878e51173814565fc6e4b5efada06509e70ab75fbfa29e8"
   },
   "scripts/benchmarks/reference/preparation.py": {
-   "head": "12699b579429a0baa1cc533688b323926955c7cbcc0d9ea642779b7588d70ec3",
-   "base": "12699b579429a0baa1cc533688b323926955c7cbcc0d9ea642779b7588d70ec3"
+   "head": "f03686383a126ed11047d0a58cc8a1d90835c44418d3e6009f99c3d7df9ea07d",
+   "base": "f03686383a126ed11047d0a58cc8a1d90835c44418d3e6009f99c3d7df9ea07d"
   },
   "scripts/benchmarks/reference/provenance.py": {
-   "head": "61b7edefba0f3ab1d2842d4acd920de0efd305874227338132e54e14e812e267",
-   "base": "61b7edefba0f3ab1d2842d4acd920de0efd305874227338132e54e14e812e267"
+   "head": "6c7d9bda014662c94b3d5c37665bea29c9c1894a8a226fe3866773cb6a84aed6",
+   "base": "6c7d9bda014662c94b3d5c37665bea29c9c1894a8a226fe3866773cb6a84aed6"
   },
   "scripts/benchmarks/reference/recording.py": {
-   "head": "16f0219325679e378c1dd8e7b9c495f4e874fce2b499f6d552c6ff5c43579ec8",
-   "base": "16f0219325679e378c1dd8e7b9c495f4e874fce2b499f6d552c6ff5c43579ec8"
+   "head": "da224509c6dd0096b8dc833ed6f301726652babf03cb8a7d6709c4d34ee959db",
+   "base": "da224509c6dd0096b8dc833ed6f301726652babf03cb8a7d6709c4d34ee959db"
   },
   "scripts/benchmarks/reference/rl_metrics.py": {
    "head": "42f6de184b6e1bc6ca88806fdbfbe95035e30c7a191ad3b22b329425c3470f65",
@@ -289,12 +293,12 @@
    "base": "94ac934bc24f882aed3ab40bf56e43b8715d9045ec13da1824cb1867c8875a47"
   },
   "scripts/benchmarks/reference/rows.py": {
-   "head": "d429456c7ed53a8b842d48934e106ac2d7d93f1f21c7fa10111bcd3937bdd46f",
-   "base": "d429456c7ed53a8b842d48934e106ac2d7d93f1f21c7fa10111bcd3937bdd46f"
+   "head": "d04fbde7f6a55e7356676b4d004265532c6cf7c916ae74d4a588922e6e7f9d5a",
+   "base": "d04fbde7f6a55e7356676b4d004265532c6cf7c916ae74d4a588922e6e7f9d5a"
   },
   "scripts/benchmarks/reference/rows.yaml": {
-   "head": "717c5f2eb60d0e4e07d10758b27df0d13753ee0403b36c2731af42cc3c853c91",
-   "base": "717c5f2eb60d0e4e07d10758b27df0d13753ee0403b36c2731af42cc3c853c91"
+   "head": "dc9b1b2ffb49ab14c8ce13560b874b531c0f62e52acbe5ca483ca8750760e211",
+   "base": "dc9b1b2ffb49ab14c8ce13560b874b531c0f62e52acbe5ca483ca8750760e211"
   },
   "tests/common/equivalence/revisions.py": {
    "head": "34a84b78f94219ccbb5ab2322cba199fb55440cf31d5eed713fb4a019c9def56",
@@ -303,6 +307,30 @@
   "tests/common/ports.py": {
    "head": "d16162ddf249b2407162d50b7ef5f47e7e6e5f07b422445e16ef374e32973507",
    "base": "d16162ddf249b2407162d50b7ef5f47e7e6e5f07b422445e16ef374e32973507"
+  },
+  "tests/common/repo.py": {
+   "head": "444633217890b095c15027d00621efbdbe227df17014c983c444a9f12e13f608",
+   "base": "444633217890b095c15027d00621efbdbe227df17014c983c444a9f12e13f608"
+  },
+  "scripts/__init__.py": {
+   "head": null,
+   "base": null
+  },
+  "scripts/benchmarks/__init__.py": {
+   "head": null,
+   "base": null
+  },
+  "tests/__init__.py": {
+   "head": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+   "base": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+  },
+  "tests/common/__init__.py": {
+   "head": "ccc187b4d731f3e83a2a68657efa90df4c737a9022473171892bed340b53cc17",
+   "base": "ccc187b4d731f3e83a2a68657efa90df4c737a9022473171892bed340b53cc17"
+  },
+  "tests/common/equivalence/__init__.py": {
+   "head": "a8abd0f0c4cee2b1019dbc9d2e1fd59e70776412d577852043d578b8551f125d",
+   "base": "a8abd0f0c4cee2b1019dbc9d2e1fd59e70776412d577852043d578b8551f125d"
   }
  },
  "kit_modified": false,
@@ -340,101 +368,115 @@
    "fit_problems": [],
    "base_fits": true,
    "head_fits": true,
-   "base_rate": 2828.694274722788,
+   "base_rate": 3032.0487553439857,
    "base_repeats": [
-    2771.080998697592,
-    2828.694274722788,
-    2565.747273893521,
-    2828.8543140028287,
-    2932.8093380649325
+    3091.381229133177,
+    3020.235578375113,
+    3011.4132562411537,
+    3076.6390794695876,
+    3032.0487553439857
    ],
-   "base_launch_seconds": 59.9,
+   "base_launch_seconds": 59.0,
+   "base_cpu_share": 0.6618772929868711,
+   "base_cgroup_cpu_share": null,
    "base_launches": [
     {
-     "input_rows_per_second": 2771.080998697592,
-     "total_s": 36.087,
-     "cpu_seconds": 390.76,
-     "launch_seconds": 63.8,
-     "dir": "/mnt/halo/ref-jarett-data-processing/results/inkling2-small-data-processing-cpu16/sample/base-1"
+     "input_rows_per_second": 3091.381229133177,
+     "total_s": 32.348,
+     "cpu_seconds": 349.18,
+     "launch_seconds": 61.5,
+     "cgroup_cpu_seconds": null,
+     "dir": "/mnt/halo/ref-trinket-8/results/inkling2-small-data-processing-cpu16/sample/base-1"
     },
     {
-     "input_rows_per_second": 2828.694274722788,
-     "total_s": 35.352,
-     "cpu_seconds": 359.79,
-     "launch_seconds": 59.4,
-     "dir": "/mnt/halo/ref-jarett-data-processing/results/inkling2-small-data-processing-cpu16/sample/base-2"
+     "input_rows_per_second": 3020.235578375113,
+     "total_s": 33.11,
+     "cpu_seconds": 346.26,
+     "launch_seconds": 58.8,
+     "cgroup_cpu_seconds": null,
+     "dir": "/mnt/halo/ref-trinket-8/results/inkling2-small-data-processing-cpu16/sample/base-2"
     },
     {
-     "input_rows_per_second": 2565.747273893521,
-     "total_s": 38.975,
-     "cpu_seconds": 371.56,
-     "launch_seconds": 64.4,
-     "dir": "/mnt/halo/ref-jarett-data-processing/results/inkling2-small-data-processing-cpu16/sample/base-3"
+     "input_rows_per_second": 3011.4132562411537,
+     "total_s": 33.207,
+     "cpu_seconds": 354.41,
+     "launch_seconds": 62.5,
+     "cgroup_cpu_seconds": null,
+     "dir": "/mnt/halo/ref-trinket-8/results/inkling2-small-data-processing-cpu16/sample/base-3"
     },
     {
-     "input_rows_per_second": 2828.8543140028287,
-     "total_s": 35.35,
-     "cpu_seconds": 374.19,
-     "launch_seconds": 59.9,
-     "dir": "/mnt/halo/ref-jarett-data-processing/results/inkling2-small-data-processing-cpu16/sample/base-4"
+     "input_rows_per_second": 3076.6390794695876,
+     "total_s": 32.503,
+     "cpu_seconds": 343.26,
+     "launch_seconds": 56.8,
+     "cgroup_cpu_seconds": null,
+     "dir": "/mnt/halo/ref-trinket-8/results/inkling2-small-data-processing-cpu16/sample/base-4"
     },
     {
-     "input_rows_per_second": 2932.8093380649325,
-     "total_s": 34.097,
-     "cpu_seconds": 346.25,
-     "launch_seconds": 58.3,
-     "dir": "/mnt/halo/ref-jarett-data-processing/results/inkling2-small-data-processing-cpu16/sample/base-5"
+     "input_rows_per_second": 3032.0487553439857,
+     "total_s": 32.981,
+     "cpu_seconds": 349.27,
+     "launch_seconds": 59.0,
+     "cgroup_cpu_seconds": null,
+     "dir": "/mnt/halo/ref-trinket-8/results/inkling2-small-data-processing-cpu16/sample/base-5"
     }
    ],
-   "head_rate": 3727.5878778842207,
+   "head_rate": 7317.430118542367,
    "head_repeats": [
-    3727.5878778842207,
-    3853.564547206166,
-    3700.277520814061,
-    3726.060064088233,
-    3783.006733751986
+    7420.048972323217,
+    7317.430118542367,
+    6812.453164384495,
+    7345.379756133391,
+    6976.419701409237
    ],
-   "head_launch_seconds": 54.9,
+   "head_launch_seconds": 41.1,
+   "head_cpu_share": 0.3622190392243279,
+   "head_cgroup_cpu_share": null,
    "head_launches": [
     {
-     "input_rows_per_second": 3727.5878778842207,
-     "total_s": 26.827,
-     "cpu_seconds": 277.78,
-     "launch_seconds": 53.6,
-     "dir": "/mnt/halo/ref-jarett-data-processing/results/inkling2-small-data-processing-cpu16/sample/head-1"
+     "input_rows_per_second": 7420.048972323217,
+     "total_s": 13.477,
+     "cpu_seconds": 79.02,
+     "launch_seconds": 41.8,
+     "cgroup_cpu_seconds": null,
+     "dir": "/mnt/halo/ref-trinket-8/results/inkling2-small-data-processing-cpu16/sample/head-1"
     },
     {
-     "input_rows_per_second": 3853.564547206166,
-     "total_s": 25.95,
-     "cpu_seconds": 263.86,
-     "launch_seconds": 51.3,
-     "dir": "/mnt/halo/ref-jarett-data-processing/results/inkling2-small-data-processing-cpu16/sample/head-2"
+     "input_rows_per_second": 7317.430118542367,
+     "total_s": 13.666,
+     "cpu_seconds": 77.86,
+     "launch_seconds": 40.9,
+     "cgroup_cpu_seconds": null,
+     "dir": "/mnt/halo/ref-trinket-8/results/inkling2-small-data-processing-cpu16/sample/head-2"
     },
     {
-     "input_rows_per_second": 3700.277520814061,
-     "total_s": 27.025,
-     "cpu_seconds": 239.47,
-     "launch_seconds": 55.5,
-     "dir": "/mnt/halo/ref-jarett-data-processing/results/inkling2-small-data-processing-cpu16/sample/head-3"
+     "input_rows_per_second": 6812.453164384495,
+     "total_s": 14.679,
+     "cpu_seconds": 85.12,
+     "launch_seconds": 44.3,
+     "cgroup_cpu_seconds": null,
+     "dir": "/mnt/halo/ref-trinket-8/results/inkling2-small-data-processing-cpu16/sample/head-3"
     },
     {
-     "input_rows_per_second": 3726.060064088233,
-     "total_s": 26.838,
-     "cpu_seconds": 242.41,
-     "launch_seconds": 55.5,
-     "dir": "/mnt/halo/ref-jarett-data-processing/results/inkling2-small-data-processing-cpu16/sample/head-4"
+     "input_rows_per_second": 7345.379756133391,
+     "total_s": 13.614,
+     "cpu_seconds": 78.9,
+     "launch_seconds": 39.4,
+     "cgroup_cpu_seconds": null,
+     "dir": "/mnt/halo/ref-trinket-8/results/inkling2-small-data-processing-cpu16/sample/head-4"
     },
     {
-     "input_rows_per_second": 3783.006733751986,
-     "total_s": 26.434,
-     "cpu_seconds": 257.22,
-     "launch_seconds": 54.9,
-     "dir": "/mnt/halo/ref-jarett-data-processing/results/inkling2-small-data-processing-cpu16/sample/head-5"
+     "input_rows_per_second": 6976.419701409237,
+     "total_s": 14.334,
+     "cpu_seconds": 79.84,
+     "launch_seconds": 41.1,
+     "cgroup_cpu_seconds": null,
+     "dir": "/mnt/halo/ref-trinket-8/results/inkling2-small-data-processing-cpu16/sample/head-5"
     }
    ],
-   "noise_margin": 0.07046932360814545,
+   "noise_margin": 0.057460454715111284,
    "within_noise": false,
-   "speedup": 1.3177768665896297,
+   "speedup": 2.4133616273964584,
    "checks": {
     "inputs": {
      "pass": true,
@@ -474,17 +516,25 @@
     "cold_launches": {
      "limit": 4.0,
      "base": {
-      "warm_up_s": 35.662,
-      "measured_median_s": 35.352,
-      "ratio": 1.009,
-      "warm_up_launch_s": 62.1
+      "warm_up_s": 32.963,
+      "measured_median_s": 32.981,
+      "ratio": 0.999,
+      "warm_up_launch_s": 59.1
      },
      "head": {
-      "warm_up_s": 26.467,
-      "measured_median_s": 26.827,
-      "ratio": 0.987,
-      "warm_up_launch_s": 54.7
+      "warm_up_s": 14.718,
+      "measured_median_s": 13.666,
+      "ratio": 1.077,
+      "warm_up_launch_s": 43.3
      },
+     "problems": [],
+     "pass": true
+    },
+    "whole_launch": {
+     "clock_saved_s": 19.32,
+     "launch_saved_s": 17.9,
+     "needed_s": 4.49,
+     "margin_s": 13.41,
      "problems": [],
      "pass": true
     }
@@ -492,14 +542,14 @@
   }
  ],
  "verdict": {
-  "gain": 1.3177768665896297,
+  "gain": 2.4133616273964584,
   "points_measured": 1,
   "points_outside_noise": 1,
   "points_fit_on_head_only": [],
   "failed": [],
   "pass": true
  },
- "wall_seconds": 761.4,
- "launch_seconds": 693.4,
+ "wall_seconds": 849.2,
+ "launch_seconds": 608.5,
  "launches": 12
 }
