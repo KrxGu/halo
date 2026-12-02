@@ -3,6 +3,7 @@ encoding through gigatoken's Rust encoder after verifying on a probe set that bo
 
 from __future__ import annotations
 
+import functools
 import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal, get_args
@@ -31,6 +32,12 @@ _PROBE_TEXTS = (
 _MAX_SPECIAL_TOKEN_PROBES = 8
 # Shorter than every probe, so the comparison truncates; production paths encode with truncation=True.
 _TRUNCATION_PROBE_LENGTH = 4
+# Long and degenerate texts a short probe does not reach: chunked encoding, one huge pre-token, whitespace runs.
+_BATCH_PROBE_TEXTS = (
+    "word " * 3000,
+    "x" * 20000,
+    "Line one.\r\n\r\n  indented\t\ttabs 3.14159 12345678901234567890 \u00a0\u2003 e\u0301 \u65e5\u672c\u8a9e " * 50,
+)
 # The stock fast tokenizer's call path: a class overriding any of them may change the ids a call returns.
 _FAST_CALL_PATH = ("__call__", "_encode_plus")
 
@@ -156,24 +163,75 @@ def _uses_stock_fast_call(tokenizer: Any) -> bool:
     )
 
 
+def _encode_with_backend(tokenizer: PreTrainedTokenizer, texts: list[str]) -> list[list[int]]:
+    """The stock fast tokenizer's Rust batch encoder, set to the state an untruncated, unpadded call encodes in."""
+    backend = tokenizer.backend_tokenizer
+    if backend.truncation is not None:
+        backend.no_truncation()
+    if backend.padding is not None:
+        backend.no_padding()
+    backend.encode_special_tokens = tokenizer.split_special_tokens
+    return [encoding.ids for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
+
+
+class _GigatokenIdsEncoder:
+    """Batch text-to-ids through gigatoken's Rust encoder. Pickles as the tokenizer alone, so a map worker rebuilds the
+    encoder on its first batch."""
+
+    def __init__(self, tokenizer: PreTrainedTokenizer) -> None:
+        self._tokenizer = tokenizer
+        self._encoder = gigatoken.Tokenizer(tokenizer)
+
+    def __call__(self, texts: list[str]) -> list[list[int]]:
+        if self._encoder is None:
+            self._encoder = gigatoken.Tokenizer(self._tokenizer)
+        return self._encoder.encode_batch_list(texts)
+
+    def __reduce__(self):
+        return _rebuild_ids_encoder, (self._tokenizer,)
+
+
+def _rebuild_ids_encoder(tokenizer: PreTrainedTokenizer) -> _GigatokenIdsEncoder:
+    """Unpickle hook: the encoder with its Rust side dropped (rebuilt lazily)."""
+    encoder = _GigatokenIdsEncoder.__new__(_GigatokenIdsEncoder)
+    encoder._tokenizer, encoder._encoder = tokenizer, None
+    return encoder
+
+
+def _find_gigatoken_encoder(tokenizer: PreTrainedTokenizer) -> _GigatokenIdsEncoder | None:
+    """The gigatoken batch encoder when it is installed, builds for ``tokenizer`` and returns the Rust batch encoder's
+    ids on every probe; None, with the reason logged, otherwise. Ids that differ would change a baked artifact."""
+    if gigatoken is None:
+        logger.info("gigatoken is not installed: encoding text with the tokenizer's own Rust batch encoder.")
+        return None
+    if tokenizer.split_special_tokens:
+        logger.info("The tokenizer splits special tokens, which gigatoken does not: encoding with its own backend.")
+        return None
+    probes = [*_equivalence_probes(tokenizer), *_BATCH_PROBE_TEXTS]
+    try:
+        encoder = _GigatokenIdsEncoder(tokenizer)
+        expected = _encode_with_backend(tokenizer, probes)
+        actual = encoder(probes)
+    except Exception as exc:  # any gigatoken failure leaves the stock path, whose ids are the reference
+        logger.warning(
+            "gigatoken failed on the probe texts (%s: %s): encoding with the HF backend.", type(exc).__name__, exc
+        )
+        return None
+    if actual != expected:
+        logger.warning("gigatoken's ids differ from the HF backend's on a probe text: encoding with the HF backend.")
+        return None
+    logger.info("Encoding text with gigatoken (ids verified against the HF backend on %d probe texts).", len(probes))
+    return encoder
+
+
 def resolve_text_ids_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[list[str]], list[list[int]]]:
     """A batch encoder of texts to ids with no special tokens and no truncation, the ids of
-    ``tokenizer(text, add_special_tokens=False, truncation=False)``. A stock fast tokenizer encodes through its Rust
-    backend's ``encode_batch_fast``, which skips the offsets and the per-text Python objects of the call; any other
-    tokenizer is called once per text."""
+    ``tokenizer(text, add_special_tokens=False, truncation=False)``. A stock fast tokenizer encodes through
+    gigatoken's Rust encoder when it is installed and returns the Rust backend's ids on the probe texts, else through
+    that backend's ``encode_batch_fast``, which skips the offsets and the per-text Python objects of the call; any
+    other tokenizer is called once per text."""
     if not _uses_stock_fast_call(tokenizer):
         return lambda texts: [
             tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts
         ]
-    backend = tokenizer.backend_tokenizer
-
-    def encode(texts: list[str]) -> list[list[int]]:
-        # The backend state the call sets before it encodes, as an untruncated, unpadded call sets it.
-        if backend.truncation is not None:
-            backend.no_truncation()
-        if backend.padding is not None:
-            backend.no_padding()
-        backend.encode_special_tokens = tokenizer.split_special_tokens
-        return [encoding.ids for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
-
-    return encode
+    return _find_gigatoken_encoder(tokenizer) or functools.partial(_encode_with_backend, tokenizer)
