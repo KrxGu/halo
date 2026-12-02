@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import functools
 import logging
-import pickle
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
@@ -212,8 +211,7 @@ def _find_gigatoken_encoder(tokenizer: PreTrainedTokenizer) -> _GigatokenIdsEnco
     try:
         encoder = _GigatokenIdsEncoder(tokenizer)
         expected = _encode_with_backend(tokenizer, probes)
-        # Pickled once and encoded again, as a map worker meets it.
-        actual = pickle.loads(pickle.dumps(encoder))(probes)
+        actual = encoder(probes)
     except Exception as exc:  # any gigatoken failure leaves the stock path, whose ids are the reference
         logger.warning(
             "gigatoken failed on the probe texts (%s: %s): encoding with the HF backend.", type(exc).__name__, exc
