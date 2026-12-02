@@ -75,7 +75,7 @@ def test_fast_encoder_skips_the_call(tokenizer, monkeypatch):
 
     encode = resolve_text_ids_encoder(tokenizer)
     monkeypatch.setattr(PreTrainedTokenizerFast, "_encode_plus", refuse)
-    assert encode(["alpha beta"]) == tokenizer.backend_tokenizer.encode("alpha beta", add_special_tokens=False).ids
+    assert encode(["alpha beta"]) == [tokenizer.backend_tokenizer.encode("alpha beta", add_special_tokens=False).ids]
 
 
 def test_overridden_call_path_is_called_per_text(tokenizer):
