@@ -3,6 +3,7 @@
 ``tokenizer(text, add_special_tokens=False, truncation=False)`` call whatever state the backend was left in, any other
 tokenizer is called per text, and ``tokenize_dataset`` drops the documents a per-row map would reject, in order."""
 
+import pickle
 import random
 
 import pyarrow as pa
@@ -13,6 +14,7 @@ from transformers import PreTrainedTokenizerFast
 
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
+from halo.model_loading import tokenizer_backend
 from halo.model_loading.tokenizer_backend import resolve_text_ids_encoder
 
 WORDS = ["alpha", "beta", "gamma", "delta", "kappa", "Ünïcodé", "🚀", "tab\there", "new\nline", "  spaced  "]
@@ -91,6 +93,62 @@ def test_overridden_call_path_is_called_per_text(tokenizer):
     texts = _texts(8)
     assert resolve_text_ids_encoder(reversed_tokenizer)(texts) == _called_ids(reversed_tokenizer, texts)
     assert _called_ids(reversed_tokenizer, texts) != _called_ids(tokenizer, texts)
+
+
+def test_gigatoken_encoder_matches_the_backend_and_pickles(tokenizer):
+    """Installed gigatoken is chosen, returns the HF backend's ids and rebuilds in a map worker."""
+    pytest.importorskip("gigatoken")
+    texts = [*_texts(64), f"before {SPECIAL} after", SPECIAL, " ", "x" * 500]
+    encode = resolve_text_ids_encoder(tokenizer)
+    assert isinstance(encode, tokenizer_backend._GigatokenIdsEncoder)
+    expected = _called_ids(tokenizer, texts)
+    assert encode(texts) == expected
+    assert pickle.loads(pickle.dumps(encode))(texts) == expected
+
+
+def test_encoder_falls_back_when_gigatoken_is_absent(tokenizer, monkeypatch):
+    monkeypatch.setattr(tokenizer_backend, "gigatoken", None)
+    texts = _texts(16)
+    encode = resolve_text_ids_encoder(tokenizer)
+    assert not isinstance(encode, tokenizer_backend._GigatokenIdsEncoder)
+    assert encode(texts) == _called_ids(tokenizer, texts)
+
+
+def test_encoder_falls_back_when_gigatoken_ids_differ(tokenizer, monkeypatch, caplog):
+    """A divergent id on any probe keeps the HF ids, with a warning."""
+    pytest.importorskip("gigatoken")
+    real_call = tokenizer_backend._GigatokenIdsEncoder.__call__
+
+    def shifted(self, texts):
+        return [[*ids[:-1], ids[-1] + 1] if ids else ids for ids in real_call(self, texts)]
+
+    monkeypatch.setattr(tokenizer_backend._GigatokenIdsEncoder, "__call__", shifted)
+    texts = _texts(16)
+    with caplog.at_level("WARNING"):
+        encode = resolve_text_ids_encoder(tokenizer)
+    assert "differ" in caplog.text
+    assert not isinstance(encode, tokenizer_backend._GigatokenIdsEncoder)
+    assert encode(texts) == _called_ids(tokenizer, texts)
+
+
+def test_encoder_falls_back_when_gigatoken_raises(tokenizer, monkeypatch):
+    class Broken:
+        def __init__(self, *args, **kwargs):
+            raise RuntimeError("unsupported tokenizer")
+
+    monkeypatch.setattr(tokenizer_backend, "gigatoken", type("Module", (), {"Tokenizer": Broken}))
+    texts = _texts(16)
+    assert resolve_text_ids_encoder(tokenizer)(texts) == _called_ids(tokenizer, texts)
+
+
+def test_encoder_skips_gigatoken_when_special_tokens_split(tokenizer):
+    tokenizer.split_special_tokens = True
+    try:
+        encode = resolve_text_ids_encoder(tokenizer)
+        assert not isinstance(encode, tokenizer_backend._GigatokenIdsEncoder)
+        assert encode([f"a {SPECIAL} b"]) == _called_ids(tokenizer, [f"a {SPECIAL} b"])
+    finally:
+        tokenizer.split_special_tokens = False
 
 
 @pytest.mark.parametrize("pack_sequences", [False, True])
