@@ -152,22 +152,44 @@ def test_encoder_skips_gigatoken_when_special_tokens_split(tokenizer):
         tokenizer.split_special_tokens = False
 
 
-def test_text_batch_processor_returns_arrow_int64_columns(tokenizer):
-    """The batch is Arrow list<int64> columns of the ids and an all-ones mask of the same row lengths."""
-    texts = [*_texts(40), "", None, "x" * 300]
+def _list_path_batch(tokenizer, texts, *, cap, add_eos):
+    """The batch as plain Python lists: the ids of a per-text call, cut to ``cap``, a trailing EOS, empties dropped."""
+    input_ids = []
+    for ids in _called_ids(tokenizer, [t for t in texts if isinstance(t, str) and t]):
+        ids = ids[:cap]
+        if add_eos:
+            ids.append(tokenizer.eos_token_id)
+        if ids:
+            input_ids.append(ids)
+    return {"input_ids": input_ids, "attention_mask": [[1] * len(ids) for ids in input_ids]}
+
+
+def _reversed_tokenizer(tokenizer):
+    class Reversed(PreTrainedTokenizerFast):
+        def _encode_plus(self, *args, **kwargs):
+            encoding = super()._encode_plus(*args, **kwargs)
+            encoding["input_ids"] = encoding["input_ids"][::-1]
+            return encoding
+
+    return Reversed(tokenizer_object=tokenizer.backend_tokenizer, eos_token=EOS)
+
+
+@pytest.mark.parametrize("fallback", [False, True], ids=["fast_encoder", "per_text_fallback"])
+@pytest.mark.parametrize("truncate", [True, False])
+@pytest.mark.parametrize("add_eos", [True, False])
+@pytest.mark.parametrize("texts", [[*_texts(40), "", None, 7, "x" * 300], ["", None], []], ids=["mixed", "all_empty", "none"])
+def test_text_batch_processor_matches_the_list_path(tokenizer, fallback, truncate, add_eos, texts):
+    """The Arrow batch holds the list path's ids, mask and row order, as ``list<int64>`` columns, even when empty."""
+    tokenizer = _reversed_tokenizer(tokenizer) if fallback else tokenizer
     process = build_text_batch_processor(
-        resolve_text_ids_encoder(tokenizer), tokenizer.eos_token_id, max_length=16, truncate=True
+        resolve_text_ids_encoder(tokenizer), tokenizer.eos_token_id, max_length=16, append_eos=add_eos, truncate=truncate
     )
     table = process({"text": texts})
-    kept = [t for t in texts if t]
-    expected = [ids[:15] + [tokenizer.eos_token_id] for ids in _called_ids(tokenizer, kept)]
+    cap = (15 if add_eos else 16) if truncate else None
+    expected = _list_path_batch(tokenizer, texts, cap=cap, add_eos=add_eos)
     assert isinstance(table, pa.Table)
-    assert table.schema.field("input_ids").type == pa.list_(pa.int64())
-    assert table.schema.field("attention_mask").type == pa.list_(pa.int64())
-    assert table["input_ids"].to_pylist() == expected
-    assert table["attention_mask"].to_pylist() == [[1] * len(ids) for ids in expected]
-    empty = process({"text": ["", None]})
-    assert empty.num_rows == 0 and empty.schema == table.schema
+    assert table.schema == pa.schema([("input_ids", pa.list_(pa.int64())), ("attention_mask", pa.list_(pa.int64()))])
+    assert table.to_pydict() == expected
 
 
 @pytest.mark.parametrize("pack_sequences", [False, True])

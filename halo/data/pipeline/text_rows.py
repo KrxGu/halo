@@ -1,6 +1,7 @@
 """Text row processors: the per-row chat render and tokenization a coordinated map runs over a text corpus."""
 
 import functools
+import itertools
 from collections.abc import Callable
 from typing import Any
 
@@ -166,7 +167,7 @@ def build_text_batch_processor(
     document that is not text, is empty or encodes to nothing is dropped in the batch, so no filter pass follows; the
     map removes every source column, which lets a batch shrink. ``truncate=False`` when packing leaves the overflow to
     the strategy (``bfd_split`` keeps it, ``bfd`` drops it). The batch is returned as Arrow ``list<int64>`` columns,
-    the mask built from the ids' offsets, so the writer casts nothing."""
+    built from one flat values array and the row offsets, the mask sharing the offsets, so the writer casts nothing."""
     add_eos = append_eos and eos_token_id is not None
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
     cap = (max_length - 1 if add_eos else max_length) if truncate else None
@@ -181,9 +182,16 @@ def build_text_batch_processor(
                 ids.append(eos_token_id)
             if ids:
                 input_ids.append(ids)
-        ids_column = pa.array(input_ids, type=pa.list_(pa.int64()))
-        ones = pa.array(np.ones(len(ids_column.values), dtype=np.int64))
-        mask_column = pa.ListArray.from_arrays(ids_column.offsets, ones)
-        return pa.table({"input_ids": ids_column, "attention_mask": mask_column})
+        lengths = np.fromiter(map(len, input_ids), dtype=np.int32, count=len(input_ids))
+        offsets = np.zeros(len(input_ids) + 1, dtype=np.int32)
+        np.cumsum(lengths, out=offsets[1:])
+        values = np.fromiter(itertools.chain.from_iterable(input_ids), dtype=np.int64, count=int(offsets[-1]))
+        offsets_array = pa.array(offsets)
+        return pa.table(
+            {
+                "input_ids": pa.ListArray.from_arrays(offsets_array, pa.array(values)),
+                "attention_mask": pa.ListArray.from_arrays(offsets_array, pa.array(np.ones_like(values))),
+            }
+        )
 
     return process_batch
