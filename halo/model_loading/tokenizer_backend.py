@@ -4,7 +4,10 @@ encoding through gigatoken's Rust encoder after verifying on a probe set that bo
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal, get_args
+
+from transformers import PreTrainedTokenizerFast
 
 if TYPE_CHECKING:
     from transformers import PreTrainedTokenizer
@@ -28,6 +31,8 @@ _PROBE_TEXTS = (
 _MAX_SPECIAL_TOKEN_PROBES = 8
 # Shorter than every probe, so the comparison truncates; production paths encode with truncation=True.
 _TRUNCATION_PROBE_LENGTH = 4
+# The stock fast tokenizer's call path: a class overriding any of them may change the ids a call returns.
+_FAST_CALL_PATH = ("__call__", "_call_one", "encode_plus", "_encode_plus")
 
 
 def _rebuild_proxy(tokenizer: Any) -> GigatokenTokenizerProxy:
@@ -141,3 +146,34 @@ def install_processor_backend(processor: Any, backend: str) -> Any:
         raise ValueError(f"tokenizer_backend={backend!r} requires a processor with a .tokenizer attribute.")
     processor.tokenizer = resolve_tokenizer_backend(tokenizer, backend)
     return processor
+
+
+def _uses_stock_fast_call(tokenizer: Any) -> bool:
+    """``type()``, not ``isinstance()``: the gigatoken proxy spoofs ``__class__`` and encodes elsewhere."""
+    cls = type(tokenizer)
+    return issubclass(cls, PreTrainedTokenizerFast) and all(
+        getattr(cls, name) is getattr(PreTrainedTokenizerFast, name) for name in _FAST_CALL_PATH
+    )
+
+
+def resolve_text_ids_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[list[str]], list[list[int]]]:
+    """A batch encoder of texts to ids with no special tokens and no truncation, the ids of
+    ``tokenizer(text, add_special_tokens=False, truncation=False)``. A stock fast tokenizer encodes through its Rust
+    backend's ``encode_batch_fast``, which skips the offsets and the per-text Python objects of the call; any other
+    tokenizer is called once per text."""
+    if not _uses_stock_fast_call(tokenizer):
+        return lambda texts: [
+            tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts
+        ]
+    backend = tokenizer.backend_tokenizer
+
+    def encode(texts: list[str]) -> list[list[int]]:
+        # The backend state the call sets before it encodes, as an untruncated, unpadded call sets it.
+        if backend.truncation is not None:
+            backend.no_truncation()
+        if backend.padding is not None:
+            backend.no_padding()
+        backend.encode_special_tokens = tokenizer.split_special_tokens
+        return [encoding.ids for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
+
+    return encode
