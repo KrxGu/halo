@@ -159,16 +159,17 @@ def build_text_batch_processor(
     text_field: str = "text",
     append_eos: bool = True,
     truncate: bool = True,
-) -> Callable[[dict[str, list]], dict[str, list]]:
+) -> Callable[[dict[str, list]], pa.Table]:
     """Batched map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries. A
     document that is not text, is empty or encodes to nothing is dropped in the batch, so no filter pass follows; the
     map removes every source column, which lets a batch shrink. ``truncate=False`` when packing leaves the overflow to
-    the strategy (``bfd_split`` keeps it, ``bfd`` drops it)."""
+    the strategy (``bfd_split`` keeps it, ``bfd`` drops it). The batch is returned as Arrow ``list<int64>`` columns,
+    the mask built from the ids' offsets, so the writer casts nothing."""
     add_eos = append_eos and eos_token_id is not None
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
     cap = (max_length - 1 if add_eos else max_length) if truncate else None
 
-    def process_batch(batch: dict[str, list]) -> dict[str, list]:
+    def process_batch(batch: dict[str, list]) -> pa.Table:
         texts = [text for text in batch[text_field] if isinstance(text, str) and text]
         input_ids = []
         for ids in encode_texts(texts):
@@ -178,6 +179,9 @@ def build_text_batch_processor(
                 ids.append(eos_token_id)
             if ids:
                 input_ids.append(ids)
-        return {"input_ids": input_ids, "attention_mask": [[1] * len(ids) for ids in input_ids]}
+        ids_column = pa.array(input_ids, type=pa.list_(pa.int64()))
+        ones = pa.array(np.ones(len(ids_column.values), dtype=np.int64))
+        mask_column = pa.ListArray.from_arrays(ids_column.offsets, ones)
+        return pa.table({"input_ids": ids_column, "attention_mask": mask_column})
 
     return process_batch

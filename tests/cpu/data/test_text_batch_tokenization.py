@@ -12,6 +12,7 @@ from datasets import Dataset
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 from transformers import PreTrainedTokenizerFast
 
+from halo.data.pipeline.text_rows import build_text_batch_processor
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.tokenization import tokenize_dataset
 from halo.model_loading import tokenizer_backend
@@ -149,6 +150,24 @@ def test_encoder_skips_gigatoken_when_special_tokens_split(tokenizer):
         assert encode([f"a {SPECIAL} b"]) == _called_ids(tokenizer, [f"a {SPECIAL} b"])
     finally:
         tokenizer.split_special_tokens = False
+
+
+def test_text_batch_processor_returns_arrow_int64_columns(tokenizer):
+    """The batch is Arrow list<int64> columns of the ids and an all-ones mask of the same row lengths."""
+    texts = [*_texts(40), "", None, "x" * 300]
+    process = build_text_batch_processor(
+        resolve_text_ids_encoder(tokenizer), tokenizer.eos_token_id, max_length=16, truncate=True
+    )
+    table = process({"text": texts})
+    kept = [t for t in texts if t]
+    expected = [ids[:15] + [tokenizer.eos_token_id] for ids in _called_ids(tokenizer, kept)]
+    assert isinstance(table, pa.Table)
+    assert table.schema.field("input_ids").type == pa.list_(pa.int64())
+    assert table.schema.field("attention_mask").type == pa.list_(pa.int64())
+    assert table["input_ids"].to_pylist() == expected
+    assert table["attention_mask"].to_pylist() == [[1] * len(ids) for ids in expected]
+    empty = process({"text": ["", None]})
+    assert empty.num_rows == 0 and empty.schema == table.schema
 
 
 @pytest.mark.parametrize("pack_sequences", [False, True])
