@@ -3,6 +3,7 @@ deterministic cache file and the others load it back. Set ``HF_DATASETS_CACHE`` 
 
 import contextlib
 import functools
+import hashlib
 import inspect
 import logging
 import os
@@ -13,6 +14,7 @@ from collections.abc import Callable
 from typing import Any
 
 import datasets
+import multiprocess
 import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
@@ -131,28 +133,49 @@ def reject_self_capturing_fn(func: Callable, num_proc: int | None, operation: st
         )
 
 
+# Callables of the map operations running in this process, by cache key, with the digest of their pickle: pool workers
+# forked after registration hold them.
+_INHERITED_CALLABLES: dict[str, tuple[str, Callable]] = {}
+
+
 def _load_map_callable(payload: bytes, cache_key: str) -> Callable:
     """The bare callable a :class:`_PickledOnceCallable` pickled; ``cache_key`` only enters the fingerprint."""
     return ForkingPickler.loads(payload)
 
 
+def _load_inherited_callable(digest: str, cache_key: str) -> Callable:
+    """The callable a forked worker holds from its parent, which registered it under ``cache_key`` before the pool
+    forked; a mismatch raises, as the worker has no payload to rebuild it from."""
+    inherited = _INHERITED_CALLABLES.get(cache_key)
+    if inherited is None or inherited[0] != digest:
+        raise RuntimeError(
+            f"The map worker holds no inherited callable for {cache_key!r}: it was not forked after the map "
+            f"registered its callable."
+        )
+    return inherited[1]
+
+
 class _PickledOnceCallable:
     """A multi-worker map callable that pickles itself once: ``datasets`` pickles the callable into each task serially,
-    about a second each for a captured tokenizer. ``cache_key`` rides along so the fingerprint ``datasets`` takes of
-    the bytes, which hold no helper's source, changes with the cache name."""
+    about a second each for a captured tokenizer. Under the fork start method the workers take the parent's own copy,
+    registered here before the pool forks, so a task carries only the pickle's digest and no worker rebuilds the
+    tokenizer; other start methods send the bytes. ``cache_key`` rides along so the fingerprint ``datasets`` takes of
+    the task, which holds no helper's source, changes with the cache name."""
 
     def __init__(self, fn: Callable, fn_kwargs: dict | None, cache_key: str):
         self._fn = functools.partial(fn, **fn_kwargs) if fn_kwargs else fn
         self._cache_key = cache_key
-        self._payload: bytes | None = None
+        # The pickler the pool's task queue uses, so a worker rebuilds what a per-task pickle would carry.
+        self._payload = bytes(ForkingPickler.dumps(self._fn))
+        self._digest = hashlib.sha256(self._payload).hexdigest()
+        _INHERITED_CALLABLES[cache_key] = (self._digest, self._fn)
 
     def __call__(self, *args, **kwargs):
         return self._fn(*args, **kwargs)
 
     def __reduce__(self):
-        if self._payload is None:
-            # The pickler the pool's task queue uses, so a worker rebuilds what a per-task pickle would carry.
-            self._payload = bytes(ForkingPickler.dumps(self._fn))
+        if multiprocess.get_start_method() == "fork":
+            return _load_inherited_callable, (self._digest, self._cache_key)
         return _load_map_callable, (self._payload, self._cache_key)
 
 
@@ -319,7 +342,11 @@ def coordinated_dataset_operation(
     else:
         operation_kwargs["cache_file_name"] = os.path.join(cache_dir, cache_file_name)
 
-    result = run_load_rank_first(functools.partial(operation_fn, **operation_kwargs), operation_name)
+    try:
+        result = run_load_rank_first(functools.partial(operation_fn, **operation_kwargs), operation_name)
+    finally:
+        # The workers are gone: drop the callable (a tokenizer) a pickled-once map registered for them.
+        _INHERITED_CALLABLES.pop(cache_file_name, None)
 
     # HF's _fingerprint/cache_files diverge between writer and loader ranks, so stamp a rank-stable key.
     if isinstance(dataset, DatasetDict):
