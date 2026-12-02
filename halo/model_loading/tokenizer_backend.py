@@ -32,7 +32,7 @@ _MAX_SPECIAL_TOKEN_PROBES = 8
 # Shorter than every probe, so the comparison truncates; production paths encode with truncation=True.
 _TRUNCATION_PROBE_LENGTH = 4
 # The stock fast tokenizer's call path: a class overriding any of them may change the ids a call returns.
-_FAST_CALL_PATH = ("__call__", "_call_one", "encode_plus", "_encode_plus")
+_FAST_CALL_PATH = ("__call__", "_encode_plus")
 
 
 def _rebuild_proxy(tokenizer: Any) -> GigatokenTokenizerProxy:
