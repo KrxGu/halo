@@ -1,0 +1,21 @@
+[compare] scratch root /mnt/halo/ref-jarett-data-processing (from --root)
+[compare] inkling2-small-data-processing-cpu16: 10 measured launches and 2 discarded warm-up launches, each a cold data-processing run over the whole sample on 16 pinned CPUs. A launch an earlier run of the same base, head and kit finished is read back.
+Fetching 10 files:   0%|          | 0/10 [00:00<?, ?it/s]Fetching 10 files:  10%|█         | 1/10 [00:00<00:01,  6.34it/s]Fetching 10 files:  50%|█████     | 5/10 [00:00<00:00, 19.96it/s]Fetching 10 files: 100%|██████████| 10/10 [00:00<00:00, 28.77it/s]Fetching 10 files: 100%|██████████| 10/10 [00:00<00:00, 24.51it/s]
+[compare] inkling2-small-data-processing-cpu16 whole sample head in /mnt/halo/ref-jarett-data-processing/results/inkling2-small-data-processing-cpu16/sample/warm-up-head
+[compare] inkling2-small-data-processing-cpu16 whole sample base in /mnt/halo/ref-jarett-data-processing/results/inkling2-small-data-processing-cpu16/sample/warm-up-base
+[compare] inkling2-small-data-processing-cpu16 whole sample base in /mnt/halo/ref-jarett-data-processing/results/inkling2-small-data-processing-cpu16/sample/base-1
+[compare] inkling2-small-data-processing-cpu16 whole sample head in /mnt/halo/ref-jarett-data-processing/results/inkling2-small-data-processing-cpu16/sample/head-1
+[compare] inkling2-small-data-processing-cpu16 whole sample head in /mnt/halo/ref-jarett-data-processing/results/inkling2-small-data-processing-cpu16/sample/head-2
+[compare] inkling2-small-data-processing-cpu16 whole sample base in /mnt/halo/ref-jarett-data-processing/results/inkling2-small-data-processing-cpu16/sample/base-2
+[compare] inkling2-small-data-processing-cpu16 whole sample base in /mnt/halo/ref-jarett-data-processing/results/inkling2-small-data-processing-cpu16/sample/base-3
+[compare] inkling2-small-data-processing-cpu16 whole sample head in /mnt/halo/ref-jarett-data-processing/results/inkling2-small-data-processing-cpu16/sample/head-3
+[compare] inkling2-small-data-processing-cpu16 whole sample head in /mnt/halo/ref-jarett-data-processing/results/inkling2-small-data-processing-cpu16/sample/head-4
+[compare] inkling2-small-data-processing-cpu16 whole sample base in /mnt/halo/ref-jarett-data-processing/results/inkling2-small-data-processing-cpu16/sample/base-4
+[compare] inkling2-small-data-processing-cpu16 whole sample base in /mnt/halo/ref-jarett-data-processing/results/inkling2-small-data-processing-cpu16/sample/base-5
+[compare] inkling2-small-data-processing-cpu16 whole sample head in /mnt/halo/ref-jarett-data-processing/results/inkling2-small-data-processing-cpu16/sample/head-5
+inkling2-small-data-processing-cpu16: base 6fe2d75d1a09, head c0e3bb974586
+CPU only: 16 map workers on CPUs 0-15
+point                          base rows/s         head rows/s  speedup  checks
+whole sample                       2,828.7             3,727.6    1.318  inputs ok, batch_digests ok, cold_launches ok
+gain (geometric mean over 1 of 1 points): 1.318 (+31.8%, 1 points outside noise)
+[compare] wrote /mnt/halo/ref-jarett-data-processing/results/inkling2-small-data-processing-cpu16/result.json

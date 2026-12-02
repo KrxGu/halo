@@ -1,0 +1,21 @@
+[compare] scratch root /mnt/halo/ref-jarett-tokenization (from --root)
+[compare] inkling2-small-tokenization-cpu16: 10 measured launches and 2 discarded warm-up launches, each a cold tokenization run over the whole sample on 16 pinned CPUs. A launch an earlier run of the same base, head and kit finished is read back.
+Fetching 10 files:   0%|          | 0/10 [00:00<?, ?it/s]Fetching 10 files:  10%|█         | 1/10 [00:00<00:04,  2.03it/s]Fetching 10 files:  30%|███       | 3/10 [00:00<00:01,  5.45it/s]Fetching 10 files:  50%|█████     | 5/10 [00:00<00:00,  7.64it/s]Fetching 10 files:  70%|███████   | 7/10 [00:01<00:00,  7.87it/s]Fetching 10 files:  80%|████████  | 8/10 [00:01<00:00,  7.40it/s]Fetching 10 files: 100%|██████████| 10/10 [00:01<00:00,  7.71it/s]
+[compare] inkling2-small-tokenization-cpu16 whole sample head in /mnt/halo/ref-jarett-tokenization/results/inkling2-small-tokenization-cpu16/sample/warm-up-head
+[compare] inkling2-small-tokenization-cpu16 whole sample base in /mnt/halo/ref-jarett-tokenization/results/inkling2-small-tokenization-cpu16/sample/warm-up-base
+[compare] inkling2-small-tokenization-cpu16 whole sample base in /mnt/halo/ref-jarett-tokenization/results/inkling2-small-tokenization-cpu16/sample/base-1
+[compare] inkling2-small-tokenization-cpu16 whole sample head in /mnt/halo/ref-jarett-tokenization/results/inkling2-small-tokenization-cpu16/sample/head-1
+[compare] inkling2-small-tokenization-cpu16 whole sample head in /mnt/halo/ref-jarett-tokenization/results/inkling2-small-tokenization-cpu16/sample/head-2
+[compare] inkling2-small-tokenization-cpu16 whole sample base in /mnt/halo/ref-jarett-tokenization/results/inkling2-small-tokenization-cpu16/sample/base-2
+[compare] inkling2-small-tokenization-cpu16 whole sample base in /mnt/halo/ref-jarett-tokenization/results/inkling2-small-tokenization-cpu16/sample/base-3
+[compare] inkling2-small-tokenization-cpu16 whole sample head in /mnt/halo/ref-jarett-tokenization/results/inkling2-small-tokenization-cpu16/sample/head-3
+[compare] inkling2-small-tokenization-cpu16 whole sample head in /mnt/halo/ref-jarett-tokenization/results/inkling2-small-tokenization-cpu16/sample/head-4
+[compare] inkling2-small-tokenization-cpu16 whole sample base in /mnt/halo/ref-jarett-tokenization/results/inkling2-small-tokenization-cpu16/sample/base-4
+[compare] inkling2-small-tokenization-cpu16 whole sample base in /mnt/halo/ref-jarett-tokenization/results/inkling2-small-tokenization-cpu16/sample/base-5
+[compare] inkling2-small-tokenization-cpu16 whole sample head in /mnt/halo/ref-jarett-tokenization/results/inkling2-small-tokenization-cpu16/sample/head-5
+inkling2-small-tokenization-cpu16: base 6fe2d75d1a09, head c0e3bb974586
+CPU only: 16 map workers on CPUs 0-15
+point                   base text-tokens/s  head text-tokens/s  speedup  checks
+whole sample                   3,518,508.1         5,842,094.4    1.660  inputs ok, batch_digests ok, cold_launches ok
+gain (geometric mean over 1 of 1 points): 1.660 (+66.0%, 1 points outside noise)
+[compare] wrote /mnt/halo/ref-jarett-tokenization/results/inkling2-small-tokenization-cpu16/result.json

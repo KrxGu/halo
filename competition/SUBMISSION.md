@@ -19,10 +19,12 @@ Text-mode tokenization is now a batched map through the fast tokenizer's Rust `e
 
 ## Result
 
-PROVISIONAL: these are from a first 3-repeat run on Modal (16 pinned CPUs, base 6fe2d75d in the same job), not the submission-grade 5-repeat run. The numbers must be replaced by the `compare.py report` block, and the manifest holds the same values.
+Row `inkling2-small-tokenization-cpu16` (CPU only, 16 pinned CPUs, Modal), base 6fe2d75d vs this branch in one job, 5 interleaved repeats per side, 1 warm-up launch each:
 
-- Tokenization row: 3.37M to 5.17M tokens/s, 1.533x, noise margin 10.9%, checks ok.
-- Data-processing row (not the submitted category): 3,091 to 4,633 rows/s, 1.499x, checks ok.
+- Tokenization: 3,518,508.1 to 5,842,094.4 text-tokens/s, 1.660x, noise margin 6.05%, checks ok (inputs, batch_digests, cold_launches).
+- Data-processing row (not the submitted category): 2,828.7 to 3,727.6 rows/s, 1.318x, noise margin 7.05%, checks ok. Held in `notes` and `artifacts`.
+
+Logs and `result.json` are under `competition/artifacts/text-tokenize-batch/`.
 
 ## How to reproduce
 

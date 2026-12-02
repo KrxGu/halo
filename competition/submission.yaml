@@ -34,7 +34,7 @@ partner_tracks: []
 title: "Batched Rust tokenization of raw text, empty documents dropped inside the map"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Text-mode tokenization now maps whole batches through the fast tokenizer's Rust encode_batch_fast (resolve_text_ids_encoder in halo/model_loading/tokenizer_backend.py, build_text_batch_processor in halo/data/pipeline/text_rows.py, _tokenize_text in halo/data/preprocessed/tokenization.py) instead of one Python tokenizer call per document, and drops empty documents inside the same map instead of a second filter pass. PROVISIONAL: the numbers below come from a 3-repeat run; the 5-repeat run is pending."
+description: "Text-mode tokenization now maps whole batches through the fast tokenizer's Rust encode_batch_fast (resolve_text_ids_encoder in halo/model_loading/tokenizer_backend.py, build_text_batch_processor in halo/data/pipeline/text_rows.py, _tokenize_text in halo/data/preprocessed/tokenization.py) instead of one Python tokenizer call per document, and drops empty documents inside the same map instead of a second filter pass."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -70,16 +70,16 @@ run:
 result:
   metric: "text tokens per second over the whole pinned text sample, on 16 pinned CPUs"        # what you measured, for example "tokens per second per GPU" or "task success"
   unit: "tokens/s"
-  baseline: 3370000    # headline number WITHOUT your change (base commit, or the base model)
-  value: 5170000       # the same WITH it
-  repeats: 3     # how many times you measured each side. At least 3.
+  baseline: 3518508.1    # headline number WITHOUT your change (base commit, or the base model)
+  value: 5842094.4       # the same WITH it
+  repeats: 5     # how many times you measured each side. At least 3.
   seed: null
-  conditions: "PROVISIONAL, 3 repeats per side from a first run, not the submission-grade 5; base 6fe2d75d vs head in one Modal job, row inkling2-small-tokenization-cpu16 (Inkling-2-Mini shares Small tokenizer), 16 pinned CPUs, speedup 1.533x, noise margin 10.9%, checks ok. Replace with the compare.py report block."    # anything else that fixes the measurement: batch size, context length, sampling settings
+  conditions: "reference row inkling2-small-tokenization-cpu16 (Inkling-2-Mini shares Inkling-2-Small's tokenizer), CPU only, 16 map workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 5 interleaved repeats per side, base 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2, head c0e3bb974586, gain 1.6604 (+66.04%), noise margin 6.05%. Checks passed on every repeat: inputs, batch_digests, cold_launches. Median seconds from launch to exit base/head: 59.2/45.7; head warm-up launch 52.4 s, warm-up in the clock over measured median 1.09. Run on Modal (16 cores) with a Halo 1.3.0 image and this checkout's code, so no GPU type applies."  # anything else that fixes the measurement: batch size, context length, sampling settings
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  points: [{label: "whole sample", baseline: 3518508.1, value: 5842094.4}]        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -155,10 +155,10 @@ writeup: ""         # address of your writeup on your HuggingFace Space or on Lo
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
+artifacts: ["competition/artifacts/text-tokenize-batch/result-tokenization.json", "competition/artifacts/text-tokenize-batch/report-tokenization.txt", "competition/artifacts/text-tokenize-batch/run-tokenization.log", "competition/artifacts/text-tokenize-batch/result-data-processing.json", "competition/artifacts/text-tokenize-batch/report-data-processing.txt", "competition/artifacts/text-tokenize-batch/run-data-processing.log"]       # paths with logs, traces or profiles
 agents: [{name: "Claude Code", model: "claude-sonnet-5-5"}]          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: "DRAFT. TODO for humans: trajectories, artifacts (result.json and logs from the 5-repeat run), run.hardware, run.minutes, final_review. The data-processing row inkling2-small-data-processing-cpu16 was also measured (first run, 3 repeats: 3,091 to 4,633 rows/s, 1.499x) but one submission holds one category."           # free form: anything else the judges should know
-limitations: "Text mode only: chat rows are untouched. Needs a fast tokenizer with encode_batch_fast. Numbers are provisional."     # free form: where it does not help, what it costs, what you did not test
+notes: "DRAFT. TODO for humans: trajectories, run.hardware, run.minutes, final_review. The data-processing row inkling2-small-data-processing-cpu16 was also measured with 5 repeats (2828.7 to 3727.6 rows/s, 1.318x, noise margin 7.05%, checks ok; artifacts listed) but one submission holds one category."           # free form: anything else the judges should know
+limitations: "Text mode only: chat rows are untouched. Needs a fast tokenizer with encode_batch_fast. Measured only on the CPU rows, on Modal, not on a GPU node or the public image."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

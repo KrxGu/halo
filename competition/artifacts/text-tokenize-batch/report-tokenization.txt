@@ -1,0 +1,35 @@
+✓ Initialized. View run at 
+https://modal.com/apps/psychicpsyhum/main/ap-5Pl6Goc3x7q3iXn4yXns1x
+✓ Created objects.
+├── ✓ Uploaded /Users/prabal/my-personal-projects/gpu-opt/modal/halo_cpu.py
+├── ✓ Uploaded 
+│   /private/tmp/claude-501/-Users-prabal-my-personal-projects-gpu-opt/15f0b39f-
+│   7735-4ed0-b18f-76619391b744/scratchpad/jarett-clone
+└── ✓ Created Function sh.
+inkling2-small-tokenization-cpu16: base 6fe2d75d1a09, head c0e3bb974586
+CPU only: 16 map workers on CPUs 0-15
+point                   base text-tokens/s  head text-tokens/s  speedup  checks
+whole sample                   3,518,508.1         5,842,094.4    1.660  inputs ok, batch_digests ok, cold_launches ok
+gain (geometric mean over 1 of 1 points): 1.660 (+66.0%, 1 points outside noise)
+
+result:
+  metric: text-tokens per second over the whole pinned text sample, on 16 pinned CPUs
+  unit: text-tokens/s
+  repeats: 5
+  baseline: 3518508.1
+  value: 5842094.4
+  conditions: 'reference row inkling2-small-tokenization-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map
+    workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 5 interleaved
+    repeats per side, base 6fe2d75d1a099a2a4648d18ea526f0fc8f463ff2, gain 1.6604 (+66.04%): the geometric mean of the speedups
+    of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
+    repeat: inputs, batch_digests, cold_launches. Seconds from launch to exit, the median base/head and the head''s warm-up
+    launch: whole sample 59.2/45.7, 52.4. The head''s warm-up launch in the clock over its measured median: whole sample 1.09.'
+  points:
+  - label: whole sample
+    baseline: 3518508.1
+    value: 5842094.4
+
+Stopping app - local entrypoint completed.
+Runner terminated.
+✓ App completed. View run at 
+https://modal.com/apps/psychicpsyhum/main/ap-5Pl6Goc3x7q3iXn4yXns1x
