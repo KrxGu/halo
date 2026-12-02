@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import uuid
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
@@ -174,28 +175,26 @@ def _encode_with_backend(tokenizer: PreTrainedTokenizer, texts: list[str]) -> li
     return [encoding.ids for encoding in backend.encode_batch_fast(texts, add_special_tokens=False)]
 
 
-class _GigatokenIdsEncoder:
-    """Batch text-to-ids through gigatoken's Rust encoder. Pickles as the tokenizer alone, so a map worker rebuilds the
-    encoder on its first batch."""
+# Built encoders by key. A forked map worker inherits the parent's, so it reuses one the parent built.
+built_ids_encoders: dict[str, Any] = {}
 
-    def __init__(self, tokenizer: PreTrainedTokenizer) -> None:
+
+class _GigatokenIdsEncoder:
+    """Batch text-to-ids through gigatoken's Rust encoder, one thread: map workers are the parallelism. Pickles as the
+    tokenizer and a key, so a worker reuses the encoder it inherited by fork, else rebuilds it on its first batch."""
+
+    def __init__(self, tokenizer: PreTrainedTokenizer, key: str | None = None) -> None:
         self._tokenizer = tokenizer
-        self._encoder = gigatoken.Tokenizer(tokenizer)
+        self._key = key or uuid.uuid4().hex
 
     def __call__(self, texts: list[str]) -> list[list[int]]:
-        if self._encoder is None:
-            self._encoder = gigatoken.Tokenizer(self._tokenizer)
-        return self._encoder.encode_batch_list(texts)
+        encoder = built_ids_encoders.get(self._key)
+        if encoder is None:
+            encoder = built_ids_encoders[self._key] = gigatoken.Tokenizer(self._tokenizer)
+        return encoder.encode_batch_list(texts, parallel=False)
 
     def __reduce__(self):
-        return _rebuild_ids_encoder, (self._tokenizer,)
-
-
-def _rebuild_ids_encoder(tokenizer: PreTrainedTokenizer) -> _GigatokenIdsEncoder:
-    """Unpickle hook: the encoder with its Rust side dropped (rebuilt lazily)."""
-    encoder = _GigatokenIdsEncoder.__new__(_GigatokenIdsEncoder)
-    encoder._tokenizer, encoder._encoder = tokenizer, None
-    return encoder
+        return _GigatokenIdsEncoder, (self._tokenizer, self._key)
 
 
 def _find_gigatoken_encoder(tokenizer: PreTrainedTokenizer) -> _GigatokenIdsEncoder | None:
