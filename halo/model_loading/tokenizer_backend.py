@@ -13,7 +13,6 @@ from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 import numpy as np
-
 from transformers import PreTrainedTokenizerFast
 
 if TYPE_CHECKING:
@@ -215,7 +214,7 @@ class _GigatokenIdsEncoder:
             if isinstance(result, tuple):
                 ids, counts = result
             else:  # awkward was already loaded: the real array
-                import awkward as ak
+                import awkward as ak  # noqa: PLC0415 — only when awkward is already loaded
 
                 ids, counts = np.asarray(ak.flatten(result)), np.asarray(ak.num(result))
             if isinstance(ids, np.ndarray) and isinstance(counts, np.ndarray) and ids.size == counts.sum():
