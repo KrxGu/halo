@@ -21,8 +21,8 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 from datasets import Dataset, DatasetDict, load_from_disk
-from datasets.table import InMemoryTable
 from datasets import fingerprint as hf_fingerprint
+from datasets.table import InMemoryTable
 from multiprocess.reduction import ForkingPickler
 from trl.data_utils import _check_if_columns_can_be_packed, _pack_bfd, _pack_wrapped
 
