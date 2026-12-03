@@ -277,7 +277,8 @@ def prefetch_text_ids_encoder(tokenizer: PreTrainedTokenizer) -> None:
     if gigatoken is None or not _uses_stock_fast_call(tokenizer):
         return
     pool = ThreadPoolExecutor(1)
-    _PREFETCHED[id(tokenizer)] = (pool.submit(_find_gigatoken_encoder, tokenizer), tokenizer, _tokenizer_state(tokenizer))
+    future = pool.submit(_find_gigatoken_encoder, tokenizer)
+    _PREFETCHED[id(tokenizer)] = (future, tokenizer, _tokenizer_state(tokenizer))
     pool.shutdown(wait=False)
 
 
