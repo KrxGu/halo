@@ -1,0 +1,173 @@
+#!/usr/bin/env python
+"""The fused text bake (native parquet decode + one-buffer gigatoken encode): over synthetic parquet files its ids are
+the ordinary load-and-tokenize path's, and every file shape the native decoder does not read falls back to that path."""
+
+import random
+
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pytest
+from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+from transformers import PreTrainedTokenizerFast
+
+from halo._native import load as load_native
+from halo.data.pipeline import fused_text
+from halo.data.preprocessed.metadata import PreprocessingConfig
+from halo.data.preprocessed.prepare_dataset_tool import PrepareDatasetArguments, load_input_dataset, load_tokenizer
+from halo.data.preprocessed.tokenization import tokenize_dataset
+from halo.model_loading import tokenizer_backend
+
+pytestmark = pytest.mark.skipif(
+    load_native("fused_tokenize") is None or tokenizer_backend.gigatoken is None,
+    reason="needs the built fused_tokenize extension and gigatoken",
+)
+
+WORDS = ["alpha", "beta", "gamma", "delta", "kappa", "Ünïcodé", "🚀", "tab\there", "new\nline", "  spaced  ", "日本語"]
+EOS = "<eos>"
+
+
+def _texts(rows: int, seed: int = 0) -> list[str]:
+    rng = random.Random(seed)
+    return [" ".join(rng.choice(WORDS) for _ in range(rng.randrange(1, 60))) for _ in range(rows)]
+
+
+@pytest.fixture(autouse=True)
+def _isolated(tmp_path, monkeypatch):
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "hf_datasets"))
+    monkeypatch.setattr(fused_text, "_remembered", None)
+
+
+@pytest.fixture(scope="module")
+def tokenizer_dir(tmp_path_factory):
+    backend = Tokenizer(models.BPE())
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
+    backend.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(
+        vocab_size=400, special_tokens=[EOS, "<pad>"], initial_alphabet=pre_tokenizers.ByteLevel.alphabet()
+    )
+    backend.train_from_iterator(_texts(200, seed=1), trainer)
+    path = tmp_path_factory.mktemp("tok")
+    PreTrainedTokenizerFast(tokenizer_object=backend, eos_token=EOS, pad_token="<pad>").save_pretrained(path)
+    return str(path)
+
+
+def _write(path, docs, **kwargs):
+    table = pa.table({"id": [str(i) for i in range(len(docs))], "text": pa.array(docs, pa.string())})
+    pq.write_table(table, path, **kwargs)
+    return str(path)
+
+
+def _config(tokenizer_dir, **knobs):
+    return PreprocessingConfig(
+        model_name_or_path=tokenizer_dir, mode="text", max_length=64, num_proc=2, tokenizer_backend="hf", **knobs
+    )
+
+
+def _bake(path, config, monkeypatch, fused: bool):
+    """``(ids, mask, fused_load_ran)`` of ``load_tokenizer``, ``load_input_dataset``, ``tokenize_dataset`` in order."""
+    monkeypatch.setenv("HALO_FUSED_TEXT", "1" if fused else "0")
+    tokenizer = load_tokenizer(config)
+    loaded = load_input_dataset(PrepareDatasetArguments(input=path, output="unused"))["train"]
+    ran = getattr(loaded, "_halo_fused", None) is not None
+    out = tokenize_dataset(loaded, tokenizer, config, "train")
+    return out["input_ids"], out["attention_mask"], ran
+
+
+def _assert_same_as_ordinary(path, config, monkeypatch, *, fused_expected: bool):
+    ids, mask, ran = _bake(path, config, monkeypatch, fused=True)
+    ref_ids, ref_mask, ref_ran = _bake(path, config, monkeypatch, fused=False)
+    assert ran is fused_expected and not ref_ran
+    assert ids == ref_ids and mask == ref_mask
+    assert ids
+
+
+def _mixed_docs():
+    docs = _texts(300)
+    docs[3] = ""
+    docs[10] = None
+    docs[11] = None
+    docs[50] = "x" * 5000  # over max_length: truncated, or kept whole when packing
+    docs[51] = "Ünïcodé 🚀 日本語 " * 40
+    docs[120:140] = ["repeated document"] * 20  # a dictionary-encodable run
+    return docs
+
+
+@pytest.mark.parametrize("pack", [True, False])
+@pytest.mark.parametrize("append_eos", [True, False])
+def test_mixed_documents_match_the_ordinary_path(tmp_path, tokenizer_dir, monkeypatch, pack, append_eos):
+    path = _write(tmp_path / "a.parquet", _mixed_docs(), data_page_size=4096)  # many pages
+    config = _config(tokenizer_dir, pack_sequences=pack, append_eos=append_eos)
+    _assert_same_as_ordinary(path, config, monkeypatch, fused_expected=True)
+
+
+def test_dictionary_encoded_pages(tmp_path, tokenizer_dir, monkeypatch):
+    docs = [f"doc {i % 7} " + "word " * (i % 5) for i in range(500)]  # few distinct values: one dictionary
+    path = _write(tmp_path / "d.parquet", docs, use_dictionary=True)
+    assert "RLE_DICTIONARY" in str(pq.ParquetFile(path).metadata.row_group(0).column(1).encodings)
+    _assert_same_as_ordinary(path, _config(tokenizer_dir), monkeypatch, fused_expected=True)
+
+
+def test_dictionary_that_falls_back_to_plain_mid_column(tmp_path, tokenizer_dir, monkeypatch):
+    path = _write(tmp_path / "p.parquet", _texts(2000, seed=5), dictionary_pagesize_limit=2048, data_page_size=2048)
+    _assert_same_as_ordinary(path, _config(tokenizer_dir), monkeypatch, fused_expected=True)
+
+
+def test_uncompressed_column_is_read(tmp_path, tokenizer_dir, monkeypatch):
+    path = _write(tmp_path / "u.parquet", _mixed_docs(), compression="none")
+    _assert_same_as_ordinary(path, _config(tokenizer_dir), monkeypatch, fused_expected=True)
+
+
+def test_every_document_null_or_empty_still_fails_like_the_ordinary_path(tmp_path, tokenizer_dir, monkeypatch):
+    path = _write(tmp_path / "e.parquet", ["", None, ""])
+    for fused in (True, False):
+        with pytest.raises(ValueError, match="dropped"):
+            _bake(path, _config(tokenizer_dir), monkeypatch, fused=fused)
+
+
+@pytest.mark.parametrize(
+    ("name", "docs", "kwargs"),
+    [
+        ("row_groups", _texts(100), {"row_group_size": 10}),
+        ("nul_byte", [*_texts(50), "a\0b", *_texts(50, seed=3)], {}),
+        ("zstd", _texts(100), {"compression": "zstd"}),
+        ("gzip", _texts(100), {"compression": "gzip"}),
+        ("page_v2", _texts(100), {"data_page_version": "2.0"}),
+    ],
+)
+def test_unsupported_files_fall_back(tmp_path, tokenizer_dir, monkeypatch, name, docs, kwargs):
+    path = _write(tmp_path / f"{name}.parquet", docs, **kwargs)
+    _assert_same_as_ordinary(path, _config(tokenizer_dir), monkeypatch, fused_expected=False)
+
+
+def test_test_size_and_hub_style_inputs_fall_back(tmp_path, tokenizer_dir, monkeypatch):
+    path = _write(tmp_path / "t.parquet", _texts(100))
+    load_tokenizer(_config(tokenizer_dir))
+    split = load_input_dataset(PrepareDatasetArguments(input=path, output="unused", test_size=0.2))
+    assert getattr(split["train"], "_halo_fused", None) is None and "test" in split
+
+
+def test_load_tokenizer_twice_uses_the_latest_and_a_stale_one_is_ignored(tmp_path, tokenizer_dir, monkeypatch):
+    path = _write(tmp_path / "m.parquet", _mixed_docs())
+    config = _config(tokenizer_dir)
+    monkeypatch.setenv("HALO_FUSED_TEXT", "1")
+    stale = load_tokenizer(config)
+    current = load_tokenizer(config)
+    loaded = load_input_dataset(PrepareDatasetArguments(input=path, output="unused"))["train"]
+    assert loaded._halo_fused.tokenizer is current
+    # Tokenizing with the earlier object does not take the fused ids, and still gives the ordinary ones.
+    stale_ids = tokenize_dataset(loaded, stale, config, "train")["input_ids"]
+    assert loaded._halo_fused is not None
+    assert stale_ids == tokenize_dataset(loaded, current, config, "train")["input_ids"]
+    assert loaded._halo_fused is None  # the fused ids were taken once
+
+
+def test_load_input_dataset_without_load_tokenizer_first(tmp_path, tokenizer_dir, monkeypatch):
+    path = _write(tmp_path / "n.parquet", _mixed_docs())
+    config = _config(tokenizer_dir)
+    monkeypatch.setenv("HALO_FUSED_TEXT", "1")
+    loaded = load_input_dataset(PrepareDatasetArguments(input=path, output="unused"))["train"]
+    assert getattr(loaded, "_halo_fused", None) is None
+    tokenizer = load_tokenizer(config)
+    monkeypatch.setenv("HALO_FUSED_TEXT", "0")
+    ref = tokenize_dataset(loaded, tokenizer, config, "train")["input_ids"]
+    assert tokenize_dataset(loaded, tokenizer, config, "train")["input_ids"] == ref
