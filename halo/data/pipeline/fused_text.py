@@ -89,12 +89,22 @@ def _eligible(args: Any, config: Any):
         return None
     native = load_native("fused_tokenize")
     if native is None:
+        logger.warning(
+            "halo/_native/fused_tokenize.so is not built (native/build.sh failed or did not run): reading and "
+            "tokenizing the text with the Python path, which is several times slower."
+        )
         return None
     try:
         chunk = _column_chunk(path, config.text_field)
     except Exception:
         return None
     return None if chunk is None else (native, path, chunk)
+
+
+def native_ready() -> bool:
+    """True when the fused load can run at all, so the encoder is not built on a thread from ``load_tokenizer``: that
+    build holds the GIL, which would hold back the footer read that starts the native decode."""
+    return os.environ.get("HALO_FUSED_TEXT") != "0" and load_native("fused_tokenize") is not None
 
 
 def expects_fused(args: Any, config: Any) -> bool:
