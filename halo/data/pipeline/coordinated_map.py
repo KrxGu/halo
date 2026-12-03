@@ -21,6 +21,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.compute as pc
 from datasets import Dataset, DatasetDict, load_from_disk
+from datasets.table import InMemoryTable
 from datasets import fingerprint as hf_fingerprint
 from multiprocess.reduction import ForkingPickler
 from trl.data_utils import _check_if_columns_can_be_packed, _pack_bfd, _pack_wrapped
@@ -34,11 +35,11 @@ from halo.data.pipeline.map_cache_key import (
 from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_example, report_rejected_rows
 from halo.data.sources.dataset_cache import publish_cached_download
 from halo.env import env_int
-from halo.hardware import available_cpu_count
+from halo.hardware import available_cpu_count, available_host_ram_bytes
 from halo.runtime.collectives import broadcast_from_rank0
 from halo.runtime.consensus import store_join_recorded_failure
 from halo.runtime.filesystem import fs_aware_makedirs, is_fs_load_rank
-from halo.runtime.ranks import get_global_rank, get_local_world_size, is_local_main_process
+from halo.runtime.ranks import get_global_rank, get_local_world_size, is_local_main_process, is_multi_rank_run
 
 logger = logging.getLogger(__name__)
 
@@ -525,6 +526,29 @@ def _write_packed_file(rows: Dataset, seq_length: int, strategy: str, threads: i
     return Dataset.from_file(path)
 
 
+# Share of the host's available RAM a table kept in memory may take, by its estimated size. The same idea as
+# ``datasets.config.IN_MEMORY_MAX_SIZE``, which is a fixed byte limit that is off by default.
+_IN_MEMORY_RAM_SHARE = 0.25
+
+
+def fits_in_memory(estimated_bytes: int) -> bool:
+    """Whether a table of ``estimated_bytes`` is small next to the host's available RAM; unknown RAM says no."""
+    available = available_host_ram_bytes()
+    return available is not None and estimated_bytes <= available * _IN_MEMORY_RAM_SHARE
+
+
+def _pack_in_memory(rows: pa.Table, packer: Callable[[pa.Table, int], pa.Table], seq_length: int, threads: int):
+    """The packed table of ``rows``, each ``_PACK_BATCH_ROWS``-row batch packed alone as in TRL's map, a few batches
+    per thread at a time (Arrow's kernels release the GIL) and joined in order, with no file written."""
+    starts = range(0, rows.num_rows, _PACK_BATCH_ROWS)
+    with ThreadPoolExecutor(threads) as pool:
+        packed = []
+        for first in range(0, len(starts), 4 * threads):
+            chunk = starts[first : first + 4 * threads]
+            packed += pool.map(lambda start: packer(rows.slice(start, _PACK_BATCH_ROWS), seq_length), chunk)
+    return pa.concat_tables(packed)
+
+
 def coordinated_pack(
     dataset: Dataset,
     seq_length: int,
@@ -542,6 +566,22 @@ def coordinated_pack(
     # Wrapped rows once packed without ``seq_lengths``: a distinct name never serves those.
     cache_strategy = "wrapped_documents" if strategy == "wrapped" else strategy
     cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
+    in_memory = (
+        not is_multi_rank_run()
+        and len(documents)
+        and documents._indices is None
+        and documents.format["type"] is None
+        and fits_in_memory(documents.data.nbytes)  # the packed rows are no bigger than the documents
+    )
+    if in_memory:
+        # One process, no cache file: the packed rows stay a table, and the artifact write is the only write.
+        threads = max(1, min(num_proc, -(-len(documents) // _PACK_BATCH_ROWS)))
+        logger.info(f"[{operation_name}] Main (rank {get_global_rank()})...")
+        table = _pack_in_memory(documents.data.table, _TRL_PACKERS[strategy], seq_length, threads)
+        logger.info(f"[{operation_name}] Main (rank {get_global_rank()}) completed")
+        packed = Dataset(InMemoryTable(table), fingerprint=cache_file_name)
+        stamp_cache_key(packed, cache_file_name)
+        return packed
     rows = documents.with_format("arrow")
     threads = max(1, min(num_proc, -(-len(dataset) // _PACK_BATCH_ROWS)))
 

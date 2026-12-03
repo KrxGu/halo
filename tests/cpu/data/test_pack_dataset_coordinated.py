@@ -14,6 +14,7 @@ import pytest
 from datasets import Dataset
 from trl.data_utils import pack_dataset
 
+from halo.data.pipeline import coordinated_map
 from halo.data.pipeline.coordinated_map import _TRL_PACKERS, coordinated_pack
 from halo.data.pipeline.map_cache_key import _RENDER_LIBRARY_VERSIONS, rank_stable_dataset_id, stamp_cache_key
 from halo.data.preprocessed.metadata import _PackingStrategy
@@ -105,6 +106,22 @@ def _rows(dataset: Dataset) -> list[dict]:
 
 
 @pytest.mark.parametrize("strategy", get_args(_PackingStrategy))
+def test_a_pack_that_fits_in_memory_gives_the_cache_files_rows(documents, tmp_path, monkeypatch, strategy):
+    """Small next to the RAM, the pack is a table with no cache file; otherwise the cache file's: same rows, same
+    features, and a fixed fingerprint and stamp."""
+    monkeypatch.setattr(coordinated_map, "available_host_ram_bytes", lambda: 1 << 40)
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "memory"))
+    in_memory = coordinated_pack(documents, _SEQ_LENGTH, strategy, num_proc=3)
+    monkeypatch.setattr(coordinated_map, "available_host_ram_bytes", lambda: 1)
+    monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "file"))
+    on_disk = coordinated_pack(documents, _SEQ_LENGTH, strategy, num_proc=3)
+    assert not in_memory.cache_files and on_disk.cache_files
+    assert _rows(in_memory) == _rows(on_disk)
+    assert in_memory.features == on_disk.features
+    assert in_memory._fingerprint == in_memory._halo_cache_key == on_disk._halo_cache_key
+
+
+@pytest.mark.parametrize("strategy", get_args(_PackingStrategy))
 def test_the_pack_is_trls_single_process_pack_at_any_worker_count(documents, tmp_path, monkeypatch, strategy):
     """Rows, features and format equal TRL's one-process pack at 1, 2 and 3 workers, less the attention_mask the
     collator would drop. TRL's own map at 3 workers packs other rows on this input, so a forwarded worker count
@@ -151,8 +168,10 @@ def test_wrapped_rows_carry_the_lengths_of_their_documents(documents, tmp_path, 
     assert boundaries == document_ends | set(range(_SEQ_LENGTH, consumed + 1, _SEQ_LENGTH)), "pieces cut elsewhere"
 
 
-def test_a_follower_at_another_worker_count_reads_the_writers_cache(documents, tmp_path):
-    """The load rank's pack at 3 workers is what a follower at 1 or 2 workers loads: no new cache file."""
+def test_a_follower_at_another_worker_count_reads_the_writers_cache(documents, tmp_path, monkeypatch):
+    """The load rank's pack at 3 workers is what a follower at 1 or 2 workers loads: no new cache file. The cache file
+    is the cross-rank transport, so the pack is kept out of memory here as it is on several ranks."""
+    monkeypatch.setattr(coordinated_map, "available_host_ram_bytes", lambda: 1)
     cache = tmp_path / "cache"
     written = coordinated_pack(documents, _SEQ_LENGTH, "bfd_split", num_proc=3)
     files = set(os.listdir(cache))
