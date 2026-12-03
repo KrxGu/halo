@@ -1,9 +1,11 @@
 """Dataset loading from S3, the Hub or local disk into the train/test ``DatasetDict`` a trainer reads."""
 
 import hashlib
+import multiprocessing
 import os
 import pickle
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 
 from datasets import Dataset, DatasetDict, concatenate_datasets, load_dataset, load_from_disk
 
@@ -102,6 +104,25 @@ def load_dataset_from_source(path: str) -> Dataset | DatasetDict:
 
     else:
         raise ValueError(f"Unknown dataset source type: {source_type} for path: {path}")
+
+
+@contextmanager
+def prefetching_data_file(path: str) -> Iterator[None]:
+    """Decodes a local data file in a forked child while the body runs, and waits for the child on exit, so the
+    body's successor :func:`load_dataset_from_source` of ``path`` reads the child's datasets cache instead of
+    decoding. Any other source, or a host with no fork, runs the body alone; a child that fails leaves the later load
+    to raise the error."""
+    source_type, _bucket, key = parse_dataset_source(path)
+    is_local_data_file = source_type == "local" and data_file_builder(key) is not None
+    if not is_local_data_file or "fork" not in multiprocessing.get_all_start_methods():
+        yield
+        return
+    child = multiprocessing.get_context("fork").Process(target=load_dataset_from_source, args=(path,), daemon=True)
+    child.start()
+    try:
+        yield
+    finally:
+        child.join()
 
 
 def load_dataset_split(source: str, *, split: str, config: str | None = None) -> Dataset:
