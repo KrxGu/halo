@@ -101,12 +101,6 @@ def _eligible(args: Any, config: Any):
     return None if chunk is None else (native, path, chunk)
 
 
-def native_ready() -> bool:
-    """True when the fused load can run at all, so the encoder is not built on a thread from ``load_tokenizer``: that
-    build holds the GIL, which would hold back the footer read that starts the native decode."""
-    return os.environ.get("HALO_FUSED_TEXT") != "0" and load_native("fused_tokenize") is not None
-
-
 def expects_fused(args: Any, config: Any) -> bool:
     """True when :func:`load_fused` will decode the input itself, so a prefetch of it by a forked child is wasted work."""
     return _eligible(args, config) is not None
@@ -117,43 +111,32 @@ def load_fused(args: Any) -> DatasetDict | None:
     if _remembered is None:
         return None
     tokenizer, config = _remembered
-    entered = time.perf_counter()
     found = _eligible(args, config)
     if found is None:
         return None
-    native, path, chunk = found
-    offset, size, num_values, snappy, max_def, others, names = chunk
+    native, path, (offset, size, num_values, snappy, max_def, others, names) = found
     box: dict[str, Any] = {}
-
-    began = time.perf_counter()
-    eligible = began - entered
 
     def decode() -> None:
         try:
             box["native"] = native.decode_text(path, offset, size, num_values, snappy, max_def)
-            box["decoded"] = time.perf_counter() - began
             box["others"] = pq.read_table(path, columns=others) if others else None
-            box["decode_thread"] = time.perf_counter() - began
         except BaseException as exc:  # reported on the main thread
             box["error"] = exc
 
+    began = time.perf_counter()
     thread = threading.Thread(target=decode)
     thread.start()
-    encoder = None
     try:
         encoder = resolve_text_ids_encoder(tokenizer)  # builds and probes while the decode runs (it holds no GIL)
     finally:
-        built = time.perf_counter() - began
         thread.join()
-        joined = time.perf_counter() - began
     if "error" in box or not hasattr(encoder, "encode_documents"):
         logger.info("Fused text load not used (%s).", box.get("error") or "no gigatoken encoder")
         return None
     text, documents, lengths, valid = box["native"]
-    checking = time.perf_counter()
     if native.has_nul(text) or not verify_document_encoding(tokenizer, encoder):
         return None
-    checked = time.perf_counter() - checking
     lengths = np.asarray(lengths)
     cumulative = np.zeros(len(lengths) + 1, dtype=np.int64)
     np.cumsum(lengths, out=cumulative[1:])
@@ -166,23 +149,16 @@ def load_fused(args: Any) -> DatasetDict | None:
         pa.string(), len(lengths), [validity, pa.py_buffer(offsets), pa.py_buffer(text)], null_count=nulls
     )
     table = box["others"] if box["others"] is not None else pa.table({})
-    table = table.append_column(config.text_field, column)
-    table = table.select(names)
+    table = table.append_column(config.text_field, column).select(names)
     stat = os.stat(path)
     fingerprint = hashlib.sha1(
         f"fused|{path}|{stat.st_size}|{stat.st_mtime_ns}|{config.text_field}".encode()
     ).hexdigest()
     dataset = Dataset(table, fingerprint=fingerprint)
     logger.info(
-        "Fused load: native decode %.2fs, decode thread %.2fs, encoder build+probe %.2fs, joined at %.2fs, "
-        "NUL and buffer-path checks %.2fs, Arrow and Dataset %.2fs, footer %.2fs.",
-        box["decoded"],
-        box["decode_thread"],
-        built,
-        joined,
-        checked,
-        time.perf_counter() - began - joined - checked,
-        eligible,
+        "Fused load: %d rows decoded natively beside the encoder build, %.2fs.",
+        len(lengths),
+        time.perf_counter() - began,
     )
     dataset._halo_fused = _Decoded(
         tokenizer=tokenizer,
