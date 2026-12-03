@@ -96,6 +96,12 @@ def _eligible(args: Any, config: Any):
     return None if chunk is None else (native, path, chunk)
 
 
+def native_ready() -> bool:
+    """True when the fused load can run at all, so the encoder is not built on a thread from ``load_tokenizer``: that
+    build holds the GIL, which would hold back the footer read that starts the native decode."""
+    return os.environ.get("HALO_FUSED_TEXT") != "0" and load_native("fused_tokenize") is not None
+
+
 def expects_fused(args: Any, config: Any) -> bool:
     """True when :func:`load_fused` will decode the input itself, so a prefetch of it by a forked child is wasted work."""
     return _eligible(args, config) is not None
