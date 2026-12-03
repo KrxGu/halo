@@ -12,6 +12,7 @@ import types
 import uuid
 from collections import defaultdict, deque
 from collections.abc import Callable
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
 import datasets
@@ -504,11 +505,24 @@ def coordinated_map_and_filter(
     return filtered
 
 
-def _pack_batches(batch_starts: pa.Table, rows: Dataset, seq_length: int, strategy: str) -> pa.Table:
-    """Packed rows of each ``_PACK_BATCH_ROWS``-row batch from a ``batch_start``, packed alone as in TRL's map."""
+def _write_packed_file(rows: Dataset, seq_length: int, strategy: str, threads: int, path: str) -> Dataset:
+    """Pack each ``_PACK_BATCH_ROWS``-row batch of ``rows`` alone, as in TRL's map, a few batches per thread at a time
+    (Arrow's kernels release the GIL), into one Arrow stream file at ``path``, which a crashed writer never leaves
+    half written."""
     packer = _TRL_PACKERS[strategy]
-    starts = batch_starts.column("batch_start").to_pylist()
-    return pa.concat_tables([packer(rows[start : start + _PACK_BATCH_ROWS], seq_length) for start in starts])
+    starts = range(0, len(rows), _PACK_BATCH_ROWS)
+    temporary = f"{path}.tmp-{uuid.uuid4().hex}"
+    with ThreadPoolExecutor(threads) as pool, pa.OSFile(temporary, "wb") as sink:
+        writer = None
+        for first in range(0, len(starts), 4 * threads):
+            chunk = starts[first : first + 4 * threads]
+            packed = pool.map(lambda start: packer(rows[start : start + _PACK_BATCH_ROWS], seq_length), chunk)
+            table = pa.concat_tables(packed)
+            writer = writer or pa.ipc.new_stream(sink, table.schema)
+            writer.write_table(table)
+        writer.close()
+    os.replace(temporary, path)
+    return Dataset.from_file(path)
 
 
 def coordinated_pack(
@@ -528,24 +542,18 @@ def coordinated_pack(
     # Wrapped rows once packed without ``seq_lengths``: a distinct name never serves those.
     cache_strategy = "wrapped_documents" if strategy == "wrapped" else strategy
     cache_file_name = packed_cache_file_name(documents, cache_strategy, seq_length, split)
-    # Workers split the map's input contiguously at any boundary, so its rows are the batches, never the documents.
-    batch_starts = Dataset.from_dict({"batch_start": list(range(0, len(dataset), _PACK_BATCH_ROWS))})
-    num_proc = max(1, min(num_proc, len(batch_starts)))  # no idle worker, and no datasets warning about one
-    pack = functools.partial(
-        _pack_batches, rows=documents.with_format("arrow"), seq_length=seq_length, strategy=strategy
-    )
-    if _maps_in_workers(num_proc):
-        pack = _PickledOnceCallable(pack, None, cache_file_name)
+    rows = documents.with_format("arrow")
+    threads = max(1, min(num_proc, -(-len(dataset) // _PACK_BATCH_ROWS)))
 
-    def pack_rows(**operation_kwargs) -> Dataset:
+    def pack_rows(cache_file_name: str, **_) -> Dataset:
         if not len(dataset):  # inside the work, so a rank's empty shard raises on every rank
             raise ValueError(f"Cannot pack the {split} split: it has no rows.")
-        return batch_starts.with_format("arrow").map(
-            pack, batched=True, batch_size=1, remove_columns=["batch_start"], desc=operation_name, **operation_kwargs
-        )
+        if os.path.exists(cache_file_name):
+            return Dataset.from_file(cache_file_name)
+        return _write_packed_file(rows, seq_length, strategy, threads, cache_file_name)
 
     packed = coordinated_dataset_operation(
-        pack_rows, dataset=dataset, operation_name=operation_name, num_proc=num_proc, cache_file_name=cache_file_name
+        pack_rows, dataset=dataset, operation_name=operation_name, num_proc=None, cache_file_name=cache_file_name
     )
     # TRL's own restore: the input's format, its format columns joined by the ones the packer added.
     source_format = documents.format
