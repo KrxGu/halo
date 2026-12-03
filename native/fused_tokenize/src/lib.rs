@@ -5,7 +5,7 @@
 //! documents twice: concatenated (the Arrow string buffer) and each followed by a NUL (a gigatoken BytesSource).
 //! Anything else raises, and the Python side falls back to pyarrow. `assemble` turns gigatoken's flat ids and
 //! per-document counts into Halo's truncated, EOS-terminated int64 `input_ids` and `attention_mask` columns.
-use numpy::{IntoPyArray, PyArray1, PyArrayMethods, PyReadonlyArray1};
+use numpy::{IntoPyArray, PyArray1, PyReadonlyArray1};
 use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
