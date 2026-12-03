@@ -48,7 +48,11 @@ def _column_chunk(path: str, text_field: str):
     pf = pq.ParquetFile(path)
     meta = pf.metadata
     names = pf.schema_arrow.names
-    if meta.num_row_groups != 1 or text_field not in names or not pa.types.is_string(pf.schema_arrow.field(text_field).type):
+    if (
+        meta.num_row_groups != 1
+        or text_field not in names
+        or not pa.types.is_string(pf.schema_arrow.field(text_field).type)
+    ):
         return None
     index = names.index(text_field)
     column, schema = meta.row_group(0).column(index), meta.schema.column(index)
@@ -155,12 +159,20 @@ def load_fused(args: Any) -> DatasetDict | None:
     table = table.append_column(config.text_field, column)
     table = table.select(names)
     stat = os.stat(path)
-    fingerprint = hashlib.sha1(f"fused|{path}|{stat.st_size}|{stat.st_mtime_ns}|{config.text_field}".encode()).hexdigest()
+    fingerprint = hashlib.sha1(
+        f"fused|{path}|{stat.st_size}|{stat.st_mtime_ns}|{config.text_field}".encode()
+    ).hexdigest()
     dataset = Dataset(table, fingerprint=fingerprint)
     logger.info(
         "Fused load: native decode %.2fs, decode thread %.2fs, encoder build+probe %.2fs, joined at %.2fs, "
         "NUL and buffer-path checks %.2fs, Arrow and Dataset %.2fs, footer %.2fs.",
-        box["decoded"], box["decode_thread"], built, joined, checked, time.perf_counter() - began - joined - checked, eligible,
+        box["decoded"],
+        box["decode_thread"],
+        built,
+        joined,
+        checked,
+        time.perf_counter() - began - joined - checked,
+        eligible,
     )
     dataset._halo_fused = _Decoded(
         tokenizer=tokenizer,
@@ -197,4 +209,6 @@ def tokenize_fused(dataset: Dataset, tokenizer: PreTrainedTokenizer, config: Any
             "attention_mask": pa.ListArray.from_arrays(offsets, pa.array(mask)),
         }
     )
-    return Dataset(table, fingerprint=hashlib.sha1(f"fused-ids|{dataset._fingerprint}|{cap}|{add_eos}".encode()).hexdigest())
+    return Dataset(
+        table, fingerprint=hashlib.sha1(f"fused-ids|{dataset._fingerprint}|{cap}|{add_eos}".encode()).hexdigest()
+    )
