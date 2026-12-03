@@ -51,3 +51,7 @@ def test_a_failing_child_raises_nothing_and_the_load_raises_the_error(tmp_path, 
         pass
     with pytest.raises(FileNotFoundError):
         load_dataset_from_source(str(missing))
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

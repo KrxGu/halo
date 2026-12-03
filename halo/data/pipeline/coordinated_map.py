@@ -191,7 +191,7 @@ def reject_self_capturing_fn(func: Callable, num_proc: int | None, operation: st
 
 # Callables of the map operations running in this process, by cache key, with the digest of their pickle: pool workers
 # forked after registration hold them.
-_INHERITED_CALLABLES: dict[str, tuple[str, Callable]] = {}
+_inherited_callables: dict[str, tuple[str, Callable]] = {}
 
 
 def _load_map_callable(payload: bytes, cache_key: str) -> Callable:
@@ -202,7 +202,7 @@ def _load_map_callable(payload: bytes, cache_key: str) -> Callable:
 def _load_inherited_callable(digest: str, cache_key: str) -> Callable:
     """The callable a forked worker holds from its parent, which registered it under ``cache_key`` before the pool
     forked; a mismatch raises, as the worker has no payload to rebuild it from."""
-    inherited = _INHERITED_CALLABLES.get(cache_key)
+    inherited = _inherited_callables.get(cache_key)
     if inherited is None or inherited[0] != digest:
         raise RuntimeError(
             f"The map worker holds no inherited callable for {cache_key!r}: it was not forked after the map "
@@ -224,7 +224,7 @@ class _PickledOnceCallable:
         # The pickler the pool's task queue uses, so a worker rebuilds what a per-task pickle would carry.
         self._payload = bytes(ForkingPickler.dumps(self._fn))
         self._digest = hashlib.sha256(self._payload).hexdigest()
-        _INHERITED_CALLABLES[cache_key] = (self._digest, self._fn)
+        _inherited_callables[cache_key] = (self._digest, self._fn)
 
     def __call__(self, *args, **kwargs):
         return self._fn(*args, **kwargs)
@@ -402,7 +402,7 @@ def coordinated_dataset_operation(
         result = run_load_rank_first(functools.partial(operation_fn, **operation_kwargs), operation_name)
     finally:
         # The workers are gone: drop the callable (a tokenizer) a pickled-once map registered for them.
-        _INHERITED_CALLABLES.pop(cache_file_name, None)
+        _inherited_callables.pop(cache_file_name, None)
 
     # HF's _fingerprint/cache_files diverge between writer and loader ranks, so stamp a rank-stable key.
     if isinstance(dataset, DatasetDict):

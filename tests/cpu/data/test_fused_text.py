@@ -10,8 +10,8 @@ import pytest
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 from transformers import PreTrainedTokenizerFast
 
-from halo._native import load as load_native
 from halo.data.pipeline import fused_text
+from halo.data.pipeline.native_library import load_native
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.prepare_dataset_tool import PrepareDatasetArguments, load_input_dataset, load_tokenizer
 from halo.data.preprocessed.tokenization import tokenize_dataset
@@ -171,3 +171,7 @@ def test_load_input_dataset_without_load_tokenizer_first(tmp_path, tokenizer_dir
     monkeypatch.setenv("HALO_FUSED_TEXT", "0")
     ref = tokenize_dataset(loaded, tokenizer, config, "train")["input_ids"]
     assert tokenize_dataset(loaded, tokenizer, config, "train")["input_ids"] == ref
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

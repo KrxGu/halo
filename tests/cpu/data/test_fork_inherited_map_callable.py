@@ -45,7 +45,7 @@ def test_forked_workers_produce_the_one_process_ids(tmp_path, monkeypatch):
     single = _tokenize(tokenizer, 1, str(tmp_path / "one"), monkeypatch)
     forked = _tokenize(tokenizer, 3, str(tmp_path / "three"), monkeypatch)
     assert forked == single
-    assert not coordinated_map_module._INHERITED_CALLABLES
+    assert not coordinated_map_module._inherited_callables
 
 
 @pytest.mark.parametrize("method, carries_bytes", [("fork", False), ("spawn", True)])
@@ -57,4 +57,8 @@ def test_task_carries_bytes_only_off_fork(method, carries_bytes, monkeypatch):
         assert any(isinstance(arg, bytes) for arg in args) is carries_bytes
         assert loader(*args)(["a", "bcd"]) == "bcd"
     finally:
-        coordinated_map_module._INHERITED_CALLABLES.pop("key-of-the-test")
+        coordinated_map_module._inherited_callables.pop("key-of-the-test")
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

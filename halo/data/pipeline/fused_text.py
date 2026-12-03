@@ -16,8 +16,9 @@ import pyarrow.parquet as pq
 from datasets import Dataset, DatasetDict
 from transformers import PreTrainedTokenizer
 
-from halo._native import load as load_native
+from halo.data.pipeline.native_library import load_native
 from halo.data.sources.paths import data_file_builder, parse_dataset_source
+from halo.env import env_flag
 from halo.model_loading.tokenizer_backend import resolve_text_ids_encoder, verify_document_encoding
 
 logger = logging.getLogger(__name__)
@@ -80,7 +81,7 @@ def _column_chunk(path: str, text_field: str):
 def _eligible(args: Any, config: Any):
     """``(native, path, chunk)`` when the load can take the native route for ``config``, else None. Everything but the
     tokenizer, which only ``load_fused`` has seen, is decided here."""
-    if os.environ.get("HALO_FUSED_TEXT") == "0" or int(os.environ.get("WORLD_SIZE", "1")) > 1:
+    if not env_flag("HALO_FUSED_TEXT", True) or int(os.environ.get("WORLD_SIZE", "1")) > 1:
         return None
     if config.mode != "text" or config.tokenizer_backend != "hf" or args.test_size:
         return None
@@ -90,7 +91,7 @@ def _eligible(args: Any, config: Any):
     native = load_native("fused_tokenize")
     if native is None:
         logger.warning(
-            "halo/_native/fused_tokenize.so is missing or does not load on this machine (native/build.sh rebuilds it): "
+            "The fused_tokenize extension is missing or does not load on this machine (native/build.sh rebuilds it): "
             "reading and tokenizing the text with the Python path, which is several times slower."
         )
         return None
