@@ -83,11 +83,14 @@ def _eligible(args: Any, config: Any):
     kind, _bucket, path = parse_dataset_source(args.input)
     if kind != "local" or data_file_builder(path) != "parquet" or not os.path.isfile(path):
         return None
+    t0 = time.perf_counter()
     native = load_native("fused_tokenize")
+    t1 = time.perf_counter()
     if native is None:
         return None
     try:
         chunk = _column_chunk(path, config.text_field)
+        logger.info("TRACE load_native %.3f column_chunk %.3f", t1 - t0, time.perf_counter() - t1)
     except Exception:
         return None
     return None if chunk is None else (native, path, chunk)
