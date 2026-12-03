@@ -226,6 +226,14 @@ class _GigatokenIdsEncoder:
         counts = np.fromiter(map(len, lists), dtype=np.int64, count=len(lists))
         return np.fromiter(itertools.chain.from_iterable(lists), dtype=np.uint32, count=int(counts.sum())), counts
 
+    def encode_documents(self, documents: bytes) -> tuple[np.ndarray, np.ndarray]:
+        """Flat ids and per-document counts of NUL-separated, NUL-free ``documents`` (empty pieces are skipped). Raises
+        unless gigatoken returned the stand-in's flat ``uint32`` ids and ``int64`` counts."""
+        ids, counts = self._batch(gigatoken.BytesSource(documents, separator=b"\0"), flat=True)
+        if ids.dtype != np.uint32 or counts.dtype != np.int64 or int(counts.sum()) != len(ids):
+            raise TypeError("gigatoken returned an unexpected batch shape")
+        return ids, counts
+
     def __reduce__(self):
         return _rebuild_ids_encoder, (self._tokenizer,)
 
@@ -294,3 +302,19 @@ def resolve_text_ids_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[list[s
     future, _, state = _PREFETCHED.pop(id(tokenizer), (None, None, None))
     encoder = future.result() if future is not None and state == _tokenizer_state(tokenizer) else None
     return encoder or _find_gigatoken_encoder(tokenizer) or functools.partial(_encode_with_backend, tokenizer)
+
+
+def verify_document_encoding(tokenizer: PreTrainedTokenizer, encoder: _GigatokenIdsEncoder) -> bool:
+    """True when the buffer path returns the per-text path's ids on the probe texts, row by row."""
+    probes = [*_equivalence_probes(tokenizer), *_BATCH_PROBE_TEXTS]
+    if any("\0" in text for text in probes):
+        return False
+    try:
+        ids, counts = encoder.encode_documents("\0".join(probes).encode() + b"\0")
+        expected = [row for row in encoder(probes) if row]
+    except Exception:
+        return False
+    ends = np.cumsum(counts)
+    return len(expected) == len(counts) and all(
+        ids[end - count : end].tolist() == row for row, end, count in zip(expected, ends, counts, strict=True)
+    )

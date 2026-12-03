@@ -1,0 +1,22 @@
+[package]
+name = "fused_tokenize"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "fused_tokenize"
+crate-type = ["cdylib"]
+
+[dependencies]
+pyo3 = "0.26"
+numpy = "0.26"
+rayon = "1.10"
+snap = "1.1"
+memmap2 = "0.9"
+memchr = "2.7"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 4
+panic = "abort"

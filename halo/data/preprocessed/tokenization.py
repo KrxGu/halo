@@ -21,6 +21,7 @@ from halo.data.completion_spans import (
 )
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS, reject_unsupported_media_parts, resolve_json_value
 from halo.data.pipeline.coordinated_map import coordinated_filter, coordinated_map, resolve_map_num_proc
+from halo.data.pipeline.fused_text import tokenize_fused
 from halo.data.pipeline.rejected_rows import is_valid_example, report_rejected_rows
 from halo.data.pipeline.text_rows import build_chat_row_processor, build_text_batch_processor, text_render_kwargs
 from halo.data.pipeline.vlm_rows import build_vlm_history
@@ -170,7 +171,7 @@ def _tokenize_text(
 ) -> Dataset:
     """Raw text in batches, its rejected documents dropped inside the map. A packed artifact leaves the overflow to
     the strategy. The features are fixed so a batch that drops every document still casts."""
-    tokenized = coordinated_map(
+    tokenized = tokenize_fused(dataset, tokenizer, config) or coordinated_map(
         dataset,
         build_text_batch_processor(
             resolve_text_ids_encoder(tokenizer),
