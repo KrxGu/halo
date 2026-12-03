@@ -116,6 +116,10 @@ def _equivalence_probes(tokenizer: PreTrainedTokenizer) -> list[str]:
     return probes
 
 
+def _batch_probes(tokenizer: PreTrainedTokenizer) -> list[str]:
+    return [*_equivalence_probes(tokenizer), *_BATCH_PROBE_TEXTS]
+
+
 def _verify_backend_equivalence(tokenizer: PreTrainedTokenizer, proxy: GigatokenTokenizerProxy) -> None:
     """Raise if the proxy and the HF tokenizer disagree on any probe's token IDs, untruncated or truncated."""
     for text in _equivalence_probes(tokenizer):
@@ -186,22 +190,23 @@ class _GigatokenIdsEncoder:
         self._tokenizer = tokenizer
         self._encoder = gigatoken.Tokenizer(tokenizer)
 
-    def _batch(self, texts: list[str], flat: bool):
+    def _batch(self, texts, flat: bool):
         """gigatoken's batch encode. Its first call imports awkward (~0.75 s) to build the array result; with a stand-in
-        module in place for the call it returns ``(flat ids, counts)`` and the lists need no awkward at all. The
-        stand-in is only installed when awkward is not loaded, and is gone when the call returns."""
+        module in place for the call it returns ``(flat ids, counts)`` instead, and the lists need no awkward at all."""
         if self._encoder is None:
             self._encoder = gigatoken.Tokenizer(self._tokenizer)
         call = self._encoder.encode_batch if flat else self._encoder.encode_batch_list
-        if "awkward" in sys.modules:
-            return call(texts)
+        loaded = sys.modules.get("awkward")
         sys.modules["awkward"] = types.SimpleNamespace(
             Array=type("Array", (), {}), unflatten=lambda ids, counts: (ids, counts)
         )
         try:
             return call(texts)
         finally:
-            del sys.modules["awkward"]
+            if loaded is None:
+                del sys.modules["awkward"]
+            else:
+                sys.modules["awkward"] = loaded
 
     def __call__(self, texts: list[str]) -> list[list[int]]:
         return self._batch(texts, flat=False)
@@ -209,18 +214,12 @@ class _GigatokenIdsEncoder:
     def encode_flat(self, texts: list[str]) -> tuple[np.ndarray, np.ndarray]:
         """The ids of every text as one flat array, and each text's id count: no Python list per text."""
         try:
-            result = self._batch(texts, flat=True)
-            if isinstance(result, tuple):
-                ids, counts = result
-            else:  # awkward was already loaded: the real array
-                import awkward as ak  # noqa: PLC0415 — only when awkward is already loaded
-
-                ids, counts = np.asarray(ak.flatten(result)), np.asarray(ak.num(result))
-            if isinstance(ids, np.ndarray) and isinstance(counts, np.ndarray) and ids.size == counts.sum():
+            ids, counts = self._batch(texts, flat=True)
+            if ids.size == counts.sum():
                 return ids, counts
-        except Exception:  # an awkward result, or any binding that differs: the list path below
+        except Exception:  # a binding whose batch result differs from the pinned one's: the list path below
             pass
-        lists = self._batch(texts, flat=False)
+        lists = self(texts)
         counts = np.fromiter(map(len, lists), dtype=np.int64, count=len(lists))
         return np.fromiter(itertools.chain.from_iterable(lists), dtype=np.uint32, count=int(counts.sum())), counts
 
@@ -252,7 +251,7 @@ def _find_gigatoken_encoder(tokenizer: PreTrainedTokenizer) -> _GigatokenIdsEnco
     if tokenizer.split_special_tokens:
         logger.info("The tokenizer splits special tokens, which gigatoken does not: encoding with its own backend.")
         return None
-    probes = [*_equivalence_probes(tokenizer), *_BATCH_PROBE_TEXTS]
+    probes = _batch_probes(tokenizer)
     try:
         encoder = _GigatokenIdsEncoder(tokenizer)
         expected = _encode_with_backend(tokenizer, probes)
@@ -284,7 +283,7 @@ def resolve_text_ids_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[list[s
 
 def verify_document_encoding(tokenizer: PreTrainedTokenizer, encoder: _GigatokenIdsEncoder) -> bool:
     """True when the buffer path returns the per-text path's ids on the probe texts, row by row."""
-    probes = [*_equivalence_probes(tokenizer), *_BATCH_PROBE_TEXTS]
+    probes = _batch_probes(tokenizer)
     if any("\0" in text for text in probes):
         return False
     try:
