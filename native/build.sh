@@ -17,7 +17,7 @@ build() {
   for d in native/*/; do
     [ -f "$d/Cargo.toml" ] || continue
     n=$(basename "$d")
-    ( cd "$d" && cargo build --release --quiet )
+    ( cd "$d" && cargo build --release --quiet $([ -d vendor ] && echo --offline) )
     lib=$(ls "$CARGO_TARGET_DIR"/release/lib"${n//-/_}".so "$CARGO_TARGET_DIR"/release/lib"${n//-/_}".dylib 2>/dev/null | head -1)
     [ -n "$lib" ] || { echo "native: no cdylib for $n" >&2; continue; }
     mkdir -p halo/_native
