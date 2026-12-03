@@ -506,19 +506,24 @@ def coordinated_map_and_filter(
     return filtered
 
 
-def _write_packed_file(rows: Dataset, seq_length: int, strategy: str, threads: int, path: str) -> Dataset:
-    """Pack each ``_PACK_BATCH_ROWS``-row batch of ``rows`` alone, as in TRL's map, a few batches per thread at a time
-    (Arrow's kernels release the GIL), into one Arrow stream file at ``path``, which a crashed writer never leaves
-    half written."""
+def _packed_batches(batch_at: Callable[[int], pa.Table], num_rows: int, strategy: str, seq_length: int, threads: int):
+    """Each ``_PACK_BATCH_ROWS``-row batch of ``num_rows`` rows (``batch_at(first row)``) packed alone, as in TRL's map, a
+    few batches per thread at a time (Arrow's kernels release the GIL), the packed tables yielded in order."""
     packer = _TRL_PACKERS[strategy]
-    starts = range(0, len(rows), _PACK_BATCH_ROWS)
-    temporary = f"{path}.tmp-{uuid.uuid4().hex}"
-    with ThreadPoolExecutor(threads) as pool, pa.OSFile(temporary, "wb") as sink:
-        writer = None
+    starts = range(0, num_rows, _PACK_BATCH_ROWS)
+    with ThreadPoolExecutor(threads) as pool:
         for first in range(0, len(starts), 4 * threads):
-            chunk = starts[first : first + 4 * threads]
-            packed = pool.map(lambda start: packer(rows[start : start + _PACK_BATCH_ROWS], seq_length), chunk)
-            table = pa.concat_tables(packed)
+            yield from pool.map(lambda start: packer(batch_at(start), seq_length), starts[first : first + 4 * threads])
+
+
+def _write_packed_file(rows: Dataset, seq_length: int, strategy: str, threads: int, path: str) -> Dataset:
+    """The packed ``rows`` in one Arrow stream file at ``path``, which a crashed writer never leaves half written."""
+    temporary = f"{path}.tmp-{uuid.uuid4().hex}"
+    with pa.OSFile(temporary, "wb") as sink:
+        writer = None
+        for table in _packed_batches(
+            lambda start: rows[start : start + _PACK_BATCH_ROWS], len(rows), strategy, seq_length, threads
+        ):
             writer = writer or pa.ipc.new_stream(sink, table.schema)
             writer.write_table(table)
         writer.close()
@@ -535,18 +540,6 @@ def fits_in_memory(estimated_bytes: int) -> bool:
     """Whether a table of ``estimated_bytes`` is small next to the host's available RAM; unknown RAM says no."""
     available = available_host_ram_bytes()
     return available is not None and estimated_bytes <= available * _IN_MEMORY_RAM_SHARE
-
-
-def _pack_in_memory(rows: pa.Table, packer: Callable[[pa.Table, int], pa.Table], seq_length: int, threads: int):
-    """The packed table of ``rows``, each ``_PACK_BATCH_ROWS``-row batch packed alone as in TRL's map, a few batches
-    per thread at a time (Arrow's kernels release the GIL) and joined in order, with no file written."""
-    starts = range(0, rows.num_rows, _PACK_BATCH_ROWS)
-    with ThreadPoolExecutor(threads) as pool:
-        packed = []
-        for first in range(0, len(starts), 4 * threads):
-            chunk = starts[first : first + 4 * threads]
-            packed += pool.map(lambda start: packer(rows.slice(start, _PACK_BATCH_ROWS), seq_length), chunk)
-    return pa.concat_tables(packed)
 
 
 def coordinated_pack(
@@ -577,7 +570,11 @@ def coordinated_pack(
         # One process, no cache file: the packed rows stay a table, and the artifact write is the only write.
         threads = max(1, min(num_proc, -(-len(documents) // _PACK_BATCH_ROWS)))
         logger.info(f"[{operation_name}] Main (rank {get_global_rank()})...")
-        table = _pack_in_memory(documents.data.table, _TRL_PACKERS[strategy], seq_length, threads)
+        source = documents.data.table
+        batches = _packed_batches(
+            lambda start: source.slice(start, _PACK_BATCH_ROWS), len(documents), strategy, seq_length, threads
+        )
+        table = pa.concat_tables(batches)
         logger.info(f"[{operation_name}] Main (rank {get_global_rank()}) completed")
         packed = Dataset(InMemoryTable(table), fingerprint=cache_file_name)
         stamp_cache_key(packed, cache_file_name)
