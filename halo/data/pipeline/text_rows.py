@@ -163,11 +163,10 @@ def build_text_batch_processor(
     append_eos: bool = True,
     truncate: bool = True,
 ) -> Callable[[dict[str, list]], pa.Table]:
-    """Batched map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries. A
-    document that is not text, is empty or encodes to nothing is dropped in the batch, so no filter pass follows; the
-    map removes every source column, which lets a batch shrink. ``truncate=False`` when packing leaves the overflow to
-    the strategy (``bfd_split`` keeps it, ``bfd`` drops it). The batch is returned as Arrow ``list<int64>`` columns,
-    built from one flat values array and the row offsets, the mask sharing the offsets, so the writer casts nothing."""
+    """Batched map for raw-text (pretraining) documents: a trailing EOS per document so packing keeps boundaries.
+    Documents that are not text, are empty or encode to nothing are dropped here, so no filter pass follows.
+    ``truncate=False`` when packing leaves the overflow to the strategy (``bfd_split`` keeps it, ``bfd`` drops it).
+    The batch is Arrow ``list<int64>`` columns built from flat values and offsets, so the writer casts nothing."""
     add_eos = append_eos and eos_token_id is not None
     # Reserve the last slot for EOS before appending, so an at/over-max_length doc keeps its EOS.
     cap = (max_length - 1 if add_eos else max_length) if truncate else None
