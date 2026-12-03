@@ -103,6 +103,7 @@ def load_fused(args: Any) -> DatasetDict | None:
     if _remembered is None:
         return None
     tokenizer, config = _remembered
+    entered = time.perf_counter()
     found = _eligible(args, config)
     if found is None:
         return None
@@ -111,6 +112,7 @@ def load_fused(args: Any) -> DatasetDict | None:
     box: dict[str, Any] = {}
 
     began = time.perf_counter()
+    eligible = began - entered
 
     def decode() -> None:
         try:
@@ -134,8 +136,10 @@ def load_fused(args: Any) -> DatasetDict | None:
         logger.info("Fused text load not used (%s).", box.get("error") or "no gigatoken encoder")
         return None
     text, documents, lengths, valid = box["native"]
+    checking = time.perf_counter()
     if native.has_nul(text) or not verify_document_encoding(tokenizer, encoder):
         return None
+    checked = time.perf_counter() - checking
     lengths = np.asarray(lengths)
     cumulative = np.zeros(len(lengths) + 1, dtype=np.int64)
     np.cumsum(lengths, out=cumulative[1:])
@@ -155,8 +159,8 @@ def load_fused(args: Any) -> DatasetDict | None:
     dataset = Dataset(table, fingerprint=fingerprint)
     logger.info(
         "Fused load: native decode %.2fs, decode thread %.2fs, encoder build+probe %.2fs, joined at %.2fs, "
-        "Arrow and Dataset %.2fs.",
-        box["decoded"], box["decode_thread"], built, joined, time.perf_counter() - began - joined,
+        "NUL and buffer-path checks %.2fs, Arrow and Dataset %.2fs, footer %.2fs.",
+        box["decoded"], box["decode_thread"], built, joined, checked, time.perf_counter() - began - joined - checked, eligible,
     )
     dataset._halo_fused = _Decoded(
         tokenizer=tokenizer,
