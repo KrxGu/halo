@@ -1,0 +1,6 @@
+# The crates this extension depends on are vendored (checksums from Cargo.lock): the build needs no registry access.
+[source.crates-io]
+replace-with = "vendored-sources"
+
+[source.vendored-sources]
+directory = "vendor"
