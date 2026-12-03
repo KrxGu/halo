@@ -5,6 +5,8 @@ __pycache__/
 
 # C extensions
 *.so
+# The prebuilt extension is committed (native/build.sh rebuilds it)
+!halo/_native/fused_tokenize.so
 
 wandb/
 /data/

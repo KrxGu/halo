@@ -90,8 +90,8 @@ def _eligible(args: Any, config: Any):
     native = load_native("fused_tokenize")
     if native is None:
         logger.warning(
-            "halo/_native/fused_tokenize.so is not built (native/build.sh failed or did not run): reading and "
-            "tokenizing the text with the Python path, which is several times slower."
+            "halo/_native/fused_tokenize.so is missing or does not load on this machine (native/build.sh rebuilds it): "
+            "reading and tokenizing the text with the Python path, which is several times slower."
         )
         return None
     try:
