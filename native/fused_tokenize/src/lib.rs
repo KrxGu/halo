@@ -77,16 +77,41 @@ fn has_nul(py: Python<'_>, data: &Bound<'_, PyBytes>) -> bool {
     py.detach(|| bytes.par_chunks(1 << 22).any(|c| memchr::memchr(0, c).is_some()))
 }
 
+/// Cut each kept document's ids into its slot of `values` (`take` ids, then `eos` when `add_eos`), on rayon.
+fn fill_ids<T: Copy + Send + Sync>(
+    values: &mut [T],
+    kept: &[(usize, usize, usize)],
+    flat: &[u32],
+    eos: T,
+    add_eos: bool,
+    conv: impl Fn(u32) -> T + Sync,
+) {
+    let parts = carve(values, kept.iter().map(|k| k.2));
+    parts.into_par_iter().zip(kept.par_iter()).for_each(|(dst, &(start, take, _))| {
+        for (d, &s) in dst.iter_mut().zip(&flat[start..start + take]) {
+            *d = conv(s);
+        }
+        if add_eos {
+            dst[take] = eos;
+        }
+    });
+}
+
 /// Halo's id columns from gigatoken's output: each document's ids cut to `cap` (when >= 0), `eos` appended (when
-/// >= 0), documents left empty dropped. Returns `(input_ids int64, attention_mask int64 ones, offsets int32)`.
+/// >= 0), documents left empty dropped. Returns `(input_ids, attention_mask, offsets int32)`: the ids are int64 when
+/// `wide` and int32 otherwise (the caller guarantees every id and `eos` fit), and the mask is int64 ones, or None
+/// unless `with_mask`.
 #[pyfunction]
+#[pyo3(signature = (flat, counts, cap, eos, wide=true, with_mask=true))]
 fn assemble<'py>(
     py: Python<'py>,
     flat: PyReadonlyArray1<'py, u32>,
     counts: PyReadonlyArray1<'py, i64>,
     cap: i64,
     eos: i64,
-) -> PyResult<(Bound<'py, PyArray1<i64>>, Bound<'py, PyArray1<i64>>, Bound<'py, PyArray1<i32>>)> {
+    wide: bool,
+    with_mask: bool,
+) -> PyResult<(Bound<'py, PyAny>, Option<Bound<'py, PyArray1<i64>>>, Bound<'py, PyArray1<i32>>)> {
     let flat = flat.as_slice()?;
     let counts = counts.as_slice()?;
     let add_eos = eos >= 0;
@@ -107,26 +132,29 @@ fn assemble<'py>(
     if pos != flat.len() || total >= i32::MAX as usize {
         return Err(PyValueError::new_err("counts do not match the flat ids, or the ids overflow int32 offsets"));
     }
+    if !wide && eos > i32::MAX as i64 {
+        return Err(PyValueError::new_err("eos does not fit int32 ids"));
+    }
     let mut offsets: Vec<i32> = starts.iter().map(|&s| s as i32).collect();
     offsets.push(total as i32);
-    let mut values = vec![0i64; total];
-    let mask = {
-        let mut ones = vec![0i64; total];
+    let mut ones = if with_mask { vec![0i64; total] } else { Vec::new() };
+    let ids: Bound<'py, PyAny> = if wide {
+        let mut values = vec![0i64; total];
         py.detach(|| {
-            let parts = carve(&mut values, kept.iter().map(|k| k.2));
-            parts.into_par_iter().zip(kept.par_iter()).for_each(|(dst, &(start, take, _))| {
-                for (d, &s) in dst.iter_mut().zip(&flat[start..start + take]) {
-                    *d = s as i64;
-                }
-                if add_eos {
-                    dst[take] = eos;
-                }
-            });
+            fill_ids(&mut values, &kept, flat, eos, add_eos, |s| s as i64);
             ones.par_chunks_mut(1 << 16).for_each(|c| c.fill(1));
         });
-        ones
+        values.into_pyarray(py).into_any()
+    } else {
+        let mut values = vec![0i32; total];
+        py.detach(|| {
+            fill_ids(&mut values, &kept, flat, eos as i32, add_eos, |s| s as i32);
+            ones.par_chunks_mut(1 << 16).for_each(|c| c.fill(1));
+        });
+        values.into_pyarray(py).into_any()
     };
-    Ok((values.into_pyarray(py), mask.into_pyarray(py), offsets.into_pyarray(py)))
+    let mask = if with_mask { Some(ones.into_pyarray(py)) } else { None };
+    Ok((ids, mask, offsets.into_pyarray(py)))
 }
 
 #[pymodule]

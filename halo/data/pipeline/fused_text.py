@@ -172,7 +172,7 @@ def load_fused(args: Any) -> DatasetDict | None:
 
 
 def tokenize_fused(dataset: Dataset, tokenizer: PreTrainedTokenizer, config: Any) -> Dataset | None:
-    """The ``input_ids`` / ``attention_mask`` Dataset ``_tokenize_text``'s map would build over ``dataset``, or None
+    """The ``input_ids`` (int32 when they fit) and, unless packing, ``attention_mask`` Dataset ``_tokenize_text``'s map would build over ``dataset``, or None
     when ``dataset`` was not loaded by :func:`load_fused` for this tokenizer and column."""
     state = getattr(dataset, "_halo_fused", None)
     if state is None or state.tokenizer is not tokenizer or state.text_field != config.text_field:
@@ -185,17 +185,20 @@ def tokenize_fused(dataset: Dataset, tokenizer: PreTrainedTokenizer, config: Any
         dataset._halo_fused = None
         if len(counts) != state.kept_rows:
             return None
-        values, mask, offsets = native.assemble(flat, counts, cap, tokenizer.eos_token_id if add_eos else -1)
+        eos = tokenizer.eos_token_id if add_eos else -1
+        # int32 ids (half the bytes to write and read) when every id fits; a packed artifact drops the mask first thing.
+        wide = max(len(tokenizer), eos + 1) >= 2**31
+        values, mask, offsets = native.assemble(flat, counts, cap, eos, wide, not config.pack_sequences)
     except Exception as exc:
         logger.warning("Fused tokenization failed (%s: %s): tokenizing with the map.", type(exc).__name__, exc)
         return None
     offsets = pa.array(offsets)
-    table = pa.table(
-        {
-            "input_ids": pa.ListArray.from_arrays(offsets, pa.array(values)),
-            "attention_mask": pa.ListArray.from_arrays(offsets, pa.array(mask)),
-        }
-    )
+    columns = {"input_ids": pa.ListArray.from_arrays(offsets, pa.array(values))}
+    if mask is not None:
+        columns["attention_mask"] = pa.ListArray.from_arrays(offsets, pa.array(mask))
     return Dataset(
-        table, fingerprint=hashlib.sha1(f"fused-ids|{dataset._fingerprint}|{cap}|{add_eos}".encode()).hexdigest()
+        pa.table(columns),
+        fingerprint=hashlib.sha1(
+            f"fused-ids|{dataset._fingerprint}|{cap}|{add_eos}|{values.dtype}|{mask is not None}".encode()
+        ).hexdigest(),
     )

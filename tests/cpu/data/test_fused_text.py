@@ -70,14 +70,15 @@ def _bake(path, config, monkeypatch, fused: bool):
     loaded = load_input_dataset(PrepareDatasetArguments(input=path, output="unused"))["train"]
     ran = getattr(loaded, "_halo_fused", None) is not None
     out = tokenize_dataset(loaded, tokenizer, config, "train")
-    return out["input_ids"], out["attention_mask"], ran
+    return out["input_ids"], out["attention_mask"] if "attention_mask" in out.column_names else None, ran
 
 
 def _assert_same_as_ordinary(path, config, monkeypatch, *, fused_expected: bool):
     ids, mask, ran = _bake(path, config, monkeypatch, fused=True)
     ref_ids, ref_mask, ref_ran = _bake(path, config, monkeypatch, fused=False)
     assert ran is fused_expected and not ref_ran
-    assert ids == ref_ids and mask == ref_mask
+    assert ids == ref_ids
+    assert mask == (None if fused_expected and config.pack_sequences else ref_mask)  # the fused packed bake has no mask
     assert ids
 
 
@@ -171,6 +172,39 @@ def test_load_input_dataset_without_load_tokenizer_first(tmp_path, tokenizer_dir
     monkeypatch.setenv("HALO_FUSED_TEXT", "0")
     ref = tokenize_dataset(loaded, tokenizer, config, "train")["input_ids"]
     assert tokenize_dataset(loaded, tokenizer, config, "train")["input_ids"] == ref
+
+
+@pytest.mark.parametrize("pack", [True, False])
+def test_ids_are_int32_and_only_an_unpacked_bake_keeps_the_mask(tmp_path, tokenizer_dir, monkeypatch, pack):
+    path = _write(tmp_path / "w.parquet", _mixed_docs())
+    config = _config(tokenizer_dir, pack_sequences=pack)
+    monkeypatch.setenv("HALO_FUSED_TEXT", "1")
+    tokenizer = load_tokenizer(config)
+    loaded = load_input_dataset(PrepareDatasetArguments(input=path, output="unused"))["train"]
+    out = tokenize_dataset(loaded, tokenizer, config, "train")
+    assert out.features["input_ids"].feature.dtype == "int32"
+    assert ("attention_mask" in out.column_names) is (not pack)
+
+
+def test_packed_rows_of_int32_ids_match_the_ordinary_pack_and_collate(tmp_path, tokenizer_dir, monkeypatch):
+    from halo.data.collators.packing import DataCollatorWithPacking
+    from halo.data.pipeline.coordinated_map import coordinated_pack
+
+    path = _write(tmp_path / "k.parquet", _mixed_docs())
+    config = _config(tokenizer_dir, pack_sequences=True)
+    packed = {}
+    for fused in (True, False):
+        monkeypatch.setenv("HALO_FUSED_TEXT", "1" if fused else "0")
+        tokenizer = load_tokenizer(config)
+        loaded = load_input_dataset(PrepareDatasetArguments(input=path, output="unused"))["train"]
+        rows = tokenize_dataset(loaded, tokenizer, config, "train")
+        packed[fused] = coordinated_pack(rows, seq_length=64, strategy="bfd", num_proc=2)
+    assert packed[True]["input_ids"] == packed[False]["input_ids"]
+    assert packed[True]["seq_lengths"] == packed[False]["seq_lengths"]
+    assert packed[True].features["input_ids"].feature.dtype == "int32"
+    batch = DataCollatorWithPacking(tokenizer)([packed[True][i] for i in range(3)])
+    assert batch["input_ids"].dtype.is_floating_point is False and "attention_mask" not in batch
+    assert batch["labels"].dtype == batch["input_ids"].dtype
 
 
 if __name__ == "__main__":
