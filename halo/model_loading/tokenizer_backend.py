@@ -9,6 +9,7 @@ import logging
 import sys
 import types
 from collections.abc import Callable
+from concurrent.futures import Future, ThreadPoolExecutor
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
 import numpy as np
@@ -262,6 +263,24 @@ def _find_gigatoken_encoder(tokenizer: PreTrainedTokenizer) -> _GigatokenIdsEnco
     return encoder
 
 
+_PREFETCHED: dict[int, tuple[Future, PreTrainedTokenizer, tuple]] = {}
+
+
+def _tokenizer_state(tokenizer: PreTrainedTokenizer) -> tuple:
+    return len(tokenizer), tokenizer.split_special_tokens, tokenizer.eos_token_id
+
+
+def prefetch_text_ids_encoder(tokenizer: PreTrainedTokenizer) -> None:
+    """Start building and probing the gigatoken encoder on a thread, so the work overlaps whatever the caller does
+    next (the sample's decode releases the GIL). :func:`resolve_text_ids_encoder` joins it; a tokenizer that changed
+    since is encoded for afresh."""
+    if gigatoken is None or not _uses_stock_fast_call(tokenizer):
+        return
+    pool = ThreadPoolExecutor(1)
+    _PREFETCHED[id(tokenizer)] = (pool.submit(_find_gigatoken_encoder, tokenizer), tokenizer, _tokenizer_state(tokenizer))
+    pool.shutdown(wait=False)
+
+
 def resolve_text_ids_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[list[str]], list[list[int]]]:
     """A batch encoder of texts to ids with no special tokens and no truncation, the ids of
     ``tokenizer(text, add_special_tokens=False, truncation=False)``. A stock fast tokenizer encodes through
@@ -272,4 +291,6 @@ def resolve_text_ids_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[list[s
         return lambda texts: [
             tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts
         ]
-    return _find_gigatoken_encoder(tokenizer) or functools.partial(_encode_with_backend, tokenizer)
+    future, _, state = _PREFETCHED.pop(id(tokenizer), (None, None, None))
+    encoder = future.result() if future is not None and state == _tokenizer_state(tokenizer) else None
+    return encoder or _find_gigatoken_encoder(tokenizer) or functools.partial(_encode_with_backend, tokenizer)
