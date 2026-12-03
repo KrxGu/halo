@@ -6,6 +6,7 @@ import hashlib
 import logging
 import os
 import threading
+import time
 from dataclasses import dataclass
 from typing import Any
 
@@ -94,10 +95,14 @@ def load_fused(args: Any) -> DatasetDict | None:
     offset, size, num_values, snappy, max_def, others, names = chunk
     box: dict[str, Any] = {}
 
+    began = time.perf_counter()
+
     def decode() -> None:
         try:
             box["native"] = native.decode_text(path, offset, size, num_values, snappy, max_def)
+            box["decoded"] = time.perf_counter() - began
             box["others"] = pq.read_table(path, columns=others) if others else None
+            box["decode_thread"] = time.perf_counter() - began
         except BaseException as exc:  # reported on the main thread
             box["error"] = exc
 
@@ -107,7 +112,9 @@ def load_fused(args: Any) -> DatasetDict | None:
     try:
         encoder = resolve_text_ids_encoder(tokenizer)  # builds and probes while the decode runs (it holds no GIL)
     finally:
+        built = time.perf_counter() - began
         thread.join()
+        joined = time.perf_counter() - began
     if "error" in box or not hasattr(encoder, "encode_documents"):
         logger.info("Fused text load not used (%s).", box.get("error") or "no gigatoken encoder")
         return None
@@ -131,6 +138,11 @@ def load_fused(args: Any) -> DatasetDict | None:
     stat = os.stat(path)
     fingerprint = hashlib.sha1(f"fused|{path}|{stat.st_size}|{stat.st_mtime_ns}|{config.text_field}".encode()).hexdigest()
     dataset = Dataset(table, fingerprint=fingerprint)
+    logger.info(
+        "Fused load: native decode %.2fs, decode thread %.2fs, encoder build+probe %.2fs, joined at %.2fs, "
+        "Arrow and Dataset %.2fs.",
+        box["decoded"], box["decode_thread"], built, joined, time.perf_counter() - began - joined,
+    )
     dataset._halo_fused = _Decoded(
         tokenizer=tokenizer,
         text_field=config.text_field,
