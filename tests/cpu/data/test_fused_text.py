@@ -10,7 +10,9 @@ import pytest
 from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
 from transformers import PreTrainedTokenizerFast
 
+from halo.data.collators.packing import DataCollatorWithPacking
 from halo.data.pipeline import fused_text
+from halo.data.pipeline.coordinated_map import coordinated_pack
 from halo.data.pipeline.native_library import load_native
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.prepare_dataset_tool import PrepareDatasetArguments, load_input_dataset, load_tokenizer
@@ -78,7 +80,9 @@ def _assert_same_as_ordinary(path, config, monkeypatch, *, fused_expected: bool)
     ref_ids, ref_mask, ref_ran = _bake(path, config, monkeypatch, fused=False)
     assert ran is fused_expected and not ref_ran
     assert ids == ref_ids
-    assert mask == (None if fused_expected and config.pack_sequences else ref_mask)  # the fused packed bake has no mask
+    assert mask == (
+        None if fused_expected and config.pack_sequences else ref_mask
+    )  # the fused packed bake has no mask
     assert ids
 
 
@@ -187,9 +191,6 @@ def test_ids_are_int32_and_only_an_unpacked_bake_keeps_the_mask(tmp_path, tokeni
 
 
 def test_packed_rows_of_int32_ids_match_the_ordinary_pack_and_collate(tmp_path, tokenizer_dir, monkeypatch):
-    from halo.data.collators.packing import DataCollatorWithPacking
-    from halo.data.pipeline.coordinated_map import coordinated_pack
-
     path = _write(tmp_path / "k.parquet", _mixed_docs())
     config = _config(tokenizer_dir, pack_sequences=True)
     packed = {}
