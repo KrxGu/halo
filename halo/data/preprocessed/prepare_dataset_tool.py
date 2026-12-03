@@ -20,7 +20,7 @@ from halo.checkpoint.atomic import DISPLACED_SUFFIX, clear_staging_path
 from halo.data.collators.collator_rules import reject_unpackable_family
 from halo.data.conversation import TEMPLATE_COLUMN_KNOBS
 from halo.data.pipeline.coordinated_map import dataset_num_proc_override, ensure_cache_dir, scratch_dataset_maps
-from halo.data.pipeline.fused_text import load_fused, remember_tokenizer
+from halo.data.pipeline.fused_text import expects_fused, load_fused, remember_tokenizer
 from halo.data.preprocessed.metadata import PreprocessingConfig
 from halo.data.preprocessed.preparation import preprocess_dataset
 from halo.data.render_columns import reject_missing_render_column
@@ -349,7 +349,7 @@ def run_dataset_preparation(args: PrepareDatasetArguments, config: Preprocessing
             staged = stage_local_output(destination, args.overwrite)
         else:
             staged = stage_remote_output(output_type, output_key, scratch, args)
-        with prefetching_data_file(args.input):
+        with contextlib.nullcontext() if expects_fused(args, config) else prefetching_data_file(args.input):
             tokenizer_or_processor = load_vlm_processor(config) if config.is_vlm else load_tokenizer(config)
         dataset = load_input_dataset(args)
         require_declared_columns(dataset, config, args.input)

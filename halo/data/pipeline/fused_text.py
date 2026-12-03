@@ -73,11 +73,11 @@ def _column_chunk(path: str, text_field: str):
     )
 
 
-def load_fused(args: Any) -> DatasetDict | None:
-    """The input as a ``train`` DatasetDict whose text column came from the native decode, or None to load as usual."""
-    if _remembered is None or os.environ.get("HALO_FUSED_TEXT") == "0" or int(os.environ.get("WORLD_SIZE", "1")) > 1:
+def _eligible(args: Any, config: Any):
+    """``(native, path, chunk)`` when the load can take the native route for ``config``, else None. Everything but the
+    tokenizer, which only ``load_fused`` has seen, is decided here."""
+    if os.environ.get("HALO_FUSED_TEXT") == "0" or int(os.environ.get("WORLD_SIZE", "1")) > 1:
         return None
-    tokenizer, config = _remembered
     if config.mode != "text" or config.tokenizer_backend != "hf" or args.test_size:
         return None
     kind, _bucket, path = parse_dataset_source(args.input)
@@ -90,8 +90,23 @@ def load_fused(args: Any) -> DatasetDict | None:
         chunk = _column_chunk(path, config.text_field)
     except Exception:
         return None
-    if chunk is None:
+    return None if chunk is None else (native, path, chunk)
+
+
+def expects_fused(args: Any, config: Any) -> bool:
+    """True when :func:`load_fused` will decode the input itself, so a prefetch of it by a forked child is wasted work."""
+    return _eligible(args, config) is not None
+
+
+def load_fused(args: Any) -> DatasetDict | None:
+    """The input as a ``train`` DatasetDict whose text column came from the native decode, or None to load as usual."""
+    if _remembered is None:
         return None
+    tokenizer, config = _remembered
+    found = _eligible(args, config)
+    if found is None:
+        return None
+    native, path, chunk = found
     offset, size, num_values, snappy, max_def, others, names = chunk
     box: dict[str, Any] = {}
 
