@@ -21,12 +21,10 @@ The ordinary path is batched too: whole batches go through gigatoken (`resolve_t
 
 ## Result
 
-TODO (humans): the numbers below are from an earlier head and are replaced by the final measurement of the submitted commit.
+Both reference rows (CPU only, 16 pinned CPUs), base db5cca3f2 against this branch in one job per row, 5 interleaved repeats per side after one discarded warm-up launch each. All checks passed on every repeat (inputs, batch_digests, cold_launches, whole_launch):
 
-Both reference rows (CPU only, 16 pinned CPUs, Modal), base db5cca3f2 vs this branch (bc697720) in one job each, 5 interleaved repeats per side, 1 warm-up launch each, checks ok on every repeat (inputs, batch_digests, cold_launches, whole_launch):
-
-- Tokenization (submitted category): 3,323,020.7 to 11,951,298.2 text-tokens/s, 3.597x, noise margin 21.24%.
-- Data-processing row (not the submitted category): 2,527.4 to 6,837.6 rows/s, 2.705x, noise margin 14.06%. Held in `notes` and `artifacts`.
+- Tokenization (submitted category): 4,071,262.0 to 56,308,882.5 text-tokens/s, 13.831x.
+- Data processing (same change, not the submitted category): 3,441.9 to 36,710.7 rows/s, 10.666x. Held in `notes` and `artifacts`.
 
 Logs and `result.json` are under `competition/artifacts/text-tokenize-batch/`.
 
@@ -36,7 +34,7 @@ Logs and `result.json` are under `competition/artifacts/text-tokenize-batch/`.
 python scripts/benchmarks/reference/compare.py measure inkling2-small-tokenization-cpu16 --root /tmp/halo-ref
 ```
 
-CPU only, no GPU. Runs on 16 CPUs. Minutes and hardware: TODO (not yet measured from a clean checkout). The command needs no build: the extension is committed. To rebuild it from `native/fused_tokenize/` after a source change, run `bash native/build.sh` in the Halo image (it installs a minimal Rust toolchain, builds generic x86_64 with `--locked`, strips, and writes `halo/_native/BUILD` with the rustc version, source commit and sha256).
+CPU only, no GPU. Runs on 16 CPUs. From an empty cache, with the downloads, it took 101 s. The command needs no build: the extension is committed. To rebuild it from `native/fused_tokenize/` after a source change, run `bash native/build.sh` in the Halo image (it installs a minimal Rust toolchain, builds generic x86_64 with `--locked`, strips, and writes `halo/_native/BUILD` with the rustc version, source commit and sha256).
 
 ## What it builds on
 
