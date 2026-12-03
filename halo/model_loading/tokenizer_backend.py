@@ -4,7 +4,10 @@ encoding through gigatoken's Rust encoder after verifying on a probe set that bo
 from __future__ import annotations
 
 import functools
+import itertools
 import logging
+import sys
+import types
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
@@ -184,19 +187,43 @@ class _GigatokenIdsEncoder:
         self._tokenizer = tokenizer
         self._encoder = gigatoken.Tokenizer(tokenizer)
 
-    def __call__(self, texts: list[str]) -> list[list[int]]:
+    def _batch(self, texts: list[str], flat: bool):
+        """gigatoken's batch encode. Its first call imports awkward (~0.75 s) to build the array result; with a stand-in
+        module in place for the call it returns ``(flat ids, counts)`` and the lists need no awkward at all. The
+        stand-in is only installed when awkward is not loaded, and is gone when the call returns."""
         if self._encoder is None:
             self._encoder = gigatoken.Tokenizer(self._tokenizer)
-        return self._encoder.encode_batch_list(texts)
+        call = self._encoder.encode_batch if flat else self._encoder.encode_batch_list
+        if "awkward" in sys.modules:
+            return call(texts)
+        sys.modules["awkward"] = types.SimpleNamespace(
+            Array=type("Array", (), {}), unflatten=lambda ids, counts: (ids, counts)
+        )
+        try:
+            return call(texts)
+        finally:
+            del sys.modules["awkward"]
+
+    def __call__(self, texts: list[str]) -> list[list[int]]:
+        return self._batch(texts, flat=False)
 
     def encode_flat(self, texts: list[str]) -> tuple[np.ndarray, np.ndarray]:
         """The ids of every text as one flat array, and each text's id count: no Python list per text."""
-        if self._encoder is None:
-            self._encoder = gigatoken.Tokenizer(self._tokenizer)
-        import awkward as ak  # gigatoken's own dependency
+        try:
+            result = self._batch(texts, flat=True)
+            if isinstance(result, tuple):
+                ids, counts = result
+            else:  # awkward was already loaded: the real array
+                import awkward as ak
 
-        ids = self._encoder.encode_batch(texts)
-        return np.asarray(ak.flatten(ids)), np.asarray(ak.num(ids))
+                ids, counts = np.asarray(ak.flatten(result)), np.asarray(ak.num(result))
+            if isinstance(ids, np.ndarray) and isinstance(counts, np.ndarray) and ids.size == counts.sum():
+                return ids, counts
+        except Exception:  # an awkward result, or any binding that differs: the list path below
+            pass
+        lists = self._batch(texts, flat=False)
+        counts = np.fromiter(map(len, lists), dtype=np.int64, count=len(lists))
+        return np.fromiter(itertools.chain.from_iterable(lists), dtype=np.uint32, count=int(counts.sum())), counts
 
     def __reduce__(self):
         return _rebuild_ids_encoder, (self._tokenizer,)
