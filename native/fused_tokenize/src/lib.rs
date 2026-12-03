@@ -26,6 +26,24 @@ fn carve<'a, T>(mut buf: &'a mut [T], sizes: impl Iterator<Item = usize>) -> Vec
     out
 }
 
+/// A raw pointer that may cross threads: it addresses a Python bytes object only this call holds.
+struct BufPtr(*mut u8);
+unsafe impl Send for BufPtr {}
+
+/// A bytes object of `len` uninitialised bytes and the address of its buffer.
+fn alloc_bytes<'py>(py: Python<'py>, len: usize) -> PyResult<(Bound<'py, PyBytes>, BufPtr)> {
+    // SAFETY: a null buffer makes CPython allocate `len` bytes without initialising them; the result is checked for
+    // null and owned by the returned Bound.
+    unsafe {
+        let raw = pyo3::ffi::PyBytes_FromStringAndSize(std::ptr::null(), len as pyo3::ffi::Py_ssize_t);
+        if raw.is_null() {
+            return Err(PyErr::fetch(py));
+        }
+        let ptr = pyo3::ffi::PyBytes_AsString(raw) as *mut u8;
+        Ok((Bound::from_owned_ptr(py, raw).downcast_into_unchecked::<PyBytes>(), BufPtr(ptr)))
+    }
+}
+
 /// `(text, text_nul, lengths, valid)`: documents concatenated, documents each followed by NUL (nulls omitted), the
 /// byte length of every row (0 for a null), and a 1-per-valid-row mask or None when no row is null.
 #[pyfunction]
@@ -43,16 +61,31 @@ fn decode_text<'py>(
         .map_err(PyValueError::new_err)?;
     let total: usize = pages.iter().map(|p| p.data.len()).sum();
     let total_nul: usize = pages.iter().map(|p| p.data.len() + p.n_valid).sum();
-    let text = PyBytes::new_with(py, total, |buf| {
-        let parts = carve(buf, pages.iter().map(|p| p.data.len()));
-        pages.par_iter().zip(parts).for_each(|(p, dst)| dst.copy_from_slice(&p.data));
-        Ok(())
-    })?;
-    let text_nul = PyBytes::new_with(py, total_nul, |buf| {
-        let parts = carve(buf, pages.iter().map(|p| p.data.len() + p.n_valid));
-        pages.par_iter().zip(parts).for_each(|(p, dst)| p.write_nul_separated(dst));
-        Ok(())
-    })?;
+    // Both buffers are allocated uninitialised (`PyBytes::new_with` would zero them, a gigabyte of first-touch page
+    // faults on one thread under the GIL) and filled on every core with the GIL released, so the encoder build that
+    // runs beside the decode is not stalled by it.
+    let (text, text_ptr) = alloc_bytes(py, total)?;
+    let (text_nul, nul_ptr) = alloc_bytes(py, total_nul)?;
+    // SAFETY: each object was just created, is referenced only here, and is not resized; the slices are the whole
+    // buffers and are dropped before either object is handed on.
+    let (text_buf, nul_buf) = unsafe {
+        (
+            std::slice::from_raw_parts_mut(text_ptr.0, total),
+            std::slice::from_raw_parts_mut(nul_ptr.0, total_nul),
+        )
+    };
+    py.detach(|| {
+        let text_parts = carve(text_buf, pages.iter().map(|p| p.data.len()));
+        let nul_parts = carve(nul_buf, pages.iter().map(|p| p.data.len() + p.n_valid));
+        pages
+            .par_iter()
+            .zip(text_parts)
+            .zip(nul_parts)
+            .for_each(|((p, text_dst), nul_dst)| {
+                text_dst.copy_from_slice(&p.data);
+                p.write_nul_separated(nul_dst);
+            });
+    });
     let mut lengths = Vec::with_capacity(num_values as usize);
     let mut valid: Option<Vec<u8>> = None;
     for p in &pages {
