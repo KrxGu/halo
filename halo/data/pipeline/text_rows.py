@@ -174,18 +174,31 @@ def build_text_batch_processor(
 
     def process_batch(batch: dict[str, list]) -> pa.Table:
         texts = [text for text in batch[text_field] if isinstance(text, str) and text]
-        input_ids = []
-        for ids in encode_texts(texts):
-            if cap is not None:
-                ids = ids[:cap]
+        encode_flat = getattr(encode_texts, "encode_flat", None)
+        if encode_flat is None:
+            input_ids = []
+            for ids in encode_texts(texts):
+                if cap is not None:
+                    ids = ids[:cap]
+                if add_eos:
+                    ids.append(eos_token_id)
+                if ids:
+                    input_ids.append(ids)
+            lengths = np.fromiter(map(len, input_ids), dtype=np.int32, count=len(input_ids))
+            values = np.fromiter(itertools.chain.from_iterable(input_ids), dtype=np.int64, count=int(lengths.sum()))
+        else:
+            values, lengths = encode_flat(texts)
+            if cap is not None and lengths.size and lengths.max() > cap:
+                row_start = np.cumsum(lengths) - lengths
+                values = values[np.arange(values.size) - np.repeat(row_start, lengths) < cap]
+                lengths = np.minimum(lengths, cap)
             if add_eos:
-                ids.append(eos_token_id)
-            if ids:
-                input_ids.append(ids)
-        lengths = np.fromiter(map(len, input_ids), dtype=np.int32, count=len(input_ids))
-        offsets = np.zeros(len(input_ids) + 1, dtype=np.int32)
+                values = np.insert(values, np.cumsum(lengths), eos_token_id)
+                lengths = lengths + 1
+            lengths = lengths[lengths > 0].astype(np.int32)
+            values = values.astype(np.int64, copy=False)
+        offsets = np.zeros(len(lengths) + 1, dtype=np.int32)
         np.cumsum(lengths, out=offsets[1:])
-        values = np.fromiter(itertools.chain.from_iterable(input_ids), dtype=np.int64, count=int(offsets[-1]))
         offsets_array = pa.array(offsets)
         return pa.table(
             {

@@ -8,6 +8,8 @@ import logging
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Literal, get_args
 
+import numpy as np
+
 from transformers import PreTrainedTokenizerFast
 
 if TYPE_CHECKING:
@@ -186,6 +188,15 @@ class _GigatokenIdsEncoder:
         if self._encoder is None:
             self._encoder = gigatoken.Tokenizer(self._tokenizer)
         return self._encoder.encode_batch_list(texts)
+
+    def encode_flat(self, texts: list[str]) -> tuple[np.ndarray, np.ndarray]:
+        """The ids of every text as one flat array, and each text's id count: no Python list per text."""
+        if self._encoder is None:
+            self._encoder = gigatoken.Tokenizer(self._tokenizer)
+        import awkward as ak  # gigatoken's own dependency
+
+        ids = self._encoder.encode_batch(texts)
+        return np.asarray(ak.flatten(ids)), np.asarray(ak.num(ids))
 
     def __reduce__(self):
         return _rebuild_ids_encoder, (self._tokenizer,)
