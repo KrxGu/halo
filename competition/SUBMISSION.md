@@ -24,9 +24,9 @@ The ordinary path is batched too: whole batches go through gigatoken (`resolve_t
 Both reference rows (CPU only, 16 pinned CPUs), base db5cca3f2 against this branch in one job per row, 5 interleaved repeats per side after one discarded warm-up launch each. All checks passed on every repeat (inputs, batch_digests, cold_launches, whole_launch):
 
 - Tokenization (submitted category): 4,071,262.0 to 56,308,882.5 text-tokens/s, 13.831x.
-- Data processing (same change, not the submitted category): 3,441.9 to 36,710.7 rows/s, 10.666x. Held in `notes` and `artifacts`.
+- Data processing (same change, not the submitted category): 3,441.9 to 36,710.7 rows/s, 10.666x. Held in `notes`.
 
-Logs and `result.json` are under `competition/artifacts/text-tokenize-batch/`.
+The tokenization `result.json` is `competition/artifacts/text-tokenize-batch/result-tokenization.json`.
 
 ## How to reproduce
 

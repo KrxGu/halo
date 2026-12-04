@@ -1,21 +1,0 @@
-[compare] scratch root /mnt/halo/ref-q (from --root)
-[compare] inkling2-small-data-processing-cpu16: 10 measured launches and 2 discarded warm-up launches, each a cold data-processing run over the whole sample on 16 pinned CPUs. A launch an earlier run of the same base, head and kit finished is read back.
-Fetching 10 files:   0%|          | 0/10 [00:00<?, ?it/s]Fetching 10 files: 100%|██████████| 10/10 [00:00<00:00, 270.10it/s]
-[compare] inkling2-small-data-processing-cpu16 whole sample head in /mnt/halo/official/e5f26a0c-dp/sample/warm-up-head
-[compare] inkling2-small-data-processing-cpu16 whole sample base in /mnt/halo/official/e5f26a0c-dp/sample/warm-up-base
-[compare] inkling2-small-data-processing-cpu16 whole sample base in /mnt/halo/official/e5f26a0c-dp/sample/base-1
-[compare] inkling2-small-data-processing-cpu16 whole sample head in /mnt/halo/official/e5f26a0c-dp/sample/head-1
-[compare] inkling2-small-data-processing-cpu16 whole sample head in /mnt/halo/official/e5f26a0c-dp/sample/head-2
-[compare] inkling2-small-data-processing-cpu16 whole sample base in /mnt/halo/official/e5f26a0c-dp/sample/base-2
-[compare] inkling2-small-data-processing-cpu16 whole sample base in /mnt/halo/official/e5f26a0c-dp/sample/base-3
-[compare] inkling2-small-data-processing-cpu16 whole sample head in /mnt/halo/official/e5f26a0c-dp/sample/head-3
-[compare] inkling2-small-data-processing-cpu16 whole sample head in /mnt/halo/official/e5f26a0c-dp/sample/head-4
-[compare] inkling2-small-data-processing-cpu16 whole sample base in /mnt/halo/official/e5f26a0c-dp/sample/base-4
-[compare] inkling2-small-data-processing-cpu16 whole sample base in /mnt/halo/official/e5f26a0c-dp/sample/base-5
-[compare] inkling2-small-data-processing-cpu16 whole sample head in /mnt/halo/official/e5f26a0c-dp/sample/head-5
-inkling2-small-data-processing-cpu16: base db5cca3f2f52, head e5f26a0c8374
-CPU only: 16 map workers on CPUs 0-15
-point                          base rows/s         head rows/s  speedup  checks
-whole sample                       3,441.9            36,710.7   10.666  inputs ok, batch_digests ok, cold_launches ok, whole_launch ok
-gain (geometric mean over 1 of 1 points): 10.666 (+966.6%, 1 points outside noise)
-[compare] wrote /mnt/halo/official/e5f26a0c-dp/result.json
