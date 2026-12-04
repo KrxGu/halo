@@ -16,7 +16,8 @@ from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_bloc
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-from halo.env import env_flag, env_str
+from halo.env import env_str
+from halo.kernels.fused_flag import fused_flag
 from halo.kernels.relative_attention import DEFAULT_TILES, RelativeAttention
 
 logger = logging.getLogger(__name__)
@@ -64,7 +65,7 @@ def _triton_tiles() -> dict[str, tuple[int, int, int, int]]:
 
 def _uses_triton(query: torch.Tensor) -> bool:
     """``HALO_INKLING2_TRITON_ATTN`` on a CUDA tensor, or on a CPU one under Triton's interpreter."""
-    return env_flag("HALO_INKLING2_TRITON_ATTN") and (query.is_cuda or os.environ.get("TRITON_INTERPRET") == "1")
+    return fused_flag("HALO_INKLING2_TRITON_ATTN") and (query.is_cuda or os.environ.get("TRITON_INTERPRET") == "1")
 
 
 # FlexAttention's block-sparsity tile.

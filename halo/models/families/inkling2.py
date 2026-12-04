@@ -14,6 +14,7 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
 from halo.env import env_flag
+from halo.kernels.fused_flag import fused_flag
 from halo.kernels.inkling2_message_gate import attention_gate, gate_input, gate_mix
 from halo.kernels.inkling2_residual_read import attention_residual_read
 from halo.kernels.l2_clip import l2_clip
@@ -71,7 +72,7 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times this peak
     at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this family, the same two
     matmuls."""
-    if env_flag("HALO_INKLING2_FUSED_READ"):
+    if fused_flag("HALO_INKLING2_FUSED_READ"):
         return attention_residual_read(
             block_states, partial_block_states, self.query.float().view(-1, self.query.shape[-1]), self.norm.eps
         ).unbind(-2)
@@ -94,7 +95,7 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
     inputs against the weights it pins to fp32, which the run dtype casts."""
-    if env_flag("HALO_INKLING2_FUSED_GATE"):
+    if fused_flag("HALO_INKLING2_FUSED_GATE"):
         gate_hidden_states = self.down_proj(
             gate_input(hidden_states, message, self.norm.eps, self.down_proj.weight.dtype)
         ).float()
@@ -102,7 +103,7 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
         gain = self.message_gate_proj(gate_hidden_states.to(self.message_gate_proj.weight.dtype))
         return gate_mix(hidden_states, message, forget, gain)
     hidden_states, message = hidden_states.float(), message.float()
-    if env_flag("HALO_INKLING2_FUSED_NORM"):  # the two norms are one launch over the pair's rows
+    if fused_flag("HALO_INKLING2_FUSED_NORM"):  # the two norms are one launch over the pair's rows
         pair = torch.stack([hidden_states, message], dim=-2)
         gate_hidden_states = unweighted_rms_norm(pair, self.norm.eps, torch.float32).flatten(-2)
     else:
@@ -117,7 +118,7 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
     pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
     which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
-    if env_flag("HALO_INKLING2_FUSED_READ"):
+    if fused_flag("HALO_INKLING2_FUSED_READ"):
         return attention_residual_read(
             block_states, partial_block_states, self.query[loop_layer_idx].float(), self.norm.eps
         )
@@ -133,7 +134,7 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
 def _fp32_norm(norm: nn.Module, states: torch.Tensor) -> torch.Tensor:
     """``norm(states.float())``. With ``HALO_INKLING2_FUSED_NORM`` it is one kernel that reads ``states`` at its own
     dtype and writes fp32, where the eager norm is a cast and a dozen elementwise passes, forward and backward."""
-    if env_flag("HALO_INKLING2_FUSED_NORM"):
+    if fused_flag("HALO_INKLING2_FUSED_NORM"):
         return unweighted_rms_norm(states, norm.eps, torch.float32)
     return norm(states.float())
 
@@ -143,7 +144,7 @@ def _flagged_forward(flag: str, fused, upstream):
 
     @functools.wraps(upstream)
     def forward(self, *args, **kwargs):
-        return (fused if env_flag(flag) else upstream)(self, *args, **kwargs)
+        return (fused if fused_flag(flag) else upstream)(self, *args, **kwargs)
 
     return forward
 
@@ -166,7 +167,7 @@ def _softcapped_swiglu_forward(upstream):
     layer latches ``experts.act_fn.forward`` at construction, after these patches, so it latches this one."""
 
     def forward(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-        if kernel_available(gate) and env_flag("HALO_INKLING2_FUSED_SWIGLU"):
+        if kernel_available(gate) and fused_flag("HALO_INKLING2_FUSED_SWIGLU"):
             return softcapped_swiglu(gate, up, self.gate_softcap.softcap, self.up_softcap.softcap)
         return upstream(self, gate, up)
 
@@ -303,7 +304,10 @@ def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tupl
 def _fuses_convolution(cache, conv_mask, kwargs) -> bool:
     """``HALO_INKLING2_FUSED_CONV`` on a full-sequence forward with no padding mask or ``seq_idx``."""
     return (
-        cache is None and conv_mask is None and kwargs.get("seq_idx") is None and env_flag("HALO_INKLING2_FUSED_CONV")
+        cache is None
+        and conv_mask is None
+        and kwargs.get("seq_idx") is None
+        and fused_flag("HALO_INKLING2_FUSED_CONV")
     )
 
 

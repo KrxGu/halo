@@ -2,11 +2,15 @@
 CUDA, shares its backward formula with the Triton kernel) against eager, and a tiny Inkling-2-Mini's loss and gradients
 with the flag on against off, under reentrant checkpointing, three passes of the looped layers, and LoRA."""
 
+import pathlib
+
 import pytest
 import torch
 import transformers.models.inkling2_loop.modeling_inkling2_loop as loop_modeling
 from peft import LoraConfig, get_peft_model
 
+import halo.models.families.inkling2 as inkling2_family
+from halo.kernels.fused_flag import fused_flag
 from halo.kernels.inkling2_message_gate import attention_gate, gate_input, gate_mix
 from halo.kernels.inkling2_residual_read import attention_residual_read
 from halo.kernels.l2_clip import l2_clip
@@ -22,6 +26,60 @@ KNOBS = (
     "HALO_INKLING2_FUSED_CLIP",
     "HALO_INKLING2_FUSED_CONV",
 )
+
+
+FUSED_FLAGS = (
+    "HALO_INKLING2_FUSED_NORM",
+    "HALO_INKLING2_FUSED_SWIGLU",
+    "HALO_INKLING2_FUSED_CLIP",
+    "HALO_INKLING2_FUSED_CONV",
+    "HALO_INKLING2_FUSED_READ",
+    "HALO_INKLING2_FUSED_GATE",
+    "HALO_INKLING2_TRITON_ATTN",
+)
+
+
+def _cuda(monkeypatch, present: bool):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: present)
+
+
+def test_every_fused_kernel_is_on_by_default_with_cuda_and_zero_turns_it_off(monkeypatch):
+    for name in FUSED_FLAGS:
+        monkeypatch.delenv(name, raising=False)
+    _cuda(monkeypatch, False)
+    assert not any(fused_flag(name) for name in FUSED_FLAGS)
+    _cuda(monkeypatch, True)
+    assert all(fused_flag(name) for name in FUSED_FLAGS)
+    for name in FUSED_FLAGS:
+        monkeypatch.setenv(name, "0")
+        assert not fused_flag(name)
+        monkeypatch.setenv(name, "1")
+        assert fused_flag(name)
+
+
+def test_no_fused_flag_is_read_past_the_default():
+    for path in pathlib.Path(inkling2_family.__file__).parents[2].rglob("*.py"):
+        text = path.read_text()
+        for name in FUSED_FLAGS:
+            assert f'env_flag("{name}"' not in text, f"{path} reads {name} without the CUDA default"
+
+
+@pytest.mark.parametrize("env", [None, "0"])
+def test_the_read_and_the_gate_run_their_kernels_by_default_and_not_under_zero(monkeypatch, env):
+    for name in FUSED_FLAGS:
+        monkeypatch.delenv(name, raising=False) if env is None else monkeypatch.setenv(name, env)
+    _cuda(monkeypatch, True)
+    calls = []
+    for name in ("attention_residual_read", "gate_input", "gate_mix"):
+        real = getattr(inkling2_family, name)
+        monkeypatch.setattr(inkling2_family, name, lambda *a, _n=name, _r=real: (calls.append(_n), _r(*a))[1])
+    config = tiny_inkling2_loop_config().text_config
+    read = loop_modeling.Inkling2LoopBlockAttentionResidual(config)
+    gate = loop_modeling.Inkling2LoopMessageGate(config)
+    blocks, partial = torch.randn(1, 3, 2, config.hidden_size), torch.randn(1, 3, config.hidden_size)
+    inkling2_family._block_attention_residual_forward(read, blocks, partial)
+    inkling2_family._message_gate_forward(gate, partial, partial)
+    assert calls == (["attention_residual_read", "gate_input", "gate_mix"] if env is None else [])
 
 
 def test_the_function_passes_gradcheck_in_fp64():
