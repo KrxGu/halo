@@ -14,6 +14,7 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
 from halo.env import env_flag
+from halo.kernels.softcapped_swiglu import kernel_available, softcapped_swiglu
 from halo.kernels.unweighted_rms_norm import unweighted_rms_norm
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.families import inkling2_glue as glue
@@ -151,6 +152,18 @@ def _patch_glue(modeling) -> None:
             lambda self, attn, states: self.linear(glue.attention_gate(attn, self.gate_proj(states))), gated.forward
         ),
     )
+
+
+def _softcapped_swiglu_forward(upstream):
+    """``HALO_INKLING2_FUSED_SWIGLU``, read per call: the expert activation as one fused kernel per direction. The EP
+    layer latches ``experts.act_fn.forward`` at construction, after these patches, so it latches this one."""
+
+    def forward(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
+        if kernel_available(gate) and env_flag("HALO_INKLING2_FUSED_SWIGLU"):
+            return softcapped_swiglu(gate, up, self.gate_softcap.softcap, self.up_softcap.softcap)
+        return upstream(self, gate, up)
+
+    return forward
 
 
 def _relative_distance_forward(upstream):
@@ -373,6 +386,9 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
         ("self", "block_states", "partial_block_states"),
         "_block_attention_residual_forward",
     )
+    swiglu = cls("SoftcappedSwiGLU")
+    verify_upstream_parameters(swiglu.forward, ("self", "gate", "up"), "_softcapped_swiglu_forward")
+    patch_layer_forward(swiglu, _softcapped_swiglu_forward(swiglu.forward))
     patch_layer_forward(router, _router_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
