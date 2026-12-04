@@ -137,6 +137,7 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_FUSED_GLU` | on | `0` runs every GLU combine (expert and dense MLP) through its eager form on CUDA instead of the fused Triton kernels, and each EP layer's construction line then reads `glu_combine=eager`. The switch for a GPU where a GLU kernel fails to compile or launch ([Troubleshooting](troubleshooting.md#turning-off-a-fused-kernel)). |
 | `HALO_FUSED_TEXT` | on | `0` skips the fused native parquet decode and tokenize of a raw-text bake in `prepare_dataset.py`, which then runs the ordinary load and map. It is also off under several ranks. |
 | `HALO_FUSED_HEAD_LOSS` | off | `1` scores Inkling-2-Mini's training head through Liger's fused linear cross-entropy. Token accuracy is kept; entropy is not recorded on those steps |
+| `HALO_INKLING2_FUSED_NORM` | off | `1` normalizes Inkling-2's attention-residual and message-gate reads in one kernel, at fp32 |
 | `HALO_LAYER_CUDA_GRAPHS` | off | `1` replays each checkpointed decoder layer as a CUDA graph, on one process |
 | `HALO_SKIP_RECOMPUTE` | off | `1` leaves decoder layers unchecked where measured free memory holds their saved activations |
 | `HALO_SPLIT_READOUT` | off | `1` sums Inkling-2-Mini's attention-residual blocks one by one instead of through an fp32 batched matmul |
