@@ -10,7 +10,6 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use rayon::prelude::*;
-use std::sync::Arc;
 use std::thread::JoinHandle;
 
 use gigatoken_rs::load_tokenizer::hf::{load_hf_slice, HfTokenizer};
@@ -223,45 +222,40 @@ impl Encoder {
     }
 }
 
+/// The encoder and the parsed JSON of the file it was built from.
+type Built = Result<(Tokenizer, serde_json::Value), String>;
+
 /// An encoder being built from a tokenizer.json on a Rust thread, so the build runs beside Python code that holds the
 /// GIL.
 #[pyclass]
-struct EncoderBuild {
-    json: Arc<Vec<u8>>,
-    thread: Option<JoinHandle<Result<Tokenizer, String>>>,
-}
+struct EncoderBuild(Option<JoinHandle<Built>>);
 
 #[pymethods]
 impl EncoderBuild {
     /// The built encoder, provided `expected` (the loaded tokenizer's own JSON) is the same document as the file the
     /// encoder was built from; raises otherwise, and when the build failed or the tokenizer is not byte-level BPE.
     fn finish(&mut self, py: Python<'_>, expected: &str) -> PyResult<Encoder> {
-        let thread = self.thread.take().ok_or_else(|| PyValueError::new_err("the build was already taken"))?;
-        let json = Arc::clone(&self.json);
-        let (built, same) = py.detach(|| {
-            let same = serde_json::from_slice::<serde_json::Value>(&json).ok()
-                == serde_json::from_str::<serde_json::Value>(expected).ok();
-            (thread.join(), same)
-        });
-        let tokenizer = built.map_err(|_| PyValueError::new_err("the build thread panicked"))?.map_err(PyValueError::new_err)?;
-        if !same {
-            return Err(PyValueError::new_err("the loaded tokenizer differs from its tokenizer.json"));
+        let thread = self.0.take().ok_or_else(|| PyValueError::new_err("the build was already taken"))?;
+        let built = py.detach(|| thread.join().map(|b| b.map(|(t, file)| (t, file == serde_json::from_str(expected).unwrap_or_default()))));
+        match built.map_err(|_| PyValueError::new_err("the build thread panicked"))?.map_err(PyValueError::new_err)? {
+            (tokenizer, true) => Ok(Encoder { tokenizer, workers: WorkerPool::new() }),
+            _ => Err(PyValueError::new_err("the loaded tokenizer differs from its tokenizer.json")),
         }
-        Ok(Encoder { tokenizer, workers: WorkerPool::new() })
     }
 }
 
 /// Start building the encoder of the tokenizer.json at `path`.
 #[pyfunction]
-fn start_build(path: &str) -> PyResult<EncoderBuild> {
-    let json = Arc::new(std::fs::read(path).map_err(|e| PyValueError::new_err(e.to_string()))?);
-    let data = Arc::clone(&json);
-    let thread = std::thread::spawn(move || match load_hf_slice(&data) {
-        Ok(HfTokenizer::Bpe(tokenizer)) => Ok(tokenizer),
-        Ok(_) => Err("not a byte-level BPE tokenizer".to_string()),
-        Err(e) => Err(e.to_string()),
-    });
-    Ok(EncoderBuild { json, thread: Some(thread) })
+fn start_build(path: String) -> EncoderBuild {
+    EncoderBuild(Some(std::thread::spawn(move || {
+        let json = std::fs::read(path).map_err(|e| e.to_string())?;
+        let tokenizer = match load_hf_slice(&json) {
+            Ok(HfTokenizer::Bpe(tokenizer)) => tokenizer,
+            Ok(_) => return Err("not a byte-level BPE tokenizer".to_string()),
+            Err(e) => return Err(e.to_string()),
+        };
+        Ok((tokenizer, serde_json::from_slice(&json).map_err(|e| e.to_string())?))
+    })))
 }
 
 #[pymodule]
