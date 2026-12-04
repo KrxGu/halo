@@ -10,7 +10,7 @@ import triton.language as tl
 
 _LOG2E = tl.constexpr(1.4426950408889634)
 # (query tile, key tile, warps, stages) of the forward and of the backward kernels.
-DEFAULT_TILES = {"fwd": (128, 64, 4, 2), "bwd": (64, 64, 4, 2)}
+DEFAULT_TILES = {"fwd": (128, 64, 8, 2), "bwd": (64, 64, 8, 2)}
 _NO_SPECIALIZE = ["length", "extent", "stride_bias_b", "stride_bias_h", "stride_bias_l", "stride_dbias_b",
                   "stride_dbias_h", "stride_dbias_l"]  # fmt: skip
 
@@ -168,8 +168,8 @@ def _dkv_kernel(
             dp = tl.dot(do, tl.trans(v), input_precision=PRECISION)
             ds = p * (dp - delta[:, None])
             dk += tl.dot(tl.trans(ds).to(q.dtype), q, input_precision=PRECISION)
-            if DBIAS:
-                if near:  # noqa: SIM102
+            if DBIAS:  # noqa: SIM102
+                if near:
                     tl.store(dbias_bh + rows[:, None].to(tl.int64) * stride_dbias_l + distance,
                              ds.to(dbias_ptr.dtype.element_ty), mask=bias_mask)  # fmt: skip
     tl.store(dk_ptr + kv_at, (dk * scale).to(dk_ptr.dtype.element_ty), mask=kv_ok[:, None])
