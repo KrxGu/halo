@@ -7,14 +7,18 @@ from __future__ import annotations
 import functools
 import gc
 import logging
+import os
+import time
 from collections.abc import Callable
 
 import torch
+from torch.utils.checkpoint import set_checkpoint_early_stop
 from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.env import env_flag
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.gradient_checkpointing_plan import plan_layers
+from halo.models.layer_cuda_graphs import auto_graphs, release_layer_cuda_graphs
 
 logger = logging.getLogger(__name__)
 
@@ -22,8 +26,17 @@ logger = logging.getLogger(__name__)
 BUDGET_FRACTION = 0.8
 
 
+# A graphed step may be at most this factor slower than the best skip step and still be kept: it needs less CPU.
+GRAPH_SLACK = 1.05
+
+
+def step_speedups_auto() -> bool:
+    """``HALO_STEP_SPEEDUPS=auto``: per step size, skip-recompute, or layer graphs where a timed trial shows a gain."""
+    return os.environ.get("HALO_STEP_SPEEDUPS", "").lower() == "auto"
+
+
 def skip_recompute_enabled() -> bool:
-    return env_flag("HALO_SKIP_RECOMPUTE")
+    return env_flag("HALO_SKIP_RECOMPUTE") or step_speedups_auto()
 
 
 class SkipRecompute:
@@ -32,6 +45,8 @@ class SkipRecompute:
         self.unchecked: set[int] = set()
         self.saved: dict[int, int] = {}
         self.measured_tokens = 0
+        self.free = 0
+        self.plans: dict[int, dict] = {}
         self.measuring = False
         self.disabled = not self.layers
         self._wrapped = False
@@ -43,18 +58,25 @@ class SkipRecompute:
             return step()
         self._wrap()
         if tokens > self.measured_tokens:
+            self._graphs(False)  # pools held now would distort the measured peak and crowd the larger step
             self._set(set())
             self.saved, self.measuring = {}, True
             torch.cuda.reset_peak_memory_stats()
             try:
-                loss = step()
+                # A non-reentrant recompute stops early, before the layer's saved set is complete.
+                with set_checkpoint_early_stop(False):
+                    loss = step()
             finally:
                 self.measuring = False
             self.measured_tokens = tokens
             if not self.saved:
-                logger.warning("HALO_SKIP_RECOMPUTE measured no recompute (non-reentrant checkpointing?): nothing is skipped.")
+                logger.warning("HALO_SKIP_RECOMPUTE measured no recompute: nothing is skipped.")
             self._decide(torch.cuda.max_memory_allocated(), torch.cuda.get_device_properties(0).total_memory)
             return loss
+        return self._auto(step, tokens, zero_grad) if step_speedups_auto() else self._skip_step(step, zero_grad)
+
+    def _skip_step(self, step: Callable, zero_grad: Callable):
+        self._graphs(False)
         self._set(self.unchecked)
         try:
             return step()
@@ -68,8 +90,54 @@ class SkipRecompute:
         torch.cuda.empty_cache()
         return step()
 
+    def _auto(self, step: Callable, tokens: int, zero_grad: Callable):
+        """Per step size: two timed skip steps, then, if the graphs fit the free memory, three timed graphed steps (a
+        capture, two replays); the graphs stay unless they lose, else their pools are freed. Profiling to see whether
+        the GPU idles would tell sooner but leaves the profiler's overhead on every later launch."""
+        plan = self.plans.setdefault(tokens, {"skip": [], "graphs": [], "pick": None})
+        mode = plan["pick"]
+        if mode is None:
+            if len(plan["skip"]) < 2:
+                mode = "skip"
+            elif len(plan["graphs"]) < 3 and self._graphs_fit(tokens):
+                mode = "graphs"
+            else:
+                won = plan["graphs"] and min(plan["graphs"][-2:]) <= GRAPH_SLACK * min(plan["skip"])
+                mode = plan["pick"] = "graphs" if won else "skip"
+        graphed = mode == "graphs"
+        if graphed:
+            self._graphs(True)
+            self._set(set())
+        go = step if graphed else functools.partial(self._skip_step, step, zero_grad)
+        if plan["pick"]:
+            return go()
+        failed = False
+        try:
+            torch.cuda.synchronize()
+            start = time.perf_counter()
+            loss = go()
+            torch.cuda.synchronize()
+        except torch.OutOfMemoryError:
+            failed = True
+        if failed:  # outside the handler, as in _skip_step
+            logger.warning("Out of memory in a graphed step: graphs off for this step size, step redone.")
+            plan["pick"] = "skip"
+            zero_grad()
+            return self._skip_step(step, zero_grad)
+        plan[mode].append(time.perf_counter() - start)
+        return loss
+
+    def _graphs_fit(self, tokens: int) -> bool:
+        """A graphed step's pools hold about the layers' saved sets (scaled to this size) on top of the peak."""
+        return sum(self.saved.values()) * tokens <= self.free * self.measured_tokens
+
+    def _graphs(self, on: bool) -> None:
+        if auto_graphs[0] and not on:
+            release_layer_cuda_graphs(self.layers)
+        auto_graphs[0] = on and step_speedups_auto()
+
     def _decide(self, peak: int, total: int) -> None:
-        budget = int(total * BUDGET_FRACTION) - peak
+        budget = self.free = int(total * BUDGET_FRACTION) - peak
         self.unchecked = set()
         for index in sorted(self.saved, key=self.saved.get):
             if self.saved[index] > budget:

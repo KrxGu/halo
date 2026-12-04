@@ -5,6 +5,7 @@ a graph runs with grad only inside a checkpoint's recompute, or without grad; an
 from __future__ import annotations
 
 import functools
+import gc
 import logging
 from collections.abc import Callable
 
@@ -30,8 +31,21 @@ _original_forwards: dict[type, Callable] = {}
 _warned_non_reentrant: list[bool] = []
 
 
+# Set per step by SkipRecompute under HALO_STEP_SPEEDUPS=auto, which decides where graphs pay off.
+auto_graphs = [False]
+
+
 def layer_cuda_graphs_enabled() -> bool:
-    return env_flag("HALO_LAYER_CUDA_GRAPHS")
+    return env_flag("HALO_LAYER_CUDA_GRAPHS") or auto_graphs[0]
+
+
+def release_layer_cuda_graphs(layers) -> None:
+    """Drop the layers' graphs and their private memory pools."""
+    for layer in layers:
+        if hasattr(layer, "_cuda_graphs"):
+            layer._cuda_graphs = LayerCudaGraphs(layer)
+    gc.collect()
+    torch.cuda.empty_cache()
 
 
 class _CloneGradient(torch.autograd.Function):
