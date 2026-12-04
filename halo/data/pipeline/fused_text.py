@@ -73,17 +73,16 @@ def _input_key(found: tuple, config: Any) -> tuple:
 
 
 def _ids_view(node: Any) -> Any:
-    """A tokenizer JSON without what cannot change an id: the decoder, truncation and padding, and the offset-only
-    ``trim_offsets`` flags (``Qwen2Tokenizer`` and the like set them on loading)."""
+    """A tokenizer JSON without what cannot change an id: the decoder, truncation and padding."""
     if isinstance(node, dict):
-        return {k: _ids_view(v) for k, v in node.items() if k not in ("decoder", "truncation", "padding", "trim_offsets")}
+        return {k: _ids_view(v) for k, v in node.items() if k not in ("decoder", "truncation", "padding")}
     return [_ids_view(v) for v in node] if isinstance(node, list) else node
 
 
 def _prebuilt_encoder(tokenizer: PreTrainedTokenizer) -> Any:
     """The encoder :func:`start_encoder_build` built when the file it read is the loaded tokenizer's own JSON: byte for
     byte (as ``tokenizers`` saves it), or the same in everything that decides ids (normalizer, pre-tokenizer, model, added
-    tokens, post-processor), as a tokenizer class that edits its backend on loading leaves it. Else None."""
+    tokens, post-processor), as a loaded tokenizer whose file has other whitespace or a decoder of its own leaves it. Else None."""
     global _build, _build_path
     build, path, _build, _build_path = _build, _build_path, None, None
     try:
