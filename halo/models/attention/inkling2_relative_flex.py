@@ -16,7 +16,6 @@ from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_bloc
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
-from halo.env import env_str
 from halo.kernels.fused_flag import fused_flag
 from halo.kernels.relative_attention import DEFAULT_TILES, RelativeAttention
 
@@ -39,28 +38,6 @@ _ATTENTION_CLASSES = (
 # Backward tiles of the 16-bit head_dim-128 kernels: the defaults, with a score_mod reading a captured tensor, exceed
 # SM100's 227 KiB of shared memory per block. fp32 inputs keep the defaults, whose fp32 accumulation these tiles drop.
 _KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32}
-
-
-def _flex_options(dtype: torch.dtype) -> dict[str, int] | None:
-    """The kernel options, with ``HALO_INKLING2_FLEX_OPTIONS`` (``KEY=INT,...``, e.g. ``BLOCK_M1=64,num_warps=8``) over
-    the 16-bit backward tiles; read per call."""
-    if dtype == torch.float32:
-        return None
-    extra = env_str("HALO_INKLING2_FLEX_OPTIONS", "")
-    return {**_KERNEL_OPTIONS, **{k: int(v) for k, v in (item.split("=") for item in extra.split(",") if item)}}
-
-
-def _triton_tiles() -> dict[str, tuple[int, int, int, int]]:
-    """``DEFAULT_TILES`` with ``HALO_INKLING2_TRITON_TILES`` (``fwd=128x64x4x2,dq=64x64x4x2,dkv=32x64x4x2``: query tile, key tile,
-    warps, stages) over it; read per call."""
-    tiles = dict(DEFAULT_TILES)
-    for item in env_str("HALO_INKLING2_TRITON_TILES", "").split(","):
-        if item:
-            name, shape = item.split("=")
-            if name not in tiles:
-                raise ValueError(f"HALO_INKLING2_TRITON_TILES names {name!r}; the kernels are {sorted(tiles)}.")
-            tiles[name] = tuple(int(n) for n in shape.split("x"))
-    return tiles
 
 
 def _uses_triton(query: torch.Tensor) -> bool:
@@ -270,7 +247,7 @@ def inkling2_relative_flex_attention(
             last,
             valid,
             scaling,
-            _triton_tiles(),
+            DEFAULT_TILES,
         )
         return out, None
     block_masks = _row_block_masks(position_ids, attention_mask, sliding_window, batch, length)
@@ -302,7 +279,7 @@ def inkling2_relative_flex_attention(
                 scale=scaling,
                 enable_gqa=key.shape[1] != query.shape[1],
                 return_aux=AuxRequest(lse=True),
-                kernel_options=_flex_options(query.dtype),
+                kernel_options=None if query.dtype == torch.float32 else _KERNEL_OPTIONS,
             )
             outputs.append(out)
             normalizers.append(aux.lse)
