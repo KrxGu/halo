@@ -170,5 +170,6 @@ def gate_mix(hidden_states, message, forget, gain) -> torch.Tensor:
 def attention_gate(attention: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
     """``(attention.float() * sigmoid(gate.float())).to(attention.dtype)``; gradients to both."""
     if not attention.is_cuda:
-        return (attention.float() * torch.sigmoid(gate.float())).to(attention.dtype)
+        dtype = torch.promote_types(attention.dtype, torch.float32)
+        return (attention.to(dtype) * torch.sigmoid(gate.to(dtype))).to(attention.dtype)
     return _Elementwise.apply((_attn_gate_fwd_kernel, _attn_gate_bwd_kernel), attention.dtype, attention, gate)
