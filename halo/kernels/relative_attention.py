@@ -11,7 +11,7 @@ import torch
 import triton
 import triton.language as tl
 
-_LOG2E = 1.4426950408889634
+_LOG2E = tl.constexpr(1.4426950408889634)
 # (query tile, key tile, warps, stages) of the forward and of the backward kernels.
 DEFAULT_TILES = {"fwd": (128, 64, 4, 2), "bwd": (64, 64, 4, 2)}
 _NO_SPECIALIZE = ["length", "extent", "stride_bias_b", "stride_bias_h", "stride_bias_l", "stride_dbias_b",
