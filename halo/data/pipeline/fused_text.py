@@ -1,6 +1,8 @@
 """Raw-text bake through the native ``fused_tokenize`` extension: the parquet text column is decoded page by page on
-Rust threads while the gigatoken encoder builds, then encoded from one buffer. Every step that cannot be proven exact
-returns None, and the caller runs the ordinary load and tokenize."""
+Rust threads while the gigatoken encoder builds, then encoded from one buffer. When ``load_tokenizer`` can see the input
+(the tool's arguments announce it), the decode and the encode run on Rust threads while the tokenizer still loads, and
+the ids are used only if the loaded tokenizer then proves to be the file the encoder was built from. Every step that
+cannot be proven exact returns None, and the caller runs the ordinary load and tokenize."""
 
 import hashlib
 import logging
@@ -25,6 +27,15 @@ logger = logging.getLogger(__name__)
 
 _remembered: tuple[PreTrainedTokenizer, Any] | None = None
 _build: Any = None
+_announced: Any = None
+_early_key: tuple | None = None
+
+
+def announce_input(args: Any) -> None:
+    """Called when the tool's arguments exist: the next ``load_tokenizer`` may read this input beside its load. Only
+    remembers the arguments; nothing is read or started here."""
+    global _announced
+    _announced = args
 
 
 def remember_tokenizer(tokenizer: PreTrainedTokenizer, config: Any) -> None:
@@ -35,13 +46,28 @@ def remember_tokenizer(tokenizer: PreTrainedTokenizer, config: Any) -> None:
 
 def start_encoder_build(config: Any) -> None:
     """Called by ``load_tokenizer`` before it loads: builds the gigatoken encoder from the tokenizer.json on a Rust thread
-    (no GIL), so it is ready when the load ends. ``load_fused`` takes it only if it matches the loaded tokenizer."""
-    global _build
+    (no GIL), so it is ready when the load ends, and decodes and encodes the announced input beside it when the native
+    route can take it. ``load_fused`` takes the encoder only if it matches the loaded tokenizer, and the ids only if
+    the input is still the file read."""
+    global _build, _announced, _early_key
+    args, _announced = _announced, None
     native = load_native("fused_tokenize")
     path = os.path.join(str(config.model_name_or_path), "tokenizer.json")
-    _build = None
+    _build = _early_key = None
     if native and env_flag("HALO_FUSED_TEXT", True) and config.mode == "text" and os.path.isfile(path):
-        _build = native.start_build(path)
+        found = _eligible(args, config) if args is not None else None
+        if found:
+            _early_key = _input_key(found, config)
+            _build = native.start_build(path, (found[1], *found[2][:5]))
+        else:
+            _build = native.start_build(path)
+
+
+def _input_key(found: tuple, config: Any) -> tuple:
+    """What identifies the input an early read took: the file (and its stat before its footer was read), the column
+    and the column chunk."""
+    _native, path, chunk, stamp = found
+    return path, config.text_field, stamp, chunk
 
 
 def _prebuilt_encoder(tokenizer: PreTrainedTokenizer) -> Any:
@@ -58,11 +84,13 @@ def _prebuilt_encoder(tokenizer: PreTrainedTokenizer) -> Any:
 
 @dataclass
 class _Decoded:
-    """What the load leaves for ``tokenize_dataset``: the documents NUL-terminated, the encoder built beside the decode."""
+    """What the load leaves for ``tokenize_dataset``: the ids of the documents when the early read produced them, else the
+    documents NUL-terminated and the encoder built beside the decode."""
 
     tokenizer: PreTrainedTokenizer
     text_field: str
-    documents: bytes
+    documents: bytes | None
+    ids: tuple | None
     kept_rows: int
     encoder: Any
 
@@ -103,8 +131,9 @@ def _column_chunk(path: str, text_field: str):
 
 
 def _eligible(args: Any, config: Any):
-    """``(native, path, chunk)`` when the load can take the native route for ``config``, else None. Everything but the
-    tokenizer, which only ``load_fused`` has seen, is decided here."""
+    """``(native, path, chunk, stamp)`` when the load can take the native route for ``config``, else None, where ``stamp``
+    is the file's size and mtime from before its footer was read. Everything but the tokenizer, which only
+    ``load_fused`` has seen, is decided here."""
     if not env_flag("HALO_FUSED_TEXT", True) or int(os.environ.get("WORLD_SIZE", "1")) > 1:
         return None
     kind, _bucket, path = parse_dataset_source(args.input)
@@ -120,10 +149,11 @@ def _eligible(args: Any, config: Any):
         )
         return None
     try:
+        stat = os.stat(path)
         chunk = _column_chunk(path, config.text_field)
     except Exception:
         return None
-    return None if chunk is None else (native, path, chunk)
+    return None if chunk is None else (native, path, chunk, (stat.st_size, stat.st_mtime_ns))
 
 
 def expects_fused(args: Any, config: Any) -> bool:
@@ -133,18 +163,21 @@ def expects_fused(args: Any, config: Any) -> bool:
 
 def load_fused(args: Any) -> DatasetDict | None:
     """The input as a ``train`` DatasetDict whose text column came from the native decode, or None to load as usual."""
+    global _early_key
     if _remembered is None:
         return None
     tokenizer, config = _remembered
     found = _eligible(args, config)
     if found is None:
         return None
-    native, path, (offset, size, num_values, snappy, max_def, others, names) = found
+    native, path, (offset, size, num_values, snappy, max_def, others, names), _stamp = found
+    early_read, _early_key = _early_key == _input_key(found, config), None
     box: dict[str, Any] = {}
 
     def decode() -> None:
         try:
-            box["native"] = native.decode_text(path, offset, size, num_values, snappy, max_def)
+            if not early_read:
+                box["native"] = native.decode_text(path, offset, size, num_values, snappy, max_def)
             box["others"] = pq.read_table(path, columns=others) if others else None
         except BaseException as exc:  # reported on the main thread
             box["error"] = exc
@@ -152,16 +185,34 @@ def load_fused(args: Any) -> DatasetDict | None:
     began = time.perf_counter()
     thread = threading.Thread(target=decode)
     thread.start()
+    prebuilt = None
     try:
         # the prebuilt encoder's check and the probes run beside the decode
-        encoder = resolve_text_ids_encoder(tokenizer, _prebuilt_encoder(tokenizer))
+        prebuilt = _prebuilt_encoder(tokenizer)
+        encoder = resolve_text_ids_encoder(tokenizer, prebuilt)
     finally:
         thread.join()
     if "error" in box or not hasattr(encoder, "encode_documents"):
         logger.info("Fused text load not used (%s).", box.get("error") or "no gigatoken encoder")
         return None
-    text, documents, lengths, valid = box["native"]
-    if native.has_nul(text) or not verify_document_encoding(tokenizer, encoder):
+    # The text and ids the Rust threads made beside the tokenizer load (waits for them), unless the loaded tokenizer is
+    # not its file or the read failed: then the column is decoded now, as without an early read.
+    early = prebuilt.take_early() if early_read and prebuilt else None
+    if early is not None:
+        text, lengths, valid, *ids = early
+        documents = None
+    else:
+        try:
+            text, documents, lengths, valid = box.get("native") or native.decode_text(
+                path, offset, size, num_values, snappy, max_def
+            )
+        except Exception as exc:
+            logger.info("Fused text load not used (%s).", exc)
+            return None
+        ids = None
+        if native.has_nul(text):
+            return None
+    if not verify_document_encoding(tokenizer, encoder):
         return None
     lengths = np.asarray(lengths)
     cumulative = np.zeros(len(lengths) + 1, dtype=np.int64)
@@ -193,6 +244,7 @@ def load_fused(args: Any) -> DatasetDict | None:
         tokenizer=tokenizer,
         text_field=config.text_field,
         documents=documents,
+        ids=tuple(ids) if ids else None,
         kept_rows=int(np.count_nonzero(lengths)),
         encoder=encoder,
     )
@@ -209,7 +261,7 @@ def tokenize_fused(dataset: Dataset, tokenizer: PreTrainedTokenizer, config: Any
     add_eos = config.append_eos and tokenizer.eos_token_id is not None
     cap = -1 if config.pack_sequences else (config.max_length - 1 if add_eos else config.max_length)
     try:
-        flat, counts = state.encoder.encode_documents(state.documents)
+        flat, counts = state.ids or state.encoder.encode_documents(state.documents)
         dataset._halo_fused = None
         if len(counts) != state.kept_rows:
             return None

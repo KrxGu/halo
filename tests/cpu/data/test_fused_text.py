@@ -37,6 +37,8 @@ def _texts(rows: int, seed: int = 0) -> list[str]:
 def _isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "hf_datasets"))
     monkeypatch.setattr(fused_text, "_remembered", None)
+    monkeypatch.setattr(fused_text, "_announced", None)
+    monkeypatch.setattr(fused_text, "_early_key", None)
 
 
 @pytest.fixture(scope="module")
@@ -196,6 +198,38 @@ def test_load_input_dataset_without_load_tokenizer_first(tmp_path, tokenizer_dir
     monkeypatch.setenv("HALO_FUSED_TEXT", "0")
     ref = tokenize_dataset(loaded, tokenizer, config, "train")["input_ids"]
     assert tokenize_dataset(loaded, tokenizer, config, "train")["input_ids"] == ref
+
+
+def _early_bake(path, config, monkeypatch, change=None):
+    """``(ids, early_ids_used)`` of a bake whose arguments exist before ``load_tokenizer``, so the Rust threads read the
+    input beside the load; ``change`` runs between that load and the dataset load."""
+    monkeypatch.setenv("HALO_FUSED_TEXT", "1")
+    args = PrepareDatasetArguments(input=path, output="unused")
+    tokenizer = load_tokenizer(config)
+    if change:
+        change(tokenizer)
+    loaded = load_input_dataset(args)["train"]
+    early = loaded._halo_fused.ids is not None
+    return tokenize_dataset(loaded, tokenizer, config, "train")["input_ids"], early
+
+
+@pytest.mark.parametrize("pack", [True, False])
+def test_early_read_gives_the_ordinary_ids(tmp_path, tokenizer_dir, monkeypatch, pack):
+    path = _write(tmp_path / "e.parquet", _mixed_docs(), data_page_size=4096)
+    config = _config(tokenizer_dir, pack_sequences=pack)
+    ids, early = _early_bake(path, config, monkeypatch)
+    assert early
+    assert ids == _bake(path, config, monkeypatch, fused=False)[0]
+
+
+def test_early_read_is_dropped_when_the_file_changes_or_the_tokenizer_does(tmp_path, tokenizer_dir, monkeypatch):
+    path = _write(tmp_path / "c.parquet", _mixed_docs())
+    config = _config(tokenizer_dir)
+    docs = _texts(120, seed=9)
+    ids, early = _early_bake(path, config, monkeypatch, lambda _: _write(tmp_path / "c.parquet", docs))
+    assert not early and ids == _bake(path, config, monkeypatch, fused=False)[0]
+    ids, early = _early_bake(path, config, monkeypatch, lambda tok: tok.add_tokens(["<added after the load>"]))
+    assert not early and ids == _bake(path, config, monkeypatch, fused=False)[0]
 
 
 @pytest.mark.parametrize("pack", [True, False])
