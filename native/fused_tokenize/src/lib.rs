@@ -284,6 +284,22 @@ impl Encoder {
 
 type Built = Result<(Arc<HfTokenizer>, Vec<u8>), String>;
 
+/// `json` without the whitespace between its tokens (the compact form `tokenizers` serializes), strings untouched.
+fn compact_json(json: &[u8]) -> Vec<u8> {
+    let (mut out, mut in_string, mut escaped) = (Vec::with_capacity(json.len()), false, false);
+    for &b in json {
+        if in_string {
+            (escaped, in_string) = (!escaped && b == b'\\', escaped || b != b'"');
+        } else if matches!(b, b' ' | b'\n' | b'\r' | b'\t') {
+            continue;
+        } else {
+            in_string = b == b'"';
+        }
+        out.push(b);
+    }
+    out
+}
+
 /// An encoder being built from a tokenizer.json on a Rust thread, so the build (and the decode and encode of the text
 /// column, when `start_build` was given one) runs beside Python code that holds the GIL.
 #[pyclass]
@@ -294,8 +310,9 @@ struct EncoderBuild {
 
 #[pymethods]
 impl EncoderBuild {
-    /// The built encoder, provided `expected` (the loaded tokenizer's own JSON) is byte for byte the file the encoder
-    /// was built from; raises otherwise, and when the build failed. It does not wait for the text column.
+    /// The built encoder, provided `expected` (the loaded tokenizer's own compact JSON) is byte for byte the file the
+    /// encoder was built from, less its formatting whitespace; raises otherwise, and when the build failed. It does not
+    /// wait for the text column.
     fn finish(&mut self, py: Python<'_>, expected: &str) -> PyResult<Encoder> {
         let built = py.detach(|| self.built.lock().map_err(|_| ())?.recv().map_err(|_| ()));
         let (tokenizer, json) = built
@@ -341,7 +358,7 @@ fn start_build(path: String, text: Option<(String, u64, u64, u64, bool, u8)>) ->
     let early = std::thread::spawn(move || {
         let outcome: Built = std::fs::read(path).map_err(|e| e.to_string()).and_then(|json| {
             let tokenizer = load_hf_slice(&json).map_err(|e| e.to_string())?;
-            Ok((Arc::new(tokenizer), json))
+            Ok((Arc::new(tokenizer), compact_json(&json)))
         });
         let tokenizer = outcome.as_ref().ok().map(|(tokenizer, _)| tokenizer.clone());
         let _ = send.send(outcome);
