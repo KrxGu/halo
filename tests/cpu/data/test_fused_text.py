@@ -8,7 +8,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from tokenizers import Tokenizer, decoders, models, pre_tokenizers, trainers
+from tokenizers import Tokenizer, decoders, models, normalizers, pre_tokenizers, trainers
 from transformers import PreTrainedTokenizerFast
 
 from halo.data.collators.packing import DataCollatorWithPacking
@@ -277,6 +277,37 @@ def test_encoder_built_from_the_tokenizer_file_is_used_only_while_it_describes_t
     load_tokenizer(config).add_tokens(["<added after the load>"])
     changed = load_input_dataset(args)["train"]
     assert changed._halo_fused.encoder._native is None  # built the usual way, from the loaded tokenizer
+
+
+def test_nfc_follows_tokenizers_unicode_tables_and_a_decoder_change_keeps_the_encoder(tmp_path, monkeypatch):
+    """``tokenizers`` normalizes with Unicode 9.0 tables, so a mark added since (U+0D3B, U+0C3C) is not reordered behind
+    a mark that precedes it; the native NFC matches. A decoder or ``trim_offsets`` edit, which a tokenizer class makes on
+    loading, leaves the file's encoder in use, but a changed normalizer does not."""
+    backend = Tokenizer(models.BPE())
+    backend.normalizer = normalizers.NFC()
+    backend.pre_tokenizer = pre_tokenizers.Sequence(
+        [pre_tokenizers.Split(r"\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+", "isolated"), pre_tokenizers.ByteLevel(False, False)]
+    )
+    backend.decoder = decoders.ByteLevel()
+    trainer = trainers.BpeTrainer(vocab_size=500, special_tokens=[EOS], initial_alphabet=pre_tokenizers.ByteLevel.alphabet())
+    backend.train_from_iterator(_texts(200, seed=1), trainer)
+    directory = tmp_path / "tok"
+    PreTrainedTokenizerFast(tokenizer_object=backend, eos_token=EOS).save_pretrained(directory)
+    docs = _mixed_docs() + ["a\u032c\u0d3b b\u0333\u0d3c c\u031d\u0c3c", "e\u0301 e\u0323\u0301 \u1e0b\u0323"]
+    path = _write(tmp_path / "n.parquet", docs)
+    config = _config(str(directory))
+    monkeypatch.setenv("HALO_FUSED_TEXT", "1")
+    args = PrepareDatasetArguments(input=path, output="unused")
+    tokenizer = load_tokenizer(config)
+    tokenizer.backend_tokenizer.decoder = decoders.Metaspace()
+    fused = load_input_dataset(args)["train"]
+    assert fused._halo_fused.encoder._native is not None
+    ids = tokenize_dataset(fused, tokenizer, config, "train")["input_ids"]
+    monkeypatch.setenv("HALO_FUSED_TEXT", "0")
+    assert ids == _bake(path, config, monkeypatch, fused=False)[0]
+    monkeypatch.setenv("HALO_FUSED_TEXT", "1")
+    load_tokenizer(config).backend_tokenizer.normalizer = normalizers.NFD()
+    assert load_input_dataset(args)["train"]._halo_fused.encoder._native is None
 
 
 def test_load_input_dataset_without_load_tokenizer_first(tmp_path, tokenizer_dir, monkeypatch):
