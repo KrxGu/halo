@@ -18,8 +18,8 @@ if [ ! -f $GT/Cargo.toml ]; then
   sed -i '1i cargo-features = ["profile-rustflags"]' $GT/Cargo.toml  # its profiling profile needs the unstable feature
   sed -i 's/^#\[pymodule\]$//' $GT/src/lib.rs  # no Python module of its own: the linker then drops its bindings
 fi
-rustup toolchain install nightly --profile minimal --no-self-update
-export RUSTUP_TOOLCHAIN=nightly
+rustup toolchain install nightly-2026-12-04 --profile minimal --no-self-update
+export RUSTUP_TOOLCHAIN=nightly-2026-12-04
 (cd native/fused_tokenize && cargo build --release ${HALO_CARGO_FLAGS---locked})
 cp "$CARGO_TARGET_DIR/release/libfused_tokenize.so" halo/_native/fused_tokenize.so
 {
