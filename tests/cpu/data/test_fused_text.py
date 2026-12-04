@@ -122,6 +122,12 @@ def test_uncompressed_column_is_read(tmp_path, tokenizer_dir, monkeypatch):
     _assert_same_as_ordinary(path, _config(tokenizer_dir), monkeypatch, fused_expected=True)
 
 
+def test_text_as_the_only_column(tmp_path, tokenizer_dir, monkeypatch):
+    path = str(tmp_path / "o.parquet")
+    pq.write_table(pa.table({"text": pa.array(_mixed_docs(), pa.string())}), path)
+    _assert_same_as_ordinary(path, _config(tokenizer_dir), monkeypatch, fused_expected=True)
+
+
 def test_every_document_null_or_empty_still_fails_like_the_ordinary_path(tmp_path, tokenizer_dir, monkeypatch):
     path = _write(tmp_path / "e.parquet", ["", None, ""])
     for fused in (True, False):

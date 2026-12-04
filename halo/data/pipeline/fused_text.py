@@ -149,8 +149,11 @@ def load_fused(args: Any) -> DatasetDict | None:
     column = pa.Array.from_buffers(
         pa.string(), len(lengths), [validity, pa.py_buffer(offsets), pa.py_buffer(text)], null_count=nulls
     )
-    table = box["others"] if box["others"] is not None else pa.table({})
-    table = table.append_column(config.text_field, column).select(names)
+    others_table = box["others"]
+    if others_table is None:  # the text is the only column
+        table = pa.table({config.text_field: column})
+    else:
+        table = others_table.append_column(config.text_field, column).select(names)
     stat = os.stat(path)
     fingerprint = hashlib.sha1(
         f"fused|{path}|{stat.st_size}|{stat.st_mtime_ns}|{config.text_field}".encode()
