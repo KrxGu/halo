@@ -182,11 +182,9 @@ def _load_inherited_callable(digest: str, cache_key: str) -> Callable:
 
 
 class _PickledOnceCallable:
-    """A multi-worker map callable that pickles itself once: ``datasets`` pickles the callable into each task serially,
-    about a second each for a captured tokenizer. Under the fork start method the workers take the parent's own copy,
-    registered here before the pool forks, so a task carries only the pickle's digest and no worker rebuilds the
-    tokenizer; other start methods send the bytes. ``cache_key`` rides along so the fingerprint ``datasets`` takes of
-    the task, which holds no helper's source, changes with the cache name."""
+    """A map callable pickled once, not per task (about a second each for a captured tokenizer): forked workers take the
+    parent's registered copy by digest, other start methods the bytes. ``cache_key`` rides along so the task's
+    fingerprint changes with the cache name."""
 
     def __init__(self, fn: Callable, fn_kwargs: dict | None, cache_key: str):
         self._fn = functools.partial(fn, **fn_kwargs) if fn_kwargs else fn

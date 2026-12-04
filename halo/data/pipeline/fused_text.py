@@ -83,8 +83,7 @@ def _prebuilt_encoder(tokenizer: PreTrainedTokenizer) -> Any:
 
 @dataclass
 class _Decoded:
-    """What the load leaves for ``tokenize_dataset``: the ids of the documents when the early read produced them, else the
-    documents NUL-terminated and the encoder built beside the decode."""
+    """What the load leaves for ``tokenize_dataset``: the early read's ids, else the NUL-terminated documents and the encoder."""
 
     tokenizer: PreTrainedTokenizer
     text_field: str
@@ -100,8 +99,7 @@ _CODECS = {"UNCOMPRESSED": 0, "SNAPPY": 1, "ZSTD": 2}  # the native decoder's co
 
 def _column_chunk(path: str, text_field: str):
     """``(chunks, max_def, other_columns, all_columns)`` of a file's string column, ``chunks`` being ``(offset, size,
-    num_values, codec)`` of its non-empty row groups' column chunks, or None when it is not a shape the native decoder
-    reads."""
+    num_values, codec)`` per non-empty row group, or None when the native decoder cannot read its shape."""
     pf = pq.ParquetFile(path)
     meta = pf.metadata
     names = pf.schema_arrow.names
@@ -130,9 +128,8 @@ def _column_chunk(path: str, text_field: str):
 
 
 def _eligible(args: Any, config: Any):
-    """``(native, path, chunk, stamp)`` when the load can take the native route for ``config``, else None, where ``stamp``
-    is the file's size and mtime from before its footer was read. Everything but the tokenizer, which only
-    ``load_fused`` has seen, is decided here."""
+    """``(native, path, chunk, stamp)`` when the load can take the native route for ``config`` (``stamp`` is the file's
+    size and mtime before its footer was read), else None. Everything but the loaded tokenizer is decided here."""
     if not env_flag("HALO_FUSED_TEXT", True) or int(os.environ.get("WORLD_SIZE", "1")) > 1:
         return None
     kind, _bucket, path = parse_dataset_source(args.input)
@@ -193,8 +190,7 @@ def load_fused(args: Any) -> DatasetDict | None:
     if "error" in box or not hasattr(encoder, "encode_documents"):
         logger.info("Fused text load not used (%s).", box.get("error") or "no gigatoken encoder")
         return None
-    # The text and ids the Rust threads made beside the tokenizer load (waits for them), unless the loaded tokenizer is
-    # not its file or the read failed: then the column is decoded now, as without an early read.
+    # The early read's text and ids, unless the loaded tokenizer is not its file: then the column is decoded now.
     early = prebuilt.take_early() if early_read and prebuilt else None
     if early is not None:
         text, lengths, valid, *ids = early
@@ -250,8 +246,8 @@ def load_fused(args: Any) -> DatasetDict | None:
 
 
 def tokenize_fused(dataset: Dataset, tokenizer: PreTrainedTokenizer, config: Any) -> Dataset | None:
-    """The ``input_ids`` (int32 when they fit) and, unless packing, ``attention_mask`` Dataset ``_tokenize_text``'s map would build over ``dataset``, or None
-    when ``dataset`` was not loaded by :func:`load_fused` for this tokenizer and column."""
+    """The ``input_ids`` (int32 when they fit) and, unless packing, ``attention_mask`` that ``_tokenize_text``'s map would
+    build, or None when ``dataset`` was not loaded by :func:`load_fused` for this tokenizer and column."""
     state = getattr(dataset, "_halo_fused", None)
     if state is None or state.tokenizer is not tokenizer or state.text_field != config.text_field:
         return None
