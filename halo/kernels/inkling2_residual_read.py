@@ -111,7 +111,7 @@ def _shape(blocks: torch.Tensor, query: torch.Tensor):
 
 
 def _torch_read(blocks, partial, query, eps):
-    states = torch.cat([blocks, partial.unsqueeze(-2)], dim=-2).float()
+    states = torch.cat([blocks, partial.unsqueeze(-2)], dim=-2).to(query.dtype)
     states = states * torch.rsqrt(states.square().mean(-1, keepdim=True) + eps)
     weights = (states @ query.T * states.shape[-1] ** -0.5).softmax(dim=-2)
     return (weights.transpose(-1, -2) @ states).contiguous()

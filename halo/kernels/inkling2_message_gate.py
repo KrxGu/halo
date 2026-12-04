@@ -127,7 +127,7 @@ def gate_input(hidden_states: torch.Tensor, message: torch.Tensor, eps: float, d
 
 
 def _norm(x: torch.Tensor, eps: float) -> torch.Tensor:
-    x = x.float()
+    x = x.to(torch.promote_types(x.dtype, torch.float32))
     return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)
 
 
@@ -135,5 +135,6 @@ def gate_mix(hidden_states, message, forget, gain) -> torch.Tensor:
     """``(1 - tanh(forget)) * hidden_states + tanh(gain) * message`` in fp32; the gradient of each input is at its
     own dtype."""
     if not message.is_cuda:
-        return (1 - torch.tanh(forget.float())) * hidden_states.float() + torch.tanh(gain.float()) * message.float()
+        dtype = torch.promote_types(message.dtype, torch.float32)
+        return (1 - torch.tanh(forget.to(dtype))) * hidden_states.to(dtype) + torch.tanh(gain.to(dtype)) * message.to(dtype)
     return _GateMix.apply(hidden_states, message, forget, gain)
