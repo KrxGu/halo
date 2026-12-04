@@ -76,22 +76,28 @@ def _bwd_kernel(
     tl.store(dx_ptr + offsets, ds.to(dx_ptr.dtype.element_ty), mask=live)
 
 
+def _compute_dtype(x):
+    return torch.promote_types(x.dtype, torch.float32)
+
+
 def _torch_forward(x, threshold, scale, tau):
-    xs = x.float() if scale is None else x.float() * scale.float()
+    f = _compute_dtype(x)
+    xs = x.to(f) if scale is None else x.to(f) * scale.to(f)
     clip = (threshold / (torch.linalg.vector_norm(xs, dim=-1, keepdim=True) + _EPS)).clamp(max=1.0)
     out = (xs * clip).to(x.dtype)
-    return out if tau is None else (out.float() * tau[..., None, None]).to(x.dtype)
+    return out if tau is None else (out.to(f) * tau[..., None, None]).to(x.dtype)
 
 
 def _torch_backward(grad, x, threshold, scale, tau):
-    g, x = grad.float(), x.float()
+    f = _compute_dtype(x)
+    g, x = grad.to(f), x.to(f)
     g = g if tau is None else g * tau[..., None, None]
-    s = x if scale is None else x * scale.float()
+    s = x if scale is None else x * scale.to(f)
     norm = torch.linalg.vector_norm(s, dim=-1, keepdim=True)
     c = threshold / (norm + _EPS)
     shrunk = c * g - s * (c * (g * s).sum(-1, keepdim=True) / ((norm + _EPS) * norm.clamp_min(1e-30)))
     ds = torch.where(c < 1.0, shrunk, g)
-    return ds * (1.0 if scale is None else scale.float()), None if scale is None else (ds * x)
+    return ds * (1.0 if scale is None else scale.to(f)), None if scale is None else ds * x
 
 
 class _L2Clip(torch.autograd.Function):
