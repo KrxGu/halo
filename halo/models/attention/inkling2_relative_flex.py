@@ -260,7 +260,15 @@ def inkling2_relative_flex_attention(
         first, last, valid = _row_reach(position_ids, attention_mask, sliding_window, batch, length)
         bias = position_bias if position_bias.stride(-1) == 1 else position_bias.contiguous()
         out, lse = RelativeAttention.apply(
-            query.contiguous(), key.contiguous(), value.contiguous(), bias, first, last, valid, scaling, _triton_tiles()
+            query.contiguous(),
+            key.contiguous(),
+            value.contiguous(),
+            bias,
+            first,
+            last,
+            valid,
+            scaling,
+            _triton_tiles(),
         )
         return _with_sinks(out, lse, sinks, query.dtype), None
     block_masks = _row_block_masks(position_ids, attention_mask, sliding_window, batch, length)

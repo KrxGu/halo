@@ -57,7 +57,11 @@ def interpreted_attention_findings() -> list[str]:
             def draw(*shape):
                 return torch.randn(shape, generator=generator, dtype=torch.float32).requires_grad_()
 
-            q, k, v = draw(batch, heads, length, dim), draw(batch, kv_heads, length, dim), draw(batch, kv_heads, length, dim)
+            q, k, v = (
+                draw(batch, heads, length, dim),
+                draw(batch, kv_heads, length, dim),
+                draw(batch, kv_heads, length, dim),
+            )
             bias, sinks = draw(batch, heads, length, extent), draw(batch, heads, length, 1)
             position_ids = torch.cat([torch.arange(n) for n in documents]).unsqueeze(0)
             padding = None
@@ -74,7 +78,9 @@ def interpreted_attention_findings() -> list[str]:
             got = torch.autograd.grad((out * cotangent).sum(), (q, k, v, bias, sinks))
             expected_out = _dense(q, k, v, bias, sinks, position_ids, padding, window, scale)
             want = torch.autograd.grad((expected_out * cotangent).sum(), (q, k, v, bias, sinks))
-            for name, a, b in zip(("out", "dq", "dk", "dv", "dbias", "dsinks"), (out, *got), (expected_out, *want)):
+            for name, a, b in zip(
+                ("out", "dq", "dk", "dv", "dbias", "dsinks"), (out, *got), (expected_out, *want), strict=True
+            ):
                 gap = ((a - b).abs().max() / b.abs().max().clamp_min(1e-6)).item()
                 if gap > 2e-4:
                     findings.append(f"{name} off by {gap:.2e} at {case}, tiles {tiles}")

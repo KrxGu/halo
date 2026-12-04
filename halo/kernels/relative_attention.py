@@ -1,11 +1,8 @@
-"""Inkling 2's attention as Triton kernels: causal, windowed and packed-document attention with the compact
-``[batch, heads, q_len, rel_extent]`` relative logits added at each score's distance, forward and backward, one launch
-per batch. Each query reaches the keys ``first[q] <= key <= q`` whose ``valid`` is set; ``first`` never decreases, so a
-query tile's key range and a key tile's query range are read off ``first`` and ``last`` instead of a block mask.
-
-The relative logits are read as a tile whose keys run in reverse, so a row of the tile is contiguous in memory, and a
-tile further than ``rel_extent`` from the diagonal reads none. Their gradient is the score gradient, stored where it was
-read. Returns the sink-free output and the natural-log normalizer, whose gradient is honored."""
+"""Inkling 2's attention as Triton kernels, forward and backward, one launch per batch: causal, windowed and
+packed-document attention (a query reaches ``first[q] <= key <= q``, ``first`` never decreasing, so tile ranges need no
+block mask) with the compact ``[batch, heads, q_len, rel_extent]`` relative logits added at each score's distance. Keys
+run in reverse within a tile so a logits row is contiguous, and a tile past ``rel_extent`` reads none. Returns the
+sink-free output and the natural-log normalizer, whose gradient is honored."""
 
 import torch
 import triton
@@ -77,8 +74,12 @@ def _forward_kernel(
         m_i = m_new
     empty = l_i == 0.0
     out = acc / tl.where(empty, 1.0, l_i)[:, None]
-    tl.store(out_ptr + (q_row + rows[:, None]) * D + dims[None, :], out.to(out_ptr.dtype.element_ty), mask=row_ok[:, None])
-    tl.store(lse_ptr + q_row + rows, tl.where(empty, float("-inf"), m_i + tl.log(tl.where(empty, 1.0, l_i))), mask=row_ok)
+    tl.store(
+        out_ptr + (q_row + rows[:, None]) * D + dims[None, :], out.to(out_ptr.dtype.element_ty), mask=row_ok[:, None]
+    )
+    tl.store(
+        lse_ptr + q_row + rows, tl.where(empty, float("-inf"), m_i + tl.log(tl.where(empty, 1.0, l_i))), mask=row_ok
+    )
 
 
 @triton.jit(do_not_specialize=_NO_SPECIALIZE)
@@ -168,7 +169,7 @@ def _dkv_kernel(
             ds = p * (dp - delta[:, None])
             dk += tl.dot(tl.trans(ds).to(q.dtype), q, input_precision=PRECISION)
             if DBIAS:
-                if near:
+                if near:  # noqa: SIM102
                     tl.store(dbias_bh + rows[:, None].to(tl.int64) * stride_dbias_l + distance,
                              ds.to(dbias_ptr.dtype.element_ty), mask=bias_mask)  # fmt: skip
     tl.store(dk_ptr + kv_at, (dk * scale).to(dk_ptr.dtype.element_ty), mask=kv_ok[:, None])
@@ -207,7 +208,14 @@ class RelativeAttention(torch.autograd.Function):
         d_out = d_out.contiguous()
         # d lse/d score is the probability, so the normalizer's cotangent joins the row sum of the output's.
         delta = (d_out.float() * out.float()).sum(-1) - d_lse
-        common = dict(BLOCK_M=bm, BLOCK_N=bn, D=dim, PRECISION=_precision(q.dtype), num_warps=warps, num_stages=stages)
+        common = {
+            "BLOCK_M": bm,
+            "BLOCK_N": bn,
+            "D": dim,
+            "PRECISION": _precision(q.dtype),
+            "num_warps": warps,
+            "num_stages": stages,
+        }
         extent, bias_strides = bias.shape[-1], bias.stride()[:3]
         dq = dk = dv = dbias = None
         if ctx.needs_input_grad[0]:
