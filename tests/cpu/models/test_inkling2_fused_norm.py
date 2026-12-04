@@ -12,7 +12,7 @@ from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
-KNOB = "HALO_INKLING2_FUSED_NORM"
+KNOBS = ("HALO_INKLING2_FUSED_NORM", "HALO_INKLING2_COMPILE_GLUE")
 
 
 def test_the_function_passes_gradcheck_in_fp64():
@@ -34,26 +34,31 @@ def test_the_function_is_the_eager_norm_with_the_cast_folded_in(dtype):
     torch.testing.assert_close(x.grad, want_grad, rtol=1e-5 if dtype == torch.float32 else 1e-2, atol=1e-6)
 
 
-def _loss_and_grads(monkeypatch, fused: bool, lora: bool):
-    monkeypatch.setenv(KNOB, "1" if fused else "0")
+def _loss_and_grads(monkeypatch, knob: str | None, lora: bool, seq: int = 24):
+    for name in KNOBS:
+        monkeypatch.setenv(name, "1" if name == knob else "0")
     torch.manual_seed(0)
     model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])
     assert TINY_INKLING2_LOOP_TEXT["loop_num_passes"] == 3
     excite_messages(model)
     if lora:
-        model = get_peft_model(model, LoraConfig(r=4, lora_alpha=8, target_modules=r".*self_attn\.(q|k|v|o)_proj\.linear"))
+        model = get_peft_model(
+            model, LoraConfig(r=4, lora_alpha=8, target_modules=r".*self_attn\.(q|k|v|o)_proj\.linear")
+        )
     model.train().gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
-    ids = torch.randint(0, TINY_INKLING2_LOOP_TEXT["vocab_size"], (1, 24), generator=torch.Generator().manual_seed(1))
+    ids = torch.randint(0, TINY_INKLING2_LOOP_TEXT["vocab_size"], (1, seq), generator=torch.Generator().manual_seed(1))
     model(input_ids=ids, labels=ids).loss.backward()
     loss = model(input_ids=ids, labels=ids).loss.detach()
     return loss, {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
 
 
+@pytest.mark.parametrize("seq", [24, 17])
 @pytest.mark.parametrize("lora", [False, True])
-def test_a_model_trains_the_same_with_the_flag_on(monkeypatch, lora):
+@pytest.mark.parametrize("knob", KNOBS)
+def test_a_model_trains_the_same_with_the_flag_on(monkeypatch, knob, lora, seq):
     apply_inkling2_patches()
-    want_loss, want = _loss_and_grads(monkeypatch, False, lora)
-    got_loss, got = _loss_and_grads(monkeypatch, True, lora)
+    want_loss, want = _loss_and_grads(monkeypatch, None, lora, seq)
+    got_loss, got = _loss_and_grads(monkeypatch, knob, lora, seq)
     assert want and got.keys() == want.keys()
     torch.testing.assert_close(got_loss, want_loss, rtol=1e-6, atol=1e-6)
     for name in want:
