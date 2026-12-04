@@ -60,12 +60,13 @@ class SkipRecompute:
             return step()
         except torch.OutOfMemoryError:
             logger.warning("Out of memory with layers unchecked: redoing the step fully checkpointed, policy off.")
-            self.disabled = True
-            self._set(set())
-            zero_grad()
-            gc.collect()
-            torch.cuda.empty_cache()
-            return step()
+        # Outside the handler: the exception's traceback holds the failed step's activations.
+        self.disabled = True
+        self._set(set())
+        zero_grad()
+        gc.collect()
+        torch.cuda.empty_cache()
+        return step()
 
     def _decide(self, peak: int, total: int) -> None:
         budget = int(total * BUDGET_FRACTION) - peak
