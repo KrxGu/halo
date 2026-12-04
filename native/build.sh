@@ -10,7 +10,8 @@ export CARGO_HOME=${CARGO_HOME:-$RH/cargo} RUSTUP_HOME=${RUSTUP_HOME:-$RH/rustup
 command -v cargo >/dev/null || curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PWD/native/target} PYO3_PYTHON=$(command -v python3)
 # The extension links gigatoken's Rust crate (nightly Rust): the sdist, checked against its published sha256, is unpacked
-# beside it (git-ignored) and compiled in.
+# beside it (git-ignored) and compiled in. Cargo.lock starts from the one inside that sdist, so every crate has the
+# version of the published wheel (the ICU crate's Unicode tables decide how gigatoken splits text).
 GT=native/gigatoken GT_SHA=5053ab0f5dcb03430d41951c120bf6a96531048741ff611f3e265ac4ac1aa52f
 if [ ! -f $GT/Cargo.toml ]; then
   curl -fsSL https://files.pythonhosted.org/packages/64/f6/ba85ab3fb76d27b8e9babf0244617ca3d4de331d5c0eabe413f1e297d278/gigatoken-0.9.0.tar.gz -o "$GT.tgz"
