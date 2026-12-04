@@ -1,7 +1,7 @@
 """Inkling-2-Mini's gates, each one Triton kernel pair: the message gate's ``down_proj`` input (hidden state and
 message, each RMS-normalized at fp32 and joined) and its mix ``(1 - tanh(forget)) * hidden + tanh(gain) * message``,
 and the attention output's ``attention * sigmoid(gate)``. Inputs may be any float dtype; one row or block of elements
-is one program, with no atomic. Off CUDA the same maths runs as torch ops."""
+is one program, with no atomic."""
 
 from __future__ import annotations
 

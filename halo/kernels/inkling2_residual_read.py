@@ -1,7 +1,7 @@
 """Inkling-2-Mini's attention-residual read as one Triton kernel pair: each row's few learned queries attend over its
 block states and partial state. Forward does the norm, scores, softmax over the blocks and weighted sum in one pass at
 fp32; backward recomputes them from the inputs and writes the state gradients, then a second kernel reduces the query
-gradient in a fixed order. States may be any float dtype. Off CUDA the same maths runs as torch ops."""
+gradient in a fixed order. States may be any float dtype."""
 
 from __future__ import annotations
 

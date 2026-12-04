@@ -97,13 +97,8 @@ def interpreted_attention_findings() -> list[str]:
 KERNEL_MODULES = (
     "relative_attention", "softcapped_swiglu", "l2_clip", "short_conv", "inkling2_residual_read", "inkling2_message_gate"
 )
-# Half the tiny model's layers, one looped pair: the interpreter's cost is its kernel launches.
-_SMALL_MODEL = {
-    "num_hidden_layers": 4,
-    "n_layers_per_attn_res_block": 2,
-    "loop_layer_index_start": 1,
-    "loop_layer_index_end": 3,
-}
+# Three of the tiny model's two-layer blocks, the middle one looped: the interpreter's cost is its kernel launches.
+_SMALL_MODEL = {"num_hidden_layers": 6, "loop_layer_index_start": 2, "loop_layer_index_end": 4}
 
 
 @contextmanager

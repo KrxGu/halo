@@ -1,7 +1,7 @@
 """Inkling 2's short causal convolution with its residual, ``(x[t] + sum_l w[t, l] * x[t - l]) / scale``, as one Triton
 kernel per direction in place of eager's casts, copies, add and scale. Taps are ``taps[l]`` ``[K, C]`` plus, for the
 dynamic convolution, ``dyn[t, head, l]``; taps reaching before the row or the packed document are zero. The taps'
-gradient is a partial per token stripe summed in torch (no atomic). Off CUDA, the same sum runs as torch ops."""
+gradient is a partial per token stripe summed in torch (no atomic)."""
 
 from __future__ import annotations
 

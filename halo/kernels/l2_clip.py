@@ -1,8 +1,8 @@
 """Inkling 2's L2 clip, ``x * min(1, threshold / (|x * scale| + 1e-6))`` per head vector, with the optional learned scale
 and per-token log scale, as one Triton kernel per direction in place of eager's cast, scale, norm, clamp, multiply and
 cast passes (and their backward). A program owns a block of tokens of one head, so the scale's gradient is a partial per
-block summed in torch: repeatable, no atomic. Off CUDA, or for a head width that is not a power of two, the same
-formulas run as torch ops, which is what the CPU tests check against."""
+block summed in torch: repeatable, no atomic. The head width must be a power of two; the caller runs the upstream clip
+for any other."""
 
 from __future__ import annotations
 
