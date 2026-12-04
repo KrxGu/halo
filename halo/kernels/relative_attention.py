@@ -1,46 +1,108 @@
-"""Inkling 2's attention as Triton kernels, forward and backward, one launch per batch: causal, windowed and
-packed-document attention (a query reaches ``first[q] <= key <= q``, ``first`` never decreasing, so tile ranges need no
-block mask) with the compact ``[batch, heads, q_len, rel_extent]`` relative logits added at each score's distance. Keys
-run in reverse within a tile so a logits row is contiguous, and a tile past ``rel_extent`` reads none. Returns the
-sink-free output and the natural-log normalizer, whose gradient is honored."""
+"""Inkling 2's attention as Triton kernels, forward and backward: causal, windowed and packed-document attention (a query
+reaches ``first[q] <= key <= q``, ``first`` never decreasing) with the compact ``[batch, heads, q_len, rel_extent]``
+relative logits added at each score's distance, read from a skewed copy (key ``j`` of row ``i`` at column ``j % ring``)
+so a tile's logits are aligned. A tile every query reaches skips the mask, one past ``rel_extent`` the logits. Each
+row's sink joins its softmax as a key without a value; scores run in base 2."""
 
 import torch
 import triton
 import triton.language as tl
 
 _LOG2E = tl.constexpr(1.4426950408889634)
-# (query tile, key tile, warps, stages) of the forward and of the backward kernels.
-DEFAULT_TILES = {"fwd": (128, 64, 8, 2), "bwd": (64, 64, 8, 2)}
-_NO_SPECIALIZE = ["length", "extent", "stride_bias_b", "stride_bias_h", "stride_bias_l", "stride_dbias_b",
-                  "stride_dbias_h", "stride_dbias_l"]  # fmt: skip
+_LN2 = tl.constexpr(0.6931471805599453)
+# (query tile, key tile, warps, stages) of the forward, query-gradient and key-gradient kernels.
+DEFAULT_TILES = {"fwd": (128, 64, 8, 2), "dq": (64, 64, 8, 2), "dkv": (16, 64, 4, 2)}
+_NO_SPECIALIZE = ["length", "extent"]
 
 
 @triton.jit
-def _tile_scores(q, k, rows, kv_idx, first_q, valid_ptr, length, extent, scale, PRECISION: tl.constexpr):
-    """``(scores, allowed, bias_mask, distance)`` of a query tile against a key tile whose keys run in reverse
-    (``kv_idx`` descending), before the relative logits."""
-    kv_ok = kv_idx < length
-    valid = tl.load(valid_ptr + kv_idx, mask=kv_ok, other=0)
-    allowed = (kv_idx[None, :] <= rows[:, None]) & (kv_idx[None, :] >= first_q[:, None]) & (valid[None, :] > 0)
-    allowed = allowed & kv_ok[None, :] & (rows[:, None] < length)
-    scores = tl.dot(q, tl.trans(k), input_precision=PRECISION) * scale
+def _skew_kernel(src_ptr, dst_ptr, length, heads, n_src, n_dst, ring, src_b, src_h, src_l, dst_b, dst_h, dst_l,
+                 ROWS: tl.constexpr, COLS: tl.constexpr):  # fmt: skip
+    """``dst[i, c] = src[i, (i - c) % ring]`` for ``c < n_dst`` (0 where that is past ``n_src``): from the logits by
+    distance to the skewed copy by key, and, the map being its own inverse, back."""
+    rows = tl.program_id(0) * ROWS + tl.arange(0, ROWS)
+    batch, head = tl.program_id(1) // heads, tl.program_id(1) % heads
+    src_ptr += batch.to(tl.int64) * src_b + head.to(tl.int64) * src_h + rows[:, None].to(tl.int64) * src_l
+    dst_ptr += batch.to(tl.int64) * dst_b + head.to(tl.int64) * dst_h + rows[:, None].to(tl.int64) * dst_l
+    for c0 in range(0, n_dst, COLS):
+        cols = c0 + tl.arange(0, COLS)[None, :]
+        at = (rows[:, None] - cols) & (ring - 1)
+        live = (rows[:, None] < length) & (cols < n_dst)
+        tl.store(dst_ptr + cols, tl.load(src_ptr + at, mask=live & (at < n_src), other=0.0), mask=live)
+
+
+@triton.jit
+def _ring_at(bias_bh, rows, kv0, stride_bias_l, BLOCK_N: tl.constexpr):
+    """Where a key tile's logits sit in the skewed copy: row ``i``, columns ``kv0 % ring`` on, side by side."""
+    col = tl.multiple_of(kv0 & (stride_bias_l - 1), BLOCK_N) + tl.arange(0, BLOCK_N)
+    return bias_bh + rows[:, None].to(tl.int64) * stride_bias_l + col[None, :]
+
+
+@triton.jit
+def _scores(q, k, rows, kv_idx, first_q, valid_ptr, bias_bh, stride_bias_l, length, extent, qk_scale, q0, kv0,
+            BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, PRECISION: tl.constexpr, MASKED: tl.constexpr):  # fmt: skip
+    """``(scores, bias_mask)`` of a query tile against the key tile at ``kv0``: base-2 scores with the relative logits,
+    -inf where a query cannot reach the key. A tile that is not ``MASKED`` is reached by every query, whole inside the
+    row; the logits of one wholly inside ``extent`` load without a mask."""
+    scores = tl.dot(q, tl.trans(k), input_precision=PRECISION) * qk_scale
     distance = rows[:, None] - kv_idx[None, :]
-    return scores, allowed, allowed & (distance >= 0) & (distance < extent), distance
+    valid = tl.load(valid_ptr + kv_idx, mask=kv_idx < length, other=0) > 0
+    bias_mask = distance < extent
+    allowed = valid[None, :]
+    if MASKED:
+        allowed = (distance >= 0) & (kv_idx[None, :] >= first_q[:, None]) & allowed
+        bias_mask = bias_mask & allowed
+    if q0 - kv0 - BLOCK_N + 1 < extent:
+        at = _ring_at(bias_bh, rows, kv0, stride_bias_l, BLOCK_N)
+        if MASKED:
+            bias = tl.load(at, mask=bias_mask, other=0.0)
+        elif q0 + BLOCK_M - 1 - kv0 < extent:
+            bias = tl.load(at)
+        else:
+            bias = tl.load(at, mask=bias_mask, other=0.0)
+        scores += bias.to(tl.float32) * _LOG2E
+    return tl.where(allowed, scores, float("-inf")), bias_mask
 
 
 @triton.jit
-def _add_bias(scores, bias_mask, rows, distance, bias_ptr, stride_bias_l):
-    bias = tl.load(bias_ptr + rows[:, None].to(tl.int64) * stride_bias_l + distance, mask=bias_mask, other=0.0)
-    return scores + bias.to(tl.float32)
+def _key_ranges(first_ptr, q0, length, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr):
+    """Key-tile starts of a query tile: masked ``[start, a)``, clean ``[a, b)``, masked ``[max(b, start), stop)``."""
+    start = tl.load(first_ptr + q0) // BLOCK_N * BLOCK_N
+    top = tl.load(first_ptr + tl.minimum(q0 + BLOCK_M, length) - 1)
+    clean_end = tl.where(q0 + BLOCK_M <= length, (q0 + 1) // BLOCK_N * BLOCK_N, 0)
+    clean_start = tl.minimum((top + BLOCK_N - 1) // BLOCK_N * BLOCK_N, clean_end)
+    return start, clean_start, clean_end, tl.minimum(q0 + BLOCK_M, length)
+
+
+@triton.jit
+def _forward_tiles(lo, hi, m_i, l_i, acc, q, k_ptr, v_ptr, kv_row, rows, first_q, valid_ptr, bias_bh, stride_bias_l,
+                   length, extent, qk_scale, q0, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr,
+                   PRECISION: tl.constexpr, MASKED: tl.constexpr):  # fmt: skip
+    dims = tl.arange(0, D)
+    for kv0 in range(lo, hi, BLOCK_N):
+        kv_idx = kv0 + tl.arange(0, BLOCK_N)
+        kv_ok = kv_idx < length
+        k = tl.load(k_ptr + (kv_row + kv_idx[:, None]) * D + dims[None, :], mask=kv_ok[:, None], other=0.0)
+        v = tl.load(v_ptr + (kv_row + kv_idx[:, None]) * D + dims[None, :], mask=kv_ok[:, None], other=0.0)
+        scores, _ = _scores(q, k, rows, kv_idx, first_q, valid_ptr, bias_bh, stride_bias_l, length, extent, qk_scale,
+                            q0, kv0, BLOCK_M, BLOCK_N, PRECISION, MASKED)  # fmt: skip
+        m_new = tl.maximum(m_i, tl.max(scores, 1))
+        m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
+        p = tl.exp2(scores - m_safe[:, None])
+        alpha = tl.exp2(m_i - m_safe)
+        l_i = l_i * alpha + tl.sum(p, 1)
+        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v, input_precision=PRECISION)
+        m_i = m_new
+    return m_i, l_i, acc
 
 
 @triton.jit(do_not_specialize=_NO_SPECIALIZE)
 def _forward_kernel(
-    q_ptr, k_ptr, v_ptr, bias_ptr, first_ptr, valid_ptr, out_ptr, lse_ptr,
+    q_ptr, k_ptr, v_ptr, bias_ptr, first_ptr, valid_ptr, sinks_ptr, out_ptr, lse_ptr,
     length, extent, scale, heads, group, stride_bias_b, stride_bias_h, stride_bias_l,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr, PRECISION: tl.constexpr,
 ):  # fmt: skip
-    pid_m, bh = tl.program_id(0), tl.program_id(1)
+    pid_m, bh = tl.num_programs(0) - 1 - tl.program_id(0), tl.program_id(1)  # the longest rows launch first
     batch, head = bh // heads, bh % heads
     kv_row = (batch * (heads // group) + head // group).to(tl.int64) * length
     q_row = bh.to(tl.int64) * length
@@ -54,32 +116,40 @@ def _forward_kernel(
     m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
     l_i = tl.zeros([BLOCK_M], tl.float32)
     acc = tl.zeros([BLOCK_M, D], tl.float32)
-    start = tl.load(first_ptr + batch * length + q0) // BLOCK_N * BLOCK_N
-    for kv0 in range(start, tl.minimum(q0 + BLOCK_M, length), BLOCK_N):
-        kv_idx = kv0 + BLOCK_N - 1 - tl.arange(0, BLOCK_N)
+    start, a, b, stop = _key_ranges(first_ptr + batch * length, q0, length, BLOCK_M, BLOCK_N)
+    args = (q, k_ptr, v_ptr, kv_row, rows, first_q, valid_ptr + batch * length, bias_bh, stride_bias_l, length, extent,
+            scale * _LOG2E, q0)  # fmt: skip
+    m_i, l_i, acc = _forward_tiles(start, a, m_i, l_i, acc, *args, BLOCK_M, BLOCK_N, D, PRECISION, True)
+    m_i, l_i, acc = _forward_tiles(a, b, m_i, l_i, acc, *args, BLOCK_M, BLOCK_N, D, PRECISION, False)
+    m_i, l_i, acc = _forward_tiles(tl.maximum(b, start), stop, m_i, l_i, acc, *args, BLOCK_M, BLOCK_N, D, PRECISION, True)
+    # the sink joins the normalizer: a key of logit ``sink`` that carries no value
+    sink = tl.load(sinks_ptr + q_row + rows, mask=row_ok, other=0.0).to(tl.float32) * _LOG2E
+    top = tl.maximum(m_i, sink)
+    alpha = tl.exp2(m_i - top)
+    total = l_i * alpha + tl.exp2(sink - top)
+    out = acc * (alpha / total)[:, None]
+    out_at = ((batch * length + rows[:, None]).to(tl.int64) * heads + head) * D + dims[None, :]
+    tl.store(out_ptr + out_at, out.to(out_ptr.dtype.element_ty), mask=row_ok[:, None])
+    tl.store(lse_ptr + q_row + rows, (top + tl.log2(total)) * _LN2, mask=row_ok)
+
+
+@triton.jit
+def _dq_tiles(lo, hi, dq, q, do, lse, delta, k_ptr, v_ptr, kv_row, rows, first_q, valid_ptr, bias_bh, stride_bias_l,
+              length, extent, qk_scale, q0, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr,
+              PRECISION: tl.constexpr, MASKED: tl.constexpr):  # fmt: skip
+    dims = tl.arange(0, D)
+    for kv0 in range(lo, hi, BLOCK_N):
+        kv_idx = kv0 + tl.arange(0, BLOCK_N)
         kv_ok = kv_idx < length
         k = tl.load(k_ptr + (kv_row + kv_idx[:, None]) * D + dims[None, :], mask=kv_ok[:, None], other=0.0)
         v = tl.load(v_ptr + (kv_row + kv_idx[:, None]) * D + dims[None, :], mask=kv_ok[:, None], other=0.0)
-        scores, allowed, bias_mask, distance = _tile_scores(q, k, rows, kv_idx, first_q, valid_ptr + batch * length,
-                                                            length, extent, scale, PRECISION)  # fmt: skip
-        if q0 - kv0 - BLOCK_N + 1 < extent:
-            scores = _add_bias(scores, bias_mask, rows, distance, bias_bh, stride_bias_l)
-        scores = tl.where(allowed, scores, float("-inf"))
-        m_new = tl.maximum(m_i, tl.max(scores, 1))
-        m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
-        p = tl.exp2((scores - m_safe[:, None]) * _LOG2E)
-        alpha = tl.exp2((m_i - m_safe) * _LOG2E)
-        l_i = l_i * alpha + tl.sum(p, 1)
-        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v, input_precision=PRECISION)
-        m_i = m_new
-    empty = l_i == 0.0
-    out = acc / tl.where(empty, 1.0, l_i)[:, None]
-    tl.store(
-        out_ptr + (q_row + rows[:, None]) * D + dims[None, :], out.to(out_ptr.dtype.element_ty), mask=row_ok[:, None]
-    )
-    tl.store(
-        lse_ptr + q_row + rows, tl.where(empty, float("-inf"), m_i + tl.log(tl.where(empty, 1.0, l_i))), mask=row_ok
-    )
+        scores, _ = _scores(q, k, rows, kv_idx, first_q, valid_ptr, bias_bh, stride_bias_l, length, extent, qk_scale,
+                            q0, kv0, BLOCK_M, BLOCK_N, PRECISION, MASKED)  # fmt: skip
+        p = tl.exp2(scores - lse[:, None])
+        dp = tl.dot(do, tl.trans(v), input_precision=PRECISION)
+        ds = p * (dp - delta[:, None])
+        dq += tl.dot(ds.to(k.dtype), k, input_precision=PRECISION)
+    return dq
 
 
 @triton.jit(do_not_specialize=_NO_SPECIALIZE)
@@ -88,7 +158,7 @@ def _dq_kernel(
     length, extent, scale, heads, group, stride_bias_b, stride_bias_h, stride_bias_l,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr, PRECISION: tl.constexpr,
 ):  # fmt: skip
-    pid_m, bh = tl.program_id(0), tl.program_id(1)
+    pid_m, bh = tl.num_programs(0) - 1 - tl.program_id(0), tl.program_id(1)  # the longest rows launch first
     batch, head = bh // heads, bh % heads
     kv_row = (batch * (heads // group) + head // group).to(tl.int64) * length
     q_row = bh.to(tl.int64) * length
@@ -98,35 +168,57 @@ def _dq_kernel(
     row_ok = rows < length
     q_at = (q_row + rows[:, None]) * D + dims[None, :]
     q = tl.load(q_ptr + q_at, mask=row_ok[:, None], other=0.0)
-    do = tl.load(do_ptr + q_at, mask=row_ok[:, None], other=0.0)
-    lse = tl.load(lse_ptr + q_row + rows, mask=row_ok, other=0.0)
-    lse = tl.where(lse == float("-inf"), 0.0, lse)
-    delta = tl.load(delta_ptr + q_row + rows, mask=row_ok, other=0.0)
+    do_at = ((batch * length + rows[:, None]).to(tl.int64) * heads + head) * D + dims[None, :]
+    do = tl.load(do_ptr + do_at, mask=row_ok[:, None], other=0.0)
+    lse = tl.load(lse_ptr + q_row + rows, mask=row_ok, other=0.0) * _LOG2E
+    delta = tl.load(delta_ptr + (batch * length + rows).to(tl.int64) * heads + head, mask=row_ok, other=0.0)
     first_q = tl.load(first_ptr + batch * length + rows, mask=row_ok, other=length)
     bias_bh = bias_ptr + batch.to(tl.int64) * stride_bias_b + head.to(tl.int64) * stride_bias_h
     dq = tl.zeros([BLOCK_M, D], tl.float32)
-    start = tl.load(first_ptr + batch * length + q0) // BLOCK_N * BLOCK_N
-    for kv0 in range(start, tl.minimum(q0 + BLOCK_M, length), BLOCK_N):
-        kv_idx = kv0 + BLOCK_N - 1 - tl.arange(0, BLOCK_N)
-        kv_ok = kv_idx < length
-        k = tl.load(k_ptr + (kv_row + kv_idx[:, None]) * D + dims[None, :], mask=kv_ok[:, None], other=0.0)
-        v = tl.load(v_ptr + (kv_row + kv_idx[:, None]) * D + dims[None, :], mask=kv_ok[:, None], other=0.0)
-        scores, allowed, bias_mask, distance = _tile_scores(q, k, rows, kv_idx, first_q, valid_ptr + batch * length,
-                                                            length, extent, scale, PRECISION)  # fmt: skip
-        if q0 - kv0 - BLOCK_N + 1 < extent:
-            scores = _add_bias(scores, bias_mask, rows, distance, bias_bh, stride_bias_l)
-        p = tl.where(allowed, tl.exp2((scores - lse[:, None]) * _LOG2E), 0.0)
+    start, a, b, stop = _key_ranges(first_ptr + batch * length, q0, length, BLOCK_M, BLOCK_N)
+    args = (k_ptr, v_ptr, kv_row, rows, first_q, valid_ptr + batch * length, bias_bh, stride_bias_l, length, extent,
+            scale * _LOG2E, q0)  # fmt: skip
+    dq = _dq_tiles(start, a, dq, q, do, lse, delta, *args, BLOCK_M, BLOCK_N, D, PRECISION, True)
+    dq = _dq_tiles(a, b, dq, q, do, lse, delta, *args, BLOCK_M, BLOCK_N, D, PRECISION, False)
+    dq = _dq_tiles(tl.maximum(b, start), stop, dq, q, do, lse, delta, *args, BLOCK_M, BLOCK_N, D, PRECISION, True)
+    tl.store(dq_ptr + q_at, (dq * scale).to(dq_ptr.dtype.element_ty), mask=row_ok[:, None])
+
+
+@triton.jit
+def _dkv_tiles(lo, hi, dk, dv, k, v, kv_idx, kv0, q_ptr, do_ptr, lse_ptr, delta_ptr, q_row, heads, first_ptr, valid_ptr,
+               bias_bh, dbias_bh, stride_bias_l, length, extent, qk_scale,
+               BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr, PRECISION: tl.constexpr,
+               DBIAS: tl.constexpr, MASKED: tl.constexpr):  # fmt: skip
+    dims = tl.arange(0, D)
+    for q0 in range(lo, hi, BLOCK_M):
+        rows = q0 + tl.arange(0, BLOCK_M)
+        row_ok = rows < length
+        q_at = (q_row + rows[:, None]) * D + dims[None, :]
+        q = tl.load(q_ptr + q_at, mask=row_ok[:, None], other=0.0)
+        do = tl.load(do_ptr + rows[:, None].to(tl.int64) * (heads * D) + dims[None, :], mask=row_ok[:, None], other=0.0)
+        lse = tl.load(lse_ptr + q_row + rows, mask=row_ok, other=0.0) * _LOG2E
+        delta = tl.load(delta_ptr + rows.to(tl.int64) * heads, mask=row_ok, other=0.0)
+        first_q = tl.load(first_ptr + rows, mask=row_ok, other=length)
+        scores, bias_mask = _scores(q, k, rows, kv_idx, first_q, valid_ptr, bias_bh, stride_bias_l, length, extent,
+                                    qk_scale, q0, kv0, BLOCK_M, BLOCK_N, PRECISION, MASKED)  # fmt: skip
+        p = tl.exp2(scores - lse[:, None])
+        dv += tl.dot(tl.trans(p).to(do.dtype), do, input_precision=PRECISION)
         dp = tl.dot(do, tl.trans(v), input_precision=PRECISION)
         ds = p * (dp - delta[:, None])
-        dq += tl.dot(ds.to(k.dtype), k, input_precision=PRECISION)
-    tl.store(dq_ptr + q_at, (dq * scale).to(dq_ptr.dtype.element_ty), mask=row_ok[:, None])
+        dk += tl.dot(tl.trans(ds).to(q.dtype), q, input_precision=PRECISION)
+        if DBIAS and q0 - kv0 - BLOCK_N + 1 < extent:
+            at = _ring_at(dbias_bh, rows, kv0, stride_bias_l, BLOCK_N)
+            if MASKED or q0 + BLOCK_M - 1 - kv0 >= extent:
+                tl.store(at, ds.to(dbias_bh.dtype.element_ty), mask=bias_mask)
+            else:
+                tl.store(at, ds.to(dbias_bh.dtype.element_ty))
+    return dk, dv
 
 
 @triton.jit(do_not_specialize=_NO_SPECIALIZE)
 def _dkv_kernel(
     q_ptr, k_ptr, v_ptr, bias_ptr, first_ptr, last_ptr, valid_ptr, do_ptr, lse_ptr, delta_ptr, dk_ptr, dv_ptr, dbias_ptr,
     length, extent, scale, heads, group, stride_bias_b, stride_bias_h, stride_bias_l,
-    stride_dbias_b, stride_dbias_h, stride_dbias_l,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr, PRECISION: tl.constexpr, DBIAS: tl.constexpr,
 ):  # fmt: skip
     pid_n, bkv = tl.program_id(0), tl.program_id(1)
@@ -134,7 +226,7 @@ def _dkv_kernel(
     batch, kv_head = bkv // kv_heads, bkv % kv_heads
     kv_row = bkv.to(tl.int64) * length
     kv0 = pid_n * BLOCK_N
-    kv_idx = kv0 + BLOCK_N - 1 - tl.arange(0, BLOCK_N)
+    kv_idx = kv0 + tl.arange(0, BLOCK_N)
     kv_ok = kv_idx < length
     dims = tl.arange(0, D)
     kv_at = (kv_row + kv_idx[:, None]) * D + dims[None, :]
@@ -142,95 +234,113 @@ def _dkv_kernel(
     v = tl.load(v_ptr + kv_at, mask=kv_ok[:, None], other=0.0)
     dk = tl.zeros([BLOCK_N, D], tl.float32)
     dv = tl.zeros([BLOCK_N, D], tl.float32)
+    start = kv0 // BLOCK_M * BLOCK_M
     stop = tl.load(last_ptr + batch * length + tl.minimum(kv0 + BLOCK_N - 1, length - 1)) + 1
+    # query tiles every query of which is past every key of the tile and reaches the tile's first key
+    clean_end = tl.where(kv0 + BLOCK_N <= length, (tl.load(last_ptr + batch * length + kv0) + 1) // BLOCK_M * BLOCK_M, 0)
+    a = tl.minimum((kv0 + BLOCK_N - 1 + BLOCK_M - 1) // BLOCK_M * BLOCK_M, clean_end)
+    b = tl.maximum(clean_end, start)
     for g in range(group):
         head = kv_head * group + g
         q_row = (batch * heads + head).to(tl.int64) * length
         bias_bh = bias_ptr + batch.to(tl.int64) * stride_bias_b + head.to(tl.int64) * stride_bias_h
-        dbias_bh = dbias_ptr + batch.to(tl.int64) * stride_dbias_b + head.to(tl.int64) * stride_dbias_h
-        for q0 in range(kv0 // BLOCK_M * BLOCK_M, stop, BLOCK_M):
-            rows = q0 + tl.arange(0, BLOCK_M)
-            row_ok = rows < length
-            q_at = (q_row + rows[:, None]) * D + dims[None, :]
-            q = tl.load(q_ptr + q_at, mask=row_ok[:, None], other=0.0)
-            do = tl.load(do_ptr + q_at, mask=row_ok[:, None], other=0.0)
-            lse = tl.load(lse_ptr + q_row + rows, mask=row_ok, other=0.0)
-            lse = tl.where(lse == float("-inf"), 0.0, lse)
-            delta = tl.load(delta_ptr + q_row + rows, mask=row_ok, other=0.0)
-            first_q = tl.load(first_ptr + batch * length + rows, mask=row_ok, other=length)
-            scores, allowed, bias_mask, distance = _tile_scores(q, k, rows, kv_idx, first_q, valid_ptr + batch * length,
-                                                                length, extent, scale, PRECISION)  # fmt: skip
-            near = q0 - kv0 - BLOCK_N + 1 < extent
-            if near:
-                scores = _add_bias(scores, bias_mask, rows, distance, bias_bh, stride_bias_l)
-            p = tl.where(allowed, tl.exp2((scores - lse[:, None]) * _LOG2E), 0.0)
-            dv += tl.dot(tl.trans(p).to(do.dtype), do, input_precision=PRECISION)
-            dp = tl.dot(do, tl.trans(v), input_precision=PRECISION)
-            ds = p * (dp - delta[:, None])
-            dk += tl.dot(tl.trans(ds).to(q.dtype), q, input_precision=PRECISION)
-            if DBIAS:  # noqa: SIM102
-                if near:
-                    tl.store(dbias_bh + rows[:, None].to(tl.int64) * stride_dbias_l + distance,
-                             ds.to(dbias_ptr.dtype.element_ty), mask=bias_mask)  # fmt: skip
+        dbias_bh = dbias_ptr + batch.to(tl.int64) * stride_bias_b + head.to(tl.int64) * stride_bias_h
+        args = (k, v, kv_idx, kv0, q_ptr, do_ptr + (batch.to(tl.int64) * length * heads + head) * D, lse_ptr,
+                delta_ptr + batch.to(tl.int64) * length * heads + head, q_row, heads, first_ptr + batch * length,
+                valid_ptr + batch * length, bias_bh, dbias_bh, stride_bias_l, length, extent,
+                scale * _LOG2E)  # fmt: skip
+        dk, dv = _dkv_tiles(start, a, dk, dv, *args, BLOCK_M, BLOCK_N, D, PRECISION, DBIAS, True)
+        dk, dv = _dkv_tiles(a, clean_end, dk, dv, *args, BLOCK_M, BLOCK_N, D, PRECISION, DBIAS, False)
+        dk, dv = _dkv_tiles(b, stop, dk, dv, *args, BLOCK_M, BLOCK_N, D, PRECISION, DBIAS, True)
     tl.store(dk_ptr + kv_at, (dk * scale).to(dk_ptr.dtype.element_ty), mask=kv_ok[:, None])
     tl.store(dv_ptr + kv_at, dv.to(dv_ptr.dtype.element_ty), mask=kv_ok[:, None])
+
+
+@triton.jit
+def _delta_kernel(out_ptr, do_ptr, delta_ptr, total, D: tl.constexpr, ROWS: tl.constexpr):
+    """``delta[i] = sum(out[i] * do[i])`` over each row of ``D``, in fp32."""
+    rows = tl.program_id(0).to(tl.int64) * ROWS + tl.arange(0, ROWS)
+    at = rows[:, None] * D + tl.arange(0, D)[None, :]
+    live = (rows < total)[:, None]
+    prod = tl.load(out_ptr + at, mask=live, other=0.0).to(tl.float32) * tl.load(do_ptr + at, mask=live, other=0.0)
+    tl.store(delta_ptr + rows, tl.sum(prod, 1), mask=rows < total)
 
 
 def _precision(dtype: torch.dtype) -> str:
     return "ieee" if dtype == torch.float32 else "tf32"
 
 
+def _skew(src: torch.Tensor, dst: torch.Tensor, n_src: int, n_dst: int, ring: int) -> torch.Tensor:
+    batch, heads, length = src.shape[:3]
+    _skew_kernel[(triton.cdiv(length, 8), batch * heads)](
+        src, dst, length, heads, n_src, n_dst, ring, *src.stride()[:3], *dst.stride()[:3], ROWS=8, COLS=256
+    )
+    return dst
+
+
+def _ring_size(extent: int) -> int:
+    """A power of two over ``extent``, and over the widest key tile."""
+    return max(128, 1 << (extent - 1).bit_length())
+
+
 class RelativeAttention(torch.autograd.Function):
     """``q`` ``[B, H, L, D]``, ``k``/``v`` ``[B, KV, L, D]`` contiguous, ``bias`` ``[B, H, L, E]`` with a contiguous last
-    axis, ``first``/``last``/``valid`` int32 ``[B, L]``. Returns ``(out, lse)``."""
+    axis, ``sinks`` ``[B, H, L, 1]``, ``first``/``last``/``valid`` int32 ``[B, L]``. Returns the output ``[B, L, H, D]``,
+    each softmax taken over its keys and its sink."""
 
     @staticmethod
-    def forward(ctx, q, k, v, bias, first, last, valid, scale, tiles):
+    def forward(ctx, q, k, v, bias, sinks, first, last, valid, scale, tiles):
         batch, heads, length, dim = q.shape
         bm, bn, warps, stages = tiles["fwd"]
-        out = torch.empty_like(q)
+        out = q.new_empty(batch, length, heads, dim)
         lse = torch.empty(batch, heads, length, device=q.device, dtype=torch.float32)
+        extent, ring = bias.shape[-1], _ring_size(bias.shape[-1])
+        skewed = _skew(bias, bias.new_empty(batch, heads, length, ring), extent, ring, ring)
+        sinks = sinks.reshape(batch, heads, length).contiguous()
         _forward_kernel[(triton.cdiv(length, bm), batch * heads)](
-            q, k, v, bias, first, valid, out, lse,
-            length, bias.shape[-1], scale, heads, heads // k.shape[1], *bias.stride()[:3],
-            BLOCK_M=bm, BLOCK_N=bn, D=dim, PRECISION=_precision(q.dtype), num_warps=warps, num_stages=stages,
+            q, k, v, skewed, first, valid, sinks, out, lse,
+            length, extent, scale, heads, heads // k.shape[1], *skewed.stride()[:3],
+            BLOCK_M=bm, BLOCK_N=bn, D=dim, PRECISION=_precision(q.dtype), num_warps=warps,
+            num_stages=stages,
         )  # fmt: skip
-        ctx.save_for_backward(q, k, v, bias, first, last, valid, out, lse)
-        ctx.scale, ctx.tiles = scale, tiles
-        return out, lse
+        ctx.save_for_backward(q, k, v, skewed, sinks, first, last, valid, out, lse)  # the skewed copy stands for the logits
+        ctx.scale, ctx.tiles, ctx.bias_layout = scale, tiles, (bias.shape, bias.stride(), bias.dtype)
+        return out
 
     @staticmethod
-    def backward(ctx, d_out, d_lse):
-        q, k, v, bias, first, last, valid, out, lse = ctx.saved_tensors
+    def backward(ctx, d_out):
+        q, k, v, skewed, sinks, first, last, valid, out, lse = ctx.saved_tensors
         batch, heads, length, dim = q.shape
         group = heads // k.shape[1]
-        bm, bn, warps, stages = ctx.tiles["bwd"]
         d_out = d_out.contiguous()
-        # d lse/d score is the probability, so the normalizer's cotangent joins the row sum of the output's.
-        delta = (d_out.float() * out.float()).sum(-1) - d_lse
-        common = {
-            "BLOCK_M": bm,
-            "BLOCK_N": bn,
-            "D": dim,
-            "PRECISION": _precision(q.dtype),
-            "num_warps": warps,
-            "num_stages": stages,
-        }
-        extent, bias_strides = bias.shape[-1], bias.stride()[:3]
-        dq = dk = dv = dbias = None
+        delta = torch.empty(batch, length, heads, device=q.device, dtype=torch.float32)
+        _delta_kernel[(triton.cdiv(delta.numel(), 64),)](out, d_out, delta, delta.numel(), D=dim, ROWS=64)
+
+        def config(kernel):
+            bm, bn, warps, stages = ctx.tiles[kernel]
+            return {"BLOCK_M": bm, "BLOCK_N": bn, "D": dim, "PRECISION": _precision(q.dtype),
+                    "num_warps": warps, "num_stages": stages}  # fmt: skip
+
+        shape, strides, dtype = ctx.bias_layout
+        extent, ring, bias_strides = shape[-1], skewed.shape[-1], skewed.stride()[:3]
+        dq = dk = dv = dbias = dsinks = None
         if ctx.needs_input_grad[0]:
             dq = torch.empty_like(q)
-            _dq_kernel[(triton.cdiv(length, bm), batch * heads)](
-                q, k, v, bias, first, valid, d_out, lse, delta, dq,
-                length, extent, ctx.scale, heads, group, *bias_strides, **common,
+            _dq_kernel[(triton.cdiv(length, ctx.tiles["dq"][0]), batch * heads)](
+                q, k, v, skewed, first, valid, d_out, lse, delta, dq,
+                length, extent, ctx.scale, heads, group, *bias_strides, **config("dq"),
             )  # fmt: skip
         if any(ctx.needs_input_grad[1:4]):
             dk, dv = torch.empty_like(k), torch.empty_like(v)
             wants_bias = ctx.needs_input_grad[3]
-            dbias = torch.zeros_like(bias) if wants_bias else None
-            dbias_strides = dbias.stride()[:3] if wants_bias else (0, 0, 0)
-            _dkv_kernel[(triton.cdiv(length, bn), batch * k.shape[1])](
-                q, k, v, bias, first, last, valid, d_out, lse, delta, dk, dv, dbias if wants_bias else bias,
-                length, extent, ctx.scale, heads, group, *bias_strides, *dbias_strides, **common, DBIAS=wants_bias,
+            skewed_grad = torch.zeros_like(skewed) if wants_bias else skewed
+            _dkv_kernel[(triton.cdiv(length, ctx.tiles["dkv"][1]), batch * k.shape[1])](
+                q, k, v, skewed, first, last, valid, d_out, lse, delta, dk, dv, skewed_grad,
+                length, extent, ctx.scale, heads, group, *bias_strides, **config("dkv"), DBIAS=wants_bias,
             )  # fmt: skip
-        return dq, dk, dv, dbias, None, None, None, None, None
+            if wants_bias:
+                dbias = torch.empty_strided(shape, strides, dtype=dtype, device=q.device)
+                _skew(skewed_grad, dbias, ring, extent, ring)
+        if ctx.needs_input_grad[4]:  # the sink's share of each row is exp(sink - lse), and its logit carries no value
+            dsinks = (-torch.exp(sinks.float() - lse) * delta.transpose(1, 2)).to(sinks.dtype).unsqueeze(-1)
+        return dq, dk, dv, dbias, dsinks, None, None, None, None, None

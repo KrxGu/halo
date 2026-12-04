@@ -23,7 +23,7 @@ _CASES = (
     (2, 4, 2, 45, 16, 40, None, (17, 28), 0),
     (2, 2, 1, 37, 16, 8, 9, (20, 17), 11),
 )
-_TILES = ("fwd=16x16x4x1,bwd=16x16x4x1", "fwd=32x16x4x1,bwd=16x32x4x1")
+_TILES = ("fwd=16x16x4x1,dq=16x16x4x1,dkv=16x16x4x1", "fwd=32x16x4x1,dq=16x32x4x1,dkv=32x16x4x1")
 
 
 def _dense(q, k, v, bias, sinks, position_ids, padding, window, scale):

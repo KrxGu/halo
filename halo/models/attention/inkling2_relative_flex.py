@@ -50,7 +50,7 @@ def _flex_options(dtype: torch.dtype) -> dict[str, int] | None:
 
 
 def _triton_tiles() -> dict[str, tuple[int, int, int, int]]:
-    """``DEFAULT_TILES`` with ``HALO_INKLING2_TRITON_TILES`` (``fwd=128x64x4x2,bwd=64x64x4x2``: query tile, key tile,
+    """``DEFAULT_TILES`` with ``HALO_INKLING2_TRITON_TILES`` (``fwd=128x64x4x2,dq=64x64x4x2,dkv=32x64x4x2``: query tile, key tile,
     warps, stages) over it; read per call."""
     tiles = dict(DEFAULT_TILES)
     for item in env_str("HALO_INKLING2_TRITON_TILES", "").split(","):
@@ -259,18 +259,19 @@ def inkling2_relative_flex_attention(
     if _uses_triton(query):
         first, last, valid = _row_reach(position_ids, attention_mask, sliding_window, batch, length)
         bias = position_bias if position_bias.stride(-1) == 1 else position_bias.contiguous()
-        out, lse = RelativeAttention.apply(
+        out = RelativeAttention.apply(
             query.contiguous(),
             key.contiguous(),
             value.contiguous(),
             bias,
+            sinks,
             first,
             last,
             valid,
             scaling,
             _triton_tiles(),
         )
-        return _with_sinks(out, lse, sinks, query.dtype), None
+        return out, None
     block_masks = _row_block_masks(position_ids, attention_mask, sliding_window, batch, length)
     padding = max(_MIN_ROW_LENGTH - length, 0)
     if padding:
