@@ -9,7 +9,16 @@ RH=${HALO_RUST_HOME:-/var/tmp/halo-rust}
 export CARGO_HOME=${CARGO_HOME:-$RH/cargo} RUSTUP_HOME=${RUSTUP_HOME:-$RH/rustup} PATH=$CARGO_HOME/bin:$PATH
 command -v cargo >/dev/null || curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --no-modify-path
 export CARGO_TARGET_DIR=${CARGO_TARGET_DIR:-$PWD/native/target} PYO3_PYTHON=$(command -v python3)
-(cd native/fused_tokenize && cargo build --release --locked)
+# The extension links gigatoken's Rust crate (nightly Rust): the sdist, checked against its published sha256, is unpacked
+# beside it (git-ignored) and compiled in.
+GT=native/gigatoken GT_SHA=5053ab0f5dcb03430d41951c120bf6a96531048741ff611f3e265ac4ac1aa52f
+if [ ! -f $GT/Cargo.toml ]; then
+  curl -fsSL https://files.pythonhosted.org/packages/64/f6/ba85ab3fb76d27b8e9babf0244617ca3d4de331d5c0eabe413f1e297d278/gigatoken-0.9.0.tar.gz -o "$GT.tgz"
+  echo "$GT_SHA  $GT.tgz" | sha256sum -c - && mkdir -p $GT && tar xzf "$GT.tgz" --strip-components=1 -C $GT
+fi
+rustup toolchain install nightly --profile minimal --no-self-update
+export RUSTUP_TOOLCHAIN=nightly
+(cd native/fused_tokenize && cargo build --release ${HALO_CARGO_FLAGS---locked})
 cp "$CARGO_TARGET_DIR/release/libfused_tokenize.so" halo/_native/fused_tokenize.so
 {
   echo "rustc    $(rustc --version)"
