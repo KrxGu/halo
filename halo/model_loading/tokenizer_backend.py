@@ -41,6 +41,8 @@ _BATCH_PROBE_TEXTS = (
     "word " * 3000,
     "x" * 20000,
     "Line one.\r\n\r\n  indented\t\ttabs 3.14159 12345678901234567890 \u00a0\u2003 e\u0301 \u65e5\u672c\u8a9e " * 50,
+    # Unicode 17 letters and marks (unknown to the tokenizers' regex engine, Unicode 16) before contractions.
+    "x \U000323b0's \U0001e6c0't \ua7ce're \u1acf'S \U00010940's y",
 )
 # The stock fast tokenizer's call path: a class overriding any of them may change the ids a call returns.
 _FAST_CALL_PATH = ("__call__", "_encode_plus")
