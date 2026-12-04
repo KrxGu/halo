@@ -77,7 +77,7 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
             block_states, partial_block_states, self.query.float().view(-1, self.query.shape[-1]), self.norm.eps
         ).unbind(-2)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2)
-    stacked_states = _fp32_norm(self.norm, stacked_states)
+    stacked_states = self.norm(stacked_states.float())
     hidden_size = stacked_states.shape[-1]
     queries = self.query.float().view(-1, hidden_size)
     # [..., blocks, queries], normalized over the blocks
@@ -103,7 +103,7 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
         gain = self.message_gate_proj(gate_hidden_states.to(self.message_gate_proj.weight.dtype))
         return gate_mix(hidden_states, message, forget, gain)
     hidden_states, message = hidden_states.float(), message.float()
-    gate_hidden_states = torch.cat([_fp32_norm(self.norm, hidden_states), _fp32_norm(self.norm, message)], dim=-1)
+    gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
     gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()
     forget_gate = torch.tanh(_gate_projection(self.forget_gate_proj, gate_hidden_states))
     message_gate = torch.tanh(_gate_projection(self.message_gate_proj, gate_hidden_states))
@@ -119,20 +119,12 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
             block_states, partial_block_states, self.query[loop_layer_idx].float(), self.norm.eps
         )
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2)
-    stacked_states = _fp32_norm(self.norm, stacked_states)
+    stacked_states = self.norm(stacked_states.float())
     hidden_size = stacked_states.shape[-1]
     queries = self.query[loop_layer_idx].float()
     # [..., blocks, 4], normalized over the blocks -> [..., 4, hidden]
     weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
     return _weighted_block_sum(weights, stacked_states)
-
-
-def _fp32_norm(norm: nn.Module, states: torch.Tensor) -> torch.Tensor:
-    """``norm(states.float())``. With ``HALO_INKLING2_FUSED_NORM`` it is one kernel that reads ``states`` at its own
-    dtype and writes fp32, where the eager norm is a cast and a dozen elementwise passes, forward and backward."""
-    if fused_flag("HALO_INKLING2_FUSED_NORM", states):
-        return unweighted_rms_norm(states, norm.eps, torch.float32)
-    return norm(states.float())
 
 
 def _flagged_forward(flag: str, fused, upstream):

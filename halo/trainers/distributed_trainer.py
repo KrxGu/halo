@@ -60,7 +60,6 @@ from halo.runtime.collectives import barrier
 from halo.runtime.filesystem import verify_output_filesystem_sharing
 from halo.runtime.ranks import (
     get_global_rank,
-    get_global_world_size,
     is_global_main_process,
 )
 from halo.trainers.construction.accelerator import AcceleratorMixin, accelerate_manages_ddp, accelerate_manages_fsdp
@@ -443,11 +442,12 @@ class DistributedTrainerMixin(
         reject_expert_lora_peft_conflicts(self._top_level_model(), config.expert_lora)
         self._warn_on_zeroed_lora_dropout()
         self._configure_wrapped_model()
-        if layer_cuda_graphs_enabled() or (step_speedups_auto() and get_global_world_size() == 1):
-            install_layer_cuda_graphs(self._top_level_model())
         # A half-finished step's gradients are cleared on a retry, which is only right with no accumulation.
         if self.args.gradient_accumulation_steps == 1 and not self._pp_runner:
             self._skip_recompute = SkipRecompute(self._top_level_model())
+        skipping = self._skip_recompute is not None and not self._skip_recompute.disabled
+        if layer_cuda_graphs_enabled() or (step_speedups_auto() and skipping):
+            install_layer_cuda_graphs(self._top_level_model())
 
         self._verify_save_disk_space()
         # Setup varies per rank (TP materialization, EP patching), so ranks re-align before the first step.

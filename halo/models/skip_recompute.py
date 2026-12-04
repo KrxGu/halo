@@ -1,6 +1,7 @@
-"""Opt-in (``HALO_SKIP_RECOMPUTE``): leave decoder layers unchecked where measured free memory holds their saved
-activations, a looped layer's on every pass, so their forward is not run again in backward. A step larger than any
-measured runs fully checkpointed first; one that runs out of memory unchecked is redone checkpointed, policy off."""
+"""Leave decoder layers unchecked where measured free memory holds their saved activations, a looped layer's on every
+pass, so their forward is not run again in backward (``HALO_SKIP_RECOMPUTE``, or ``HALO_STEP_SPEEDUPS``, on by default
+for one CUDA process). A step larger than any measured runs fully checkpointed first; one that runs out of memory
+unchecked is redone checkpointed, policy off."""
 
 from __future__ import annotations
 
@@ -14,10 +15,11 @@ import torch
 from torch.utils.checkpoint import set_checkpoint_early_stop
 from transformers.modeling_layers import GradientCheckpointingLayer
 
-from halo.env import env_flag, env_str
+from halo.env import env_flag, env_str, parse_flag
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.gradient_checkpointing_plan import plan_layers
 from halo.models.layer_cuda_graphs import auto_graphs, release_layer_cuda_graphs
+from halo.runtime.ranks import get_global_world_size
 
 logger = logging.getLogger(__name__)
 
@@ -30,8 +32,14 @@ GRAPH_SLACK = 1.1
 
 
 def step_speedups_auto() -> bool:
-    """``HALO_STEP_SPEEDUPS=auto``: per step size, skip-recompute, or layer graphs where a timed trial shows a gain."""
-    return env_str("HALO_STEP_SPEEDUPS", "").lower() == "auto"
+    """Per step size, skip-recompute, or layer graphs where a timed trial shows a gain. On by default for one CUDA
+    process; ``HALO_STEP_SPEEDUPS=0`` turns it off, and any explicit ``HALO_SKIP_RECOMPUTE`` or
+    ``HALO_LAYER_CUDA_GRAPHS`` replaces it."""
+    choice = env_str("HALO_STEP_SPEEDUPS", "").strip()
+    explicit = any(env_str(name, "").strip() for name in ("HALO_SKIP_RECOMPUTE", "HALO_LAYER_CUDA_GRAPHS"))
+    if explicit or (choice and parse_flag(choice) is False):
+        return False
+    return torch.cuda.is_available() and get_global_world_size() == 1
 
 
 def skip_recompute_enabled() -> bool:

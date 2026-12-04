@@ -29,7 +29,6 @@ from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 # Each switch and the kernel module it runs.
 KERNEL_MODULES = {
-    "HALO_INKLING2_FUSED_NORM": "unweighted_rms_norm",
     "HALO_INKLING2_FUSED_SWIGLU": "softcapped_swiglu",
     "HALO_INKLING2_FUSED_CLIP": "l2_clip",
     "HALO_INKLING2_FUSED_CONV": "short_conv",
@@ -178,14 +177,11 @@ def _module_cases(dtype: torch.dtype) -> dict:
         for parameter in module.parameters():
             parameter.data.normal_(1.0 if "scale" in module.__class__.__name__.lower() else 0.0, 0.5)
     blocks, partial = torch.randn(2, 3, 4, hidden).to(dtype), torch.randn(2, 3, hidden).to(dtype)
-    norm = loop_modeling.Inkling2LoopUnweightedRMSNorm()
-    clip_flag, norm_flag = "HALO_INKLING2_FUSED_CLIP", "HALO_INKLING2_FUSED_NORM"
+    clip_flag = "HALO_INKLING2_FUSED_CLIP"
     cases = {
         "clip": (clip_flag, plain, plain, [clip_input]),
         "scaled_clip": (clip_flag, scaled, scaled, [clip_input]),
         "log_scaled_clip": (clip_flag, log_scaled, lambda x: log_scaled(x, positions), [clip_input]),
-        "value_norm": (clip_flag, norm, norm, [clip_input]),
-        "norm": (norm_flag, norm, lambda x: family._fp32_norm(norm, x), [torch.randn(4, 3, 64).to(dtype)]),
         "read": (
             "HALO_INKLING2_FUSED_READ",
             read,
