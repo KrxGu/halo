@@ -15,8 +15,21 @@ print({_MARKER!r} + "|".join(interpreted_attention_findings()))
 """
 
 
+_MODEL_MARKER = "RELATIVE_ATTENTION_MODEL_MISMATCHES:"
+_MODEL_PROBE = f"""
+import os
+os.environ["TRITON_INTERPRET"] = "1"
+from tests.common.relative_attention_reference import interpreted_model_findings
+print({_MODEL_MARKER!r} + "|".join(interpreted_model_findings()))
+"""
+
+
 def test_the_kernels_match_the_dense_attention_in_outputs_and_gradients():
     assert probe_findings(_PROBE, _MARKER) == []
+
+
+def test_a_looped_model_with_lora_reentrant_checkpointing_and_a_packed_row_trains_as_on_eager():
+    assert probe_findings(_MODEL_PROBE, _MODEL_MARKER) == []
 
 
 if __name__ == "__main__":

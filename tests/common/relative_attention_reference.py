@@ -5,8 +5,16 @@ packed, windowed and left-padded rows. Imported only by a process that set ``TRI
 import os
 
 import torch
+from peft import LoraConfig, get_peft_model
 
-from halo.models.attention.inkling2_relative_flex import inkling2_relative_flex_attention
+from halo.models.attention.inkling2_relative_flex import (
+    INKLING2_RELATIVE_FLEX,
+    inkling2_relative_flex_attention,
+    register_inkling2_relative_flex,
+)
+from halo.models.families.inkling2 import apply_inkling2_patches
+from tests.common.inkling2 import excite_messages
+from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 # (batch, heads, kv heads, length, head_dim, extent, window, document lengths, left padding on the last row)
 _CASES = (
@@ -70,4 +78,43 @@ def interpreted_attention_findings() -> list[str]:
                 gap = ((a - b).abs().max() / b.abs().max().clamp_min(1e-6)).item()
                 if gap > 2e-4:
                     findings.append(f"{name} off by {gap:.2e} at {case}, tiles {tiles}")
+    return findings
+
+
+def interpreted_model_findings() -> list[str]:
+    """Inkling-2-Mini's tiny model with LoRA on its attention (the relative logits included), reentrant checkpointing and
+    a packed row: the logits and every adapter gradient on the Triton kernels against eager attention."""
+    apply_inkling2_patches()
+    register_inkling2_relative_flex()
+    torch.manual_seed(0)
+    model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])
+    excite_messages(model)
+    target = r".*self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear"
+    model = get_peft_model(model, LoraConfig(r=4, lora_alpha=8, target_modules=target, init_lora_weights=False))
+    model.train().gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
+    model.enable_input_require_grads()
+    documents = (20, 33, 11)
+    position_ids = torch.cat([torch.arange(n) for n in documents]).unsqueeze(0)
+    ids = torch.randint(3, 500, (1, sum(documents)), generator=torch.Generator().manual_seed(1))
+
+    def run(implementation: str, flag: str):
+        os.environ["HALO_INKLING2_TRITON_ATTN"] = flag
+        model.config._attn_implementation = implementation
+        model.zero_grad(set_to_none=True)
+        logits = model(input_ids=ids, position_ids=position_ids, use_cache=False).logits
+        logits.float().square().mean(-1).sum().backward()
+        return logits.detach(), {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+
+    want_logits, want = run("eager", "0")
+    got_logits, got = run(INKLING2_RELATIVE_FLEX, "1")
+    findings = []
+    if want.keys() != got.keys() or not any("relative_position_bias" in n for n in got):
+        findings.append(f"gradient sets differ: {sorted(want.keys() ^ got.keys())}")
+    gap = ((got_logits - want_logits).abs().max() / want_logits.abs().max()).item()
+    if gap > 2e-4:
+        findings.append(f"logits off by {gap:.2e}")
+    for name in want.keys() & got.keys():
+        gap = ((got[name] - want[name]).abs().max() / want[name].abs().max().clamp_min(1e-6)).item()
+        if gap > 2e-3:
+            findings.append(f"{name} off by {gap:.2e}")
     return findings
