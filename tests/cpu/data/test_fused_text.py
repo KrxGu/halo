@@ -192,6 +192,18 @@ def test_zstd_row_groups_match_the_ordinary_path(tmp_path, tokenizer_dir, monkey
     _assert_same_as_ordinary(path, _config(tokenizer_dir), monkeypatch, fused_expected=True)
 
 
+def test_more_than_2_gib_of_text_loads_with_64_bit_offsets(tmp_path, tokenizer_dir, monkeypatch):
+    monkeypatch.setattr(fused_text, "_LARGE_TEXT", 1000)  # stands in for 2 GiB of text
+    path = _write_groups(tmp_path / "l.parquet", _mixed_groups())
+    config = _config(tokenizer_dir)
+    _assert_same_as_ordinary(path, config, monkeypatch, fused_expected=True)
+    monkeypatch.setenv("HALO_FUSED_TEXT", "1")
+    load_tokenizer(config)
+    loaded = load_input_dataset(PrepareDatasetArguments(input=path, output="unused"))["train"]
+    assert loaded.data.schema.field("text").type == pa.large_string()
+    assert loaded["text"] == pq.read_table(path)["text"].to_pylist()
+
+
 def test_a_nul_byte_in_a_later_row_group_falls_back(tmp_path, tokenizer_dir, monkeypatch):
     path = _write_groups(tmp_path / "n.parquet", [_texts(20), ["a\0b"], _texts(20, seed=2)])
     _assert_same_as_ordinary(path, _config(tokenizer_dir), monkeypatch, fused_expected=False)

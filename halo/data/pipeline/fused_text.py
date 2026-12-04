@@ -67,6 +67,7 @@ class _Decoded:
     encoder: Any
 
 
+_LARGE_TEXT = 2**31  # bytes of text from which the loaded column has 64-bit offsets
 _CODECS = {"UNCOMPRESSED": 0, "SNAPPY": 1, "ZSTD": 2}  # the native decoder's codec numbers
 
 
@@ -165,13 +166,15 @@ def load_fused(args: Any) -> DatasetDict | None:
     lengths = np.asarray(lengths)
     cumulative = np.zeros(len(lengths) + 1, dtype=np.int64)
     np.cumsum(lengths, out=cumulative[1:])
-    if cumulative[-1] >= 2**31:
-        return None
-    offsets = cumulative.astype(np.int32)
+    large = cumulative[-1] >= _LARGE_TEXT  # int64 offsets, which Arrow calls large_string
+    offsets = cumulative if large else cumulative.astype(np.int32)
     validity = pa.py_buffer(np.packbits(np.asarray(valid), bitorder="little")) if valid is not None else None
     nulls = int(len(lengths) - int(np.count_nonzero(valid))) if valid is not None else 0
     column = pa.Array.from_buffers(
-        pa.string(), len(lengths), [validity, pa.py_buffer(offsets), pa.py_buffer(text)], null_count=nulls
+        pa.large_string() if large else pa.string(),
+        len(lengths),
+        [validity, pa.py_buffer(offsets), pa.py_buffer(text)],
+        null_count=nulls,
     )
     others_table = box["others"]
     if others_table is None:  # the text is the only column
