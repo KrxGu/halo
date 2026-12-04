@@ -47,9 +47,9 @@ print({_MARKER!r} + "|".join({{check}}({{args}})))
 _EXTREMES = (-1e4, -100.0, -25.0, -4.0, -1.0, -1e-6, 0.0, 1e-6, 1.0, 4.0, 25.0, 100.0, 1e4)
 # rtol, and atol as a fraction of the largest reference value: a bf16 rounding flip moves an entry by 2**-8.
 _TOLERANCE = {torch.float32: (1e-4, 1e-5), torch.bfloat16: (2e-2, 2e-2)}
-# A model's gradients: rtol and atol fraction. Fused convolution adds its taps in another order than eager's, and the
-# fused SwiGLU's fp32 tanh differs from eager's in the last bits.
-_MODEL_TOLERANCE = {"HALO_INKLING2_FUSED_CONV": (1e-4, 1e-5), "HALO_INKLING2_FUSED_SWIGLU": (1e-3, 1e-4)}
+# A model's gradients: rtol and atol fraction. The kernels sum in another order than eager does; the fused SwiGLU's
+# fp32 tanh differs from eager's in the last bits.
+_MODEL_TOLERANCE = {"HALO_INKLING2_FUSED_SWIGLU": (1e-3, 1e-4)}
 
 
 class _KernelRan(Exception):
@@ -302,7 +302,7 @@ def model_findings(knob: str) -> list[str]:
     """In the interpreter: a tiny Inkling-2-Mini trained a step with ``knob`` off and on, with and without LoRA, at a
     length on a tile edge and off it; its kernels must have run, and loss and gradients agree."""
     family.apply_inkling2_patches()
-    rtol, atol_fraction = _MODEL_TOLERANCE.get(knob, (1e-4, 0.0))
+    rtol, atol_fraction = _MODEL_TOLERANCE.get(knob, (1e-4, 1e-5))
     found = []
     for lora in (False, True):
         for seq in (24, 17):
