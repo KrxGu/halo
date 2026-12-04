@@ -13,7 +13,9 @@ use rayon::prelude::*;
 use std::thread::JoinHandle;
 
 use gigatoken_rs::load_tokenizer::hf::{load_hf_slice, HfTokenizer};
-use gigatoken_rs::{encode_docs_ragged, sp_encode_docs_ragged, WorkerPool};
+use gigatoken_rs::batch::{encode_files_docs, sp_encode_files_docs};
+use gigatoken_rs::input::file_source::DocFormat;
+use gigatoken_rs::WorkerPool;
 
 mod parquet;
 
@@ -194,7 +196,8 @@ fn assemble<'py>(
     Ok((ids, mask, offsets.into_pyarray(py)))
 }
 
-/// A gigatoken encoder: the ids and id counts of documents, on every core.
+/// A gigatoken encoder: the ids and id counts of documents, on every core, by the code path of gigatoken's own batch
+/// encode (`encode_batch` of a `BytesSource`, or of a list of texts).
 #[pyclass]
 struct Encoder {
     tokenizer: HfTokenizer,
@@ -202,39 +205,31 @@ struct Encoder {
 }
 
 impl Encoder {
-    fn encode<'py>(&self, py: Python<'py>, docs: Vec<&[u8]>) -> PyResult<(Bound<'py, PyArray1<u32>>, Bound<'py, PyArray1<i64>>)> {
-        let (ids, counts) = py
-            .detach(|| match &self.tokenizer {
-                HfTokenizer::Bpe(tokenizer) => Ok(encode_docs_ragged(&self.workers, tokenizer, &docs)),
-                HfTokenizer::SentencePiece(tokenizer) => docs
-                    .iter()
-                    .map(|d| std::str::from_utf8(d))
-                    .collect::<Result<Vec<_>, _>>()
-                    .map(|texts| sp_encode_docs_ragged(tokenizer, &texts)),
-            })
-            .map_err(|e: std::str::Utf8Error| PyValueError::new_err(e.to_string()))?;
-        Ok((ids.into_pyarray(py), counts.into_pyarray(py)))
+    fn encode<'py>(
+        &self,
+        py: Python<'py>,
+        regions: &[&[u8]],
+        separator: Option<Vec<u8>>,
+    ) -> (Bound<'py, PyArray1<u32>>, Bound<'py, PyArray1<i64>>) {
+        let format = DocFormat::Text { separator };
+        let (ids, counts) = py.detach(|| match &self.tokenizer {
+            HfTokenizer::Bpe(tokenizer) => encode_files_docs(&self.workers, tokenizer, regions, &format),
+            HfTokenizer::SentencePiece(tokenizer) => sp_encode_files_docs(tokenizer, regions, &format),
+        });
+        (ids.into_pyarray(py), counts.into_pyarray(py))
     }
 }
 
 #[pymethods]
 impl Encoder {
     /// Ids and id count of every text, in order.
-    fn encode_texts<'py>(&self, py: Python<'py>, texts: Vec<String>) -> PyResult<(Bound<'py, PyArray1<u32>>, Bound<'py, PyArray1<i64>>)> {
-        self.encode(py, texts.iter().map(|t| t.as_bytes()).collect())
+    fn encode_texts<'py>(&self, py: Python<'py>, texts: Vec<String>) -> (Bound<'py, PyArray1<u32>>, Bound<'py, PyArray1<i64>>) {
+        self.encode(py, &texts.iter().map(|t| t.as_bytes()).collect::<Vec<_>>(), None)
     }
 
-    /// Ids and id count of every non-empty piece of `documents` between NULs.
-    fn encode_documents<'py>(&self, py: Python<'py>, documents: &[u8]) -> PyResult<(Bound<'py, PyArray1<u32>>, Bound<'py, PyArray1<i64>>)> {
-        let mut pieces = Vec::new();
-        let mut start = 0;
-        for end in memchr::memchr_iter(0, documents).chain([documents.len()]) {
-            if end > start {
-                pieces.push(&documents[start..end]);
-            }
-            start = end + 1;
-        }
-        self.encode(py, pieces)
+    /// Ids and id count of every non-empty piece of `documents` between NULs (documents that are valid UTF-8).
+    fn encode_documents<'py>(&self, py: Python<'py>, documents: &[u8]) -> (Bound<'py, PyArray1<u32>>, Bound<'py, PyArray1<i64>>) {
+        self.encode(py, &[documents], Some(vec![0]))
     }
 }
 
