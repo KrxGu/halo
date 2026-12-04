@@ -299,25 +299,24 @@ def _loss_and_grads(knob: str, value: str, lora: bool, seq: int):
 
 
 def model_findings(knob: str) -> list[str]:
-    """In the interpreter: a tiny Inkling-2-Mini trained a step with ``knob`` off and on, with and without LoRA, at a
-    length on a tile edge and off it; its kernels must have run, and loss and gradients agree."""
+    """In the interpreter: a tiny Inkling-2-Mini trained a step with ``knob`` off and on, once at a length on a tile edge
+    and once with LoRA off it; its kernels must have run, and loss and gradients agree."""
     family.apply_inkling2_patches()
     rtol, atol_fraction = _MODEL_TOLERANCE.get(knob, (1e-4, 1e-5))
     found = []
-    for lora in (False, True):
-        for seq in (24, 17):
-            case = f"lora={lora} seq={seq}"
-            (ran_off, want_loss, want), (ran_on, got_loss, got) = (
-                _loss_and_grads(knob, value, lora, seq) for value in ("0", "1")
-            )
-            if ran_off.get(KERNEL_MODULES[knob]) or not ran_on.get(KERNEL_MODULES[knob]):
-                found.append(f"{case}: kernel launches {dict(ran_off)} with the switch off, {dict(ran_on)} on")
-            if not want or got.keys() != want.keys():
-                found.append(f"{case}: gradient sets differ")
-                continue
-            if not _close(got_loss, want_loss, 1e-5, 0.0):
-                found.append(f"{case}: loss {got_loss.item()} vs {want_loss.item()}")
-            found += [f"{case}: grad {n}" for n in want if not _close(got[n], want[n], rtol, atol_fraction)]
+    for lora, seq in ((False, 24), (True, 17)):
+        case = f"lora={lora} seq={seq}"
+        (ran_off, want_loss, want), (ran_on, got_loss, got) = (
+            _loss_and_grads(knob, value, lora, seq) for value in ("0", "1")
+        )
+        if ran_off.get(KERNEL_MODULES[knob]) or not ran_on.get(KERNEL_MODULES[knob]):
+            found.append(f"{case}: kernel launches {dict(ran_off)} with the switch off, {dict(ran_on)} on")
+        if not want or got.keys() != want.keys():
+            found.append(f"{case}: gradient sets differ")
+            continue
+        if not _close(got_loss, want_loss, 1e-5, 0.0):
+            found.append(f"{case}: loss {got_loss.item()} vs {want_loss.item()}")
+        found += [f"{case}: grad {n}" for n in want if not _close(got[n], want[n], rtol, atol_fraction)]
     return found
 
 

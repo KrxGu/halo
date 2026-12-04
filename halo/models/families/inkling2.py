@@ -128,7 +128,7 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
 
 
 def _flagged_forward(flag: str, fused, upstream):
-    """``fused`` while ``flag`` is on for the first input, read per call, else the upstream forward."""
+    """``fused`` while ``flag`` is on for the first input, else the upstream forward."""
 
     @functools.wraps(upstream)
     def forward(self, tensor, *args, **kwargs):
@@ -151,8 +151,7 @@ def _log_scale_tau(log_scale: nn.Module, position_ids: torch.Tensor) -> torch.Te
 
 
 def _softcapped_swiglu_forward(upstream):
-    """``HALO_INKLING2_FUSED_SWIGLU``, read per call: the expert activation as one fused kernel per direction. The EP
-    layer latches ``experts.act_fn.forward`` at construction, after these patches, so it latches this one."""
+    """The EP layer latches ``experts.act_fn.forward`` at construction, after these patches, so it latches this one."""
 
     def forward(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         if fused_flag("HALO_INKLING2_FUSED_SWIGLU", gate):

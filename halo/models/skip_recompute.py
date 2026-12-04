@@ -99,8 +99,7 @@ class SkipRecompute:
 
     def _auto(self, step: Callable, tokens: int, zero_grad: Callable):
         """Per step size: two timed skip steps, then, if the graphs fit the free memory, three timed graphed steps (a
-        capture, two replays); the graphs stay unless they lose, else their pools are freed. Profiling to see whether
-        the GPU idles would tell sooner but leaves the profiler's overhead on every later launch."""
+        capture, two replays); the graphs stay unless they lose, else their pools are freed."""
         plan = self.plans.setdefault(tokens, {"skip": [], "graphs": [], "pick": None})
         mode = plan["pick"]
         if mode is None:
