@@ -1,8 +1,7 @@
-"""Inkling-2-Mini's attention-residual read as one Triton kernel pair: each row's few learned queries attend over the
-row's block states and its partial state. Forward does the norm, the scores, the softmax over the blocks and the
-weighted sum in one pass over the row, at fp32; backward recomputes the norm and scores from the inputs (nothing is
-saved but them) and writes the state gradients in one pass, then a second kernel reduces the query gradient in a fixed
-order, so a run is repeatable. States may be any float dtype. Off CUDA the same maths runs as torch ops."""
+"""Inkling-2-Mini's attention-residual read as one Triton kernel pair: each row's few learned queries attend over its
+block states and partial state. Forward does the norm, scores, softmax over the blocks and weighted sum in one pass at
+fp32; backward recomputes them from the inputs and writes the state gradients, then a second kernel reduces the query
+gradient in a fixed order. States may be any float dtype. Off CUDA the same maths runs as torch ops."""
 
 from __future__ import annotations
 
