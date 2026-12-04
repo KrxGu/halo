@@ -236,7 +236,7 @@ impl EncoderBuild {
     /// encoder was built from; raises otherwise, and when the build failed or the tokenizer is not byte-level BPE.
     fn finish(&mut self, py: Python<'_>, expected: &str) -> PyResult<Encoder> {
         let thread = self.0.take().ok_or_else(|| PyValueError::new_err("the build was already taken"))?;
-        let built = py.detach(|| thread.join().map(|b| b.map(|(t, file)| (t, file == serde_json::from_str(expected).unwrap_or_default()))));
+        let built = py.detach(|| thread.join().map(|b| b.map(|(t, file)| (t, file == serde_json::from_str::<serde_json::Value>(expected).unwrap_or_default()))));
         match built.map_err(|_| PyValueError::new_err("the build thread panicked"))?.map_err(PyValueError::new_err)? {
             (tokenizer, true) => Ok(Encoder { tokenizer, workers: WorkerPool::new() }),
             _ => Err(PyValueError::new_err("the loaded tokenizer differs from its tokenizer.json")),
