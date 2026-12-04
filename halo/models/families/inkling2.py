@@ -219,7 +219,10 @@ def _relative_position_bias_forward(upstream):
         relative_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
         relative_states = self.norm(relative_states, position_ids)
         # relative_states: [batch, q_len, num_heads, d_rel] -> [batch, num_heads, q_len, rel_extent]
-        return (relative_states @ self.proj).transpose(1, 2)
+        logits = (relative_states @ self.proj).transpose(1, 2)
+        # What the logits are the product of, for a kernel that rebuilds them in backward instead of keeping them.
+        logits.relative_logits_source = (relative_states.detach(), self.proj.detach()) if torch.is_grad_enabled() else None
+        return logits
 
     return forward
 

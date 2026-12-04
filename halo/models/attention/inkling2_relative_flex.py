@@ -271,6 +271,7 @@ def inkling2_relative_flex_attention(
             valid,
             scaling,
             _triton_tiles(),
+            getattr(position_bias, "relative_logits_source", None),
         )
         return out, None
     block_masks = _row_block_masks(position_ids, attention_mask, sliding_window, batch, length)
