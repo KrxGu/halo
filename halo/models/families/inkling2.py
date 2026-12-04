@@ -14,14 +14,13 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
 from halo.env import env_flag
-from halo.kernels.inkling2_message_gate import gate_input, gate_mix
+from halo.kernels.inkling2_message_gate import attention_gate, gate_input, gate_mix
 from halo.kernels.inkling2_residual_read import attention_residual_read
 from halo.kernels.l2_clip import l2_clip
 from halo.kernels.short_conv import short_conv
 from halo.kernels.softcapped_swiglu import kernel_available, softcapped_swiglu
 from halo.kernels.unweighted_rms_norm import unweighted_rms_norm
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
-from halo.models.families import inkling2_glue as glue
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.segment_markers import positions_restart
@@ -76,10 +75,6 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
         return attention_residual_read(
             block_states, partial_block_states, self.query.float().view(-1, self.query.shape[-1]), self.norm.eps
         ).unbind(-2)
-    if glue.enabled() and self.norm.eps == glue.EPS:
-        return glue.read(block_states, partial_block_states, self.query.float().view(-1, self.query.shape[-1])).unbind(
-            -2
-        )
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2)
     stacked_states = _fp32_norm(self.norm, stacked_states)
     hidden_size = stacked_states.shape[-1]
@@ -100,17 +95,12 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
     inputs against the weights it pins to fp32, which the run dtype casts."""
     if env_flag("HALO_INKLING2_FUSED_GATE"):
-        gate_hidden_states = self.down_proj(gate_input(hidden_states, message, self.norm.eps, self.down_proj.weight.dtype)).float()
-        forget = self.forget_gate_proj(gate_hidden_states.to(self.forget_gate_proj.weight.dtype))
-        gain = self.message_gate_proj(gate_hidden_states.to(self.message_gate_proj.weight.dtype))
-        return gate_mix(hidden_states, message, forget, gain)
-    if glue.enabled() and self.norm.eps == glue.EPS:
         gate_hidden_states = self.down_proj(
-            glue.gate_input(hidden_states, message, self.down_proj.weight.dtype)
+            gate_input(hidden_states, message, self.norm.eps, self.down_proj.weight.dtype)
         ).float()
         forget = self.forget_gate_proj(gate_hidden_states.to(self.forget_gate_proj.weight.dtype))
         gain = self.message_gate_proj(gate_hidden_states.to(self.message_gate_proj.weight.dtype))
-        return glue.gate_mix(hidden_states, message, forget, gain)
+        return gate_mix(hidden_states, message, forget, gain)
     hidden_states, message = hidden_states.float(), message.float()
     if env_flag("HALO_INKLING2_FUSED_NORM"):  # the two norms are one launch over the pair's rows
         pair = torch.stack([hidden_states, message], dim=-2)
@@ -128,9 +118,9 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
     which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
     if env_flag("HALO_INKLING2_FUSED_READ"):
-        return attention_residual_read(block_states, partial_block_states, self.query[loop_layer_idx].float(), self.norm.eps)
-    if glue.enabled() and self.norm.eps == glue.EPS:
-        return glue.read(block_states, partial_block_states, self.query[loop_layer_idx].float())
+        return attention_residual_read(
+            block_states, partial_block_states, self.query[loop_layer_idx].float(), self.norm.eps
+        )
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2)
     stacked_states = _fp32_norm(self.norm, stacked_states)
     hidden_size = stacked_states.shape[-1]
@@ -148,42 +138,27 @@ def _fp32_norm(norm: nn.Module, states: torch.Tensor) -> torch.Tensor:
     return norm(states.float())
 
 
-def _glue_forward(compiled, upstream):
-    """``compiled`` under ``HALO_INKLING2_COMPILE_GLUE``, else the upstream forward."""
+def _flagged_forward(flag: str, fused, upstream):
+    """``fused`` while ``flag`` is on, read per call, else the upstream forward."""
 
     @functools.wraps(upstream)
     def forward(self, *args, **kwargs):
-        return (compiled if glue.enabled() else upstream)(self, *args, **kwargs)
+        return (fused if env_flag(flag) else upstream)(self, *args, **kwargs)
 
     return forward
 
 
-def _patch_glue(modeling) -> None:
-    """Mini's gated output projection on :mod:`inkling2_glue`'s compiled gate."""
+def _patch_gated_output(modeling) -> None:
+    """Mini's gated output projection with ``attention * sigmoid(gate)`` as one kernel per direction."""
     gated = modeling.Inkling2LoopGatedOutputProjection
-    patch_layer_forward(
-        gated,
-        _glue_forward(
-            lambda self, attn, states: self.linear(glue.attention_gate(attn, self.gate_proj(states))), gated.forward
-        ),
-    )
+    fused = lambda self, attn, states: self.linear(attention_gate(attn, self.gate_proj(states)))  # noqa: E731
+    patch_layer_forward(gated, _flagged_forward("HALO_INKLING2_FUSED_GATE", fused, gated.forward))
 
 
 def _log_scale_tau(log_scale: nn.Module, position_ids: torch.Tensor) -> torch.Tensor:
     """``Inkling2LoopLogScale``'s per-token factor, as it computes it."""
     floor = log_scale.log_scaling_n_floor
     return 1.0 + log_scale.log_scaling_alpha * torch.log(((position_ids + 1).float() / floor).clamp(min=1.0))
-
-
-def _fused_clip_forward(fused, upstream):
-    """``fused`` under ``HALO_INKLING2_FUSED_CLIP``, else the upstream forward: one kernel per direction in place of the
-    cast, scale, norm, clamp and multiply passes."""
-
-    @functools.wraps(upstream)
-    def forward(self, hidden_states, *args):
-        return (fused if env_flag("HALO_INKLING2_FUSED_CLIP") else upstream)(self, hidden_states, *args)
-
-    return forward
 
 
 def _softcapped_swiglu_forward(upstream):
@@ -209,7 +184,7 @@ def _patch_fused_clip(modeling) -> None:
         modeling.Inkling2LoopUnweightedRMSNorm: lambda self, x: unweighted_rms_norm(x, self.eps, x.dtype),
     }
     for cls, forward in fused.items():
-        patch_layer_forward(cls, _fused_clip_forward(forward, cls.forward))
+        patch_layer_forward(cls, _flagged_forward("HALO_INKLING2_FUSED_CLIP", forward, cls.forward))
 
 
 def _relative_distance_forward(upstream):
@@ -491,7 +466,7 @@ def apply_inkling2_patches() -> None:
     if message_residual.forward is not _message_attention_residual_forward:
         patch_layer_forward(message_residual, _message_attention_residual_forward)
         patch_layer_forward(message_gate, _message_gate_forward)
-        _patch_glue(inkling2_loop_modeling)
+        _patch_gated_output(inkling2_loop_modeling)
         _patch_fused_clip(inkling2_loop_modeling)
     # A later pass hands each looped layer its messages as an fp32 positional input, which one process keeps fp32. The
     # FSDP2 wrap's forward-input cast would round them to the run dtype at every looped layer, so it is left off.

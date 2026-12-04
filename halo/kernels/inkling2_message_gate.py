@@ -1,7 +1,7 @@
-"""Inkling-2-Mini's message gate as two Triton kernel pairs: the ``down_proj`` input (the hidden state and the message,
-each RMS-normalized at fp32 and joined, cast to the projection's dtype) and the mix ``(1 - tanh(forget)) * hidden +
-tanh(gain) * message``. Each state may be any float dtype; one row (or one element) is one program with no atomic.
-Off CUDA the same maths runs as torch ops."""
+"""Inkling-2-Mini's gates, each one Triton kernel pair: the message gate's ``down_proj`` input (hidden state and
+message, each RMS-normalized at fp32 and joined) and its mix ``(1 - tanh(forget)) * hidden + tanh(gain) * message``,
+and the attention output's ``attention * sigmoid(gate)``. Inputs may be any float dtype; one row or block of elements
+is one program, with no atomic. Off CUDA the same maths runs as torch ops."""
 
 from __future__ import annotations
 
@@ -28,7 +28,9 @@ def _norm_fwd_kernel(hidden_ptr, message_ptr, out_ptr, rstd_ptr, hidden, eps, BL
     x = _pair(hidden_ptr, message_ptr, row, side, cols, hidden)
     rstd = tl.rsqrt(tl.sum(x * x, axis=0) / hidden + eps)
     tl.store(rstd_ptr + row * 2 + side, rstd)
-    tl.store(out_ptr + row * 2 * hidden + side * hidden + cols, (x * rstd).to(out_ptr.dtype.element_ty), mask=cols < hidden)
+    tl.store(
+        out_ptr + row * 2 * hidden + side * hidden + cols, (x * rstd).to(out_ptr.dtype.element_ty), mask=cols < hidden
+    )
 
 
 @triton.jit
@@ -74,6 +76,50 @@ def _mix_bwd_kernel(d_ptr, h_ptr, m_ptr, f_ptr, g_ptr, dh_ptr, dm_ptr, df_ptr, d
     tl.store(dg_ptr + i, (d * m * (1 - tg * tg)).to(dg_ptr.dtype.element_ty), mask=ok)
 
 
+@triton.jit
+def _attn_gate_fwd_kernel(a_ptr, gate_ptr, out_ptr, n, BLOCK: tl.constexpr):
+    i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    ok = i < n
+    a = tl.load(a_ptr + i, mask=ok, other=0.0).to(tl.float32)
+    gate = tl.load(gate_ptr + i, mask=ok, other=0.0).to(tl.float32)
+    tl.store(out_ptr + i, (a * tl.sigmoid(gate)).to(out_ptr.dtype.element_ty), mask=ok)
+
+
+@triton.jit
+def _attn_gate_bwd_kernel(d_ptr, a_ptr, gate_ptr, da_ptr, dgate_ptr, n, BLOCK: tl.constexpr):
+    i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    ok = i < n
+    d = tl.load(d_ptr + i, mask=ok, other=0.0).to(tl.float32)
+    a = tl.load(a_ptr + i, mask=ok, other=0.0).to(tl.float32)
+    sig = tl.sigmoid(tl.load(gate_ptr + i, mask=ok, other=0.0).to(tl.float32))
+    tl.store(da_ptr + i, (d * sig).to(da_ptr.dtype.element_ty), mask=ok)
+    tl.store(dgate_ptr + i, (d * a * sig * (1.0 - sig)).to(dgate_ptr.dtype.element_ty), mask=ok)
+
+
+class _Elementwise(torch.autograd.Function):
+    """``kernels[0](*inputs, out)`` for one output of the first input's shape and dtype ``dtype``; backward runs
+    ``kernels[1](grad, *inputs, *grads)``, each gradient at its input's dtype."""
+
+    @staticmethod
+    def forward(ctx, kernels, dtype, *inputs):
+        inputs = tuple(t.contiguous() for t in inputs)
+        ctx.kernels = kernels
+        ctx.save_for_backward(*inputs)
+        out = torch.empty(inputs[0].shape, device=inputs[0].device, dtype=dtype)
+        kernels[0][(triton.cdiv(out.numel(), _ELEMENTS),)](*inputs, out, out.numel(), BLOCK=_ELEMENTS)
+        return out
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad):
+        inputs = ctx.saved_tensors
+        grads = [torch.empty_like(t) for t in inputs]
+        ctx.kernels[1][(triton.cdiv(grad.numel(), _ELEMENTS),)](
+            grad.contiguous(), *inputs, *grads, grad.numel(), BLOCK=_ELEMENTS
+        )
+        return (None, None, *grads)
+
+
 class _GateNorm(torch.autograd.Function):
     @staticmethod
     def forward(ctx, hidden_states, message, eps, dtype):
@@ -83,7 +129,9 @@ class _GateNorm(torch.autograd.Function):
         out = torch.empty(*hidden_states.shape[:-1], 2 * width, device=message.device, dtype=dtype)
         rstd = torch.empty(rows, 2, device=message.device, dtype=torch.float32)
         block = triton.next_power_of_2(width)
-        _norm_fwd_kernel[(rows, 2)](hidden_states, message, out, rstd, width, eps, BLOCK=block, num_warps=8 if width > 1024 else 4)
+        _norm_fwd_kernel[(rows, 2)](
+            hidden_states, message, out, rstd, width, eps, BLOCK=block, num_warps=8 if width > 1024 else 4
+        )
         ctx.save_for_backward(hidden_states, message, rstd)
         return out
 
@@ -94,28 +142,17 @@ class _GateNorm(torch.autograd.Function):
         width = hidden_states.shape[-1]
         dh, dm = torch.empty_like(hidden_states), torch.empty_like(message)
         _norm_bwd_kernel[(rstd.shape[0], 2)](
-            grad.contiguous(), hidden_states, message, rstd, dh, dm, width,
-            BLOCK=triton.next_power_of_2(width), num_warps=8 if width > 1024 else 4,
+            grad.contiguous(),
+            hidden_states,
+            message,
+            rstd,
+            dh,
+            dm,
+            width,
+            BLOCK=triton.next_power_of_2(width),
+            num_warps=8 if width > 1024 else 4,
         )
         return dh, dm, None, None
-
-
-class _GateMix(torch.autograd.Function):
-    @staticmethod
-    def forward(ctx, hidden_states, message, forget, gain):
-        tensors = [t.contiguous() for t in (hidden_states, message, forget, gain)]
-        ctx.save_for_backward(*tensors)
-        out = torch.empty(hidden_states.shape, device=message.device, dtype=torch.float32)
-        _mix_fwd_kernel[(triton.cdiv(out.numel(), _ELEMENTS),)](*tensors, out, out.numel(), BLOCK=_ELEMENTS)
-        return out
-
-    @staticmethod
-    @once_differentiable
-    def backward(ctx, grad):
-        tensors = ctx.saved_tensors
-        grads = [torch.empty_like(t) for t in tensors]
-        _mix_bwd_kernel[(triton.cdiv(grad.numel(), _ELEMENTS),)](grad.contiguous(), *tensors, *grads, grad.numel(), BLOCK=_ELEMENTS)
-        return tuple(grads)
 
 
 def gate_input(hidden_states: torch.Tensor, message: torch.Tensor, eps: float, dtype: torch.dtype) -> torch.Tensor:
@@ -136,5 +173,14 @@ def gate_mix(hidden_states, message, forget, gain) -> torch.Tensor:
     own dtype."""
     if not message.is_cuda:
         dtype = torch.promote_types(message.dtype, torch.float32)
-        return (1 - torch.tanh(forget.to(dtype))) * hidden_states.to(dtype) + torch.tanh(gain.to(dtype)) * message.to(dtype)
-    return _GateMix.apply(hidden_states, message, forget, gain)
+        return (1 - torch.tanh(forget.to(dtype))) * hidden_states.to(dtype) + torch.tanh(gain.to(dtype)) * message.to(
+            dtype
+        )
+    return _Elementwise.apply((_mix_fwd_kernel, _mix_bwd_kernel), torch.float32, hidden_states, message, forget, gain)
+
+
+def attention_gate(attention: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    """``(attention.float() * sigmoid(gate.float())).to(attention.dtype)``; gradients to both."""
+    if not attention.is_cuda:
+        return (attention.float() * torch.sigmoid(gate.float())).to(attention.dtype)
+    return _Elementwise.apply((_attn_gate_fwd_kernel, _attn_gate_bwd_kernel), attention.dtype, attention, gate)

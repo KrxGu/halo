@@ -7,7 +7,7 @@ import torch
 import transformers.models.inkling2_loop.modeling_inkling2_loop as loop_modeling
 from peft import LoraConfig, get_peft_model
 
-from halo.kernels.inkling2_message_gate import gate_input, gate_mix
+from halo.kernels.inkling2_message_gate import attention_gate, gate_input, gate_mix
 from halo.kernels.inkling2_residual_read import attention_residual_read
 from halo.kernels.l2_clip import l2_clip
 from halo.kernels.unweighted_rms_norm import unweighted_rms_norm
@@ -17,7 +17,6 @@ from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 KNOBS = (
     "HALO_INKLING2_FUSED_NORM",
-    "HALO_INKLING2_COMPILE_GLUE",
     "HALO_INKLING2_FUSED_READ",
     "HALO_INKLING2_FUSED_GATE",
     "HALO_INKLING2_FUSED_CLIP",
@@ -45,11 +44,14 @@ def test_the_function_is_the_eager_norm_with_the_cast_folded_in(dtype):
 
 
 def test_the_read_and_the_gate_pass_gradcheck_in_fp64():
-    blocks, partial, query = (torch.randn(*s, dtype=torch.float64, requires_grad=True) for s in ((2, 3, 4, 8), (2, 3, 8), (4, 8)))
+    blocks, partial, query = (
+        torch.randn(*s, dtype=torch.float64, requires_grad=True) for s in ((2, 3, 4, 8), (2, 3, 8), (4, 8))
+    )
     assert torch.autograd.gradcheck(lambda *t: attention_residual_read(*t, 1e-6), (blocks, partial, query))
     h, m, f, g = (torch.randn(3, 8, dtype=torch.float64, requires_grad=True) for _ in range(4))
     assert torch.autograd.gradcheck(lambda *t: gate_input(*t, 1e-6, torch.float64), (h, m))
     assert torch.autograd.gradcheck(gate_mix, (h, m, f, g))
+    assert torch.autograd.gradcheck(attention_gate, (h, m))
 
 
 def test_l2_clip_passes_gradcheck_in_fp64_clipped_and_not():
