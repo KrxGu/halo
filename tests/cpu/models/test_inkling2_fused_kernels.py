@@ -12,7 +12,6 @@ import pytest
 import torch
 import transformers.models.inkling2_loop.modeling_inkling2_loop as loop_modeling
 
-import halo.kernels.l2_clip as l2_clip_module
 from halo.kernels.fused_flag import fused_flag
 from halo.kernels.softcapped_swiglu import softcapped_swiglu
 from halo.models.attention.inkling2_relative_flex import _fuses_attention
@@ -79,7 +78,7 @@ def test_a_missing_triton_a_dtype_or_a_width_the_kernels_cannot_take_runs_the_up
 def test_the_clip_runs_upstream_for_a_head_width_dtype_or_scale_it_cannot_take(monkeypatch):
     _interpreted(monkeypatch)
     family.apply_inkling2_patches()
-    monkeypatch.setattr(l2_clip_module, "l2_clip", _stub)
+    monkeypatch.setattr(family, "_l2_clip", _stub)
     for width, dtype in ((8, torch.float64), (6, torch.float32), (2048, torch.float32)):
         x = torch.randn(2, 3, 2, width).to(dtype)
         plain = loop_modeling.Inkling2LoopL2Clip(4.0)
