@@ -107,10 +107,10 @@ def _eligible(args: Any, config: Any):
     tokenizer, which only ``load_fused`` has seen, is decided here."""
     if not env_flag("HALO_FUSED_TEXT", True) or int(os.environ.get("WORLD_SIZE", "1")) > 1:
         return None
-    if config.mode != "text" or config.tokenizer_backend != "hf" or args.test_size:
-        return None
     kind, _bucket, path = parse_dataset_source(args.input)
     if kind != "local" or data_file_builder(path) != "parquet" or not os.path.isfile(path):
+        return None
+    if config.mode != "text" or config.tokenizer_backend != "hf" or args.test_size:
         return None
     native = load_native("fused_tokenize")
     if native is None:
