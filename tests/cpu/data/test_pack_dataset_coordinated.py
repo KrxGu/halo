@@ -11,11 +11,12 @@ from typing import get_args
 
 import numpy as np
 import pytest
-from datasets import Dataset
+from datasets import Dataset, Sequence, Value
 from trl.data_utils import pack_dataset
 
 from halo.data.pipeline import coordinated_map
 from halo.data.pipeline.coordinated_map import _TRL_PACKERS, coordinated_pack
+from halo.data.pipeline.native_library import load_native
 from halo.data.pipeline.map_cache_key import _RENDER_LIBRARY_VERSIONS, rank_stable_dataset_id, stamp_cache_key
 from halo.data.preprocessed.metadata import _PackingStrategy
 
@@ -143,6 +144,19 @@ def test_the_pack_is_trls_single_process_pack_at_any_worker_count(documents, tmp
         assert _rows(trl_columns) == _rows(reference), f"{strategy} at num_proc={num_proc} packed other rows than TRL"
         assert trl_columns.features == reference.features, f"{strategy} at num_proc={num_proc}: {packed.features}"
         assert packed.format["type"] == reference.format["type"], f"{strategy} at num_proc={num_proc}: {packed.format}"
+
+
+@pytest.mark.skipif(load_native("fused_tokenize") is None, reason="the fused_tokenize extension is not built")
+def test_the_native_pack_gives_the_arrow_packs_rows(documents, tmp_path, monkeypatch):
+    """Over int32 ids with empty and overlong documents, in several batches, the extension's bins are the Arrow
+    packer's, and without the extension the pack is unchanged."""
+    monkeypatch.setattr(coordinated_map, "available_host_ram_bytes", lambda: 1 << 40)
+    ids32 = documents.cast_column("input_ids", Sequence(Value("int32")))
+    native = coordinated_pack(ids32, _SEQ_LENGTH, "bfd", num_proc=3)
+    monkeypatch.setattr(coordinated_map, "load_native", lambda name: None)
+    arrow = coordinated_pack(ids32, _SEQ_LENGTH, "bfd", num_proc=3)
+    assert _rows(native) == _rows(arrow)
+    assert native.features == arrow.features
 
 
 def test_wrapped_rows_carry_the_lengths_of_their_documents(documents, tmp_path, monkeypatch):
