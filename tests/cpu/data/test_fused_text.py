@@ -4,6 +4,7 @@ the ordinary load-and-tokenize path's, and every file shape the native decoder d
 
 import random
 
+import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
@@ -242,6 +243,13 @@ def test_ids_are_int32_and_only_an_unpacked_bake_keeps_the_mask(tmp_path, tokeni
     out = tokenize_dataset(loaded, tokenizer, config, "train")
     assert out.features["input_ids"].feature.dtype == "int32"
     assert ("attention_mask" in out.column_names) is (not pack)
+
+
+@pytest.mark.parametrize(("biggest", "dtype"), [(2**31 - 1, "int32"), (2**31, "int64")])
+def test_ids_widen_to_int64_only_when_one_does_not_fit_int32(biggest, dtype):
+    flat, counts = np.array([1, biggest], dtype=np.uint32), np.array([2], dtype=np.int64)
+    values, _, _ = load_native("fused_tokenize").assemble(flat, counts, -1, 5, False)
+    assert values.dtype == dtype
 
 
 def test_packed_rows_of_int32_ids_match_the_ordinary_pack_and_collate(tmp_path, tokenizer_dir, monkeypatch):
