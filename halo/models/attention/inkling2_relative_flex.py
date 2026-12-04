@@ -240,7 +240,7 @@ def inkling2_relative_flex_attention(
     if attention_mask is not None and attention_mask.dim() != 2:
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
     if _fuses_attention(query, key, value, position_bias, sinks):
-        from halo.kernels.relative_attention import DEFAULT_TILES, RelativeAttention
+        from halo.kernels.relative_attention import DEFAULT_TILES, RelativeAttention  # noqa: PLC0415 - Triton may be missing
 
         first, last, valid = _row_reach(position_ids, attention_mask, sliding_window, batch, length)
         bias = position_bias if position_bias.stride(-1) == 1 else position_bias.contiguous()

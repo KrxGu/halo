@@ -129,7 +129,7 @@ def test_the_attention_kernel_needs_a_head_width_it_tiles_and_whole_head_groups(
 
 
 def _launches():
-    from tests.common.relative_attention_reference import launches
+    from tests.common.relative_attention_reference import launches  # noqa: PLC0415 - only a probe may load it
 
     return launches()
 
@@ -204,7 +204,7 @@ def _module_cases(dtype: torch.dtype) -> dict:
             conv.document_positions = torch.arange(23).remainder(7).view(1, 23) if packed else None
             inputs = [torch.randn(1, 23, width).to(dtype)] + [torch.randn(1, 23, 24).to(dtype)] * dynamic
             cases[f"conv_{'dynamic' if dynamic else 'static'}_{'packed' if packed else 'single'}"] = (
-                    conv,
+                conv,
                 conv,
                 inputs,
             )

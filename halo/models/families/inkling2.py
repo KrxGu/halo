@@ -80,7 +80,7 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     matmuls."""
     queries = self.query.float().view(-1, self.query.shape[-1])
     if _fuses_read(block_states, partial_block_states, queries):
-        from halo.kernels.inkling2_residual_read import AttentionResidualRead
+        from halo.kernels.inkling2_residual_read import AttentionResidualRead  # noqa: PLC0415 - Triton may be missing
 
         return AttentionResidualRead.apply(block_states, partial_block_states, queries, self.norm.eps).unbind(-2)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2)
@@ -108,7 +108,7 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
     inputs against the weights it pins to fp32, which the run dtype casts."""
     if _fuses_gate(hidden_states, message):
-        from halo.kernels.inkling2_message_gate import GateInput, gate_mix
+        from halo.kernels.inkling2_message_gate import GateInput, gate_mix  # noqa: PLC0415 - Triton may be missing
 
         gate_hidden_states = self.down_proj(
             GateInput.apply(hidden_states, message, self.norm.eps, self.down_proj.weight.dtype)
@@ -129,7 +129,7 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
     which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
     if _fuses_read(block_states, partial_block_states, self.query[loop_layer_idx]):
-        from halo.kernels.inkling2_residual_read import AttentionResidualRead
+        from halo.kernels.inkling2_residual_read import AttentionResidualRead  # noqa: PLC0415 - Triton may be missing
 
         return AttentionResidualRead.apply(
             block_states, partial_block_states, self.query[loop_layer_idx].float(), self.norm.eps
@@ -150,7 +150,7 @@ def _patch_gated_output(modeling) -> None:
     def forward(self, attn, states):
         gate = self.gate_proj(states)
         if _fuses_gate(attn, gate):
-            from halo.kernels.inkling2_message_gate import attention_gate
+            from halo.kernels.inkling2_message_gate import attention_gate  # noqa: PLC0415 - Triton may be missing
 
             return self.linear(attention_gate(attn, gate))
         return self.linear((attn.float() * torch.sigmoid(gate.float())).to(attn.dtype))
@@ -169,7 +169,7 @@ def _softcapped_swiglu_forward(upstream):
 
     def forward(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
         if fused_flag(gate, up) and gate.shape == up.shape:
-            from halo.kernels.softcapped_swiglu import softcapped_swiglu
+            from halo.kernels.softcapped_swiglu import softcapped_swiglu  # noqa: PLC0415 - Triton may be missing
 
             return softcapped_swiglu(gate, up, self.gate_softcap.softcap, self.up_softcap.softcap)
         return upstream(self, gate, up)
@@ -180,7 +180,6 @@ def _softcapped_swiglu_forward(upstream):
 def _patch_fused_clip(modeling) -> None:
     """Mini's L2 clips on :func:`l2_clip` (head widths that are a power of two, up to 1,024, with a scale of the heads'
     shape), and the value norm on :func:`unweighted_rms_norm`."""
-
     fused = {
         modeling.Inkling2LoopL2Clip: (True, lambda self, x: _l2_clip(x, self.threshold)),
         modeling.Inkling2LoopScaledL2Clip: (
@@ -200,7 +199,7 @@ def _patch_fused_clip(modeling) -> None:
 
 
 def _l2_clip(x, threshold, scale=None, tau=None):
-    from halo.kernels.l2_clip import l2_clip
+    from halo.kernels.l2_clip import l2_clip  # noqa: PLC0415 - Triton may be missing
 
     return l2_clip(x, threshold, scale, tau)
 
@@ -357,7 +356,7 @@ def _short_convolution_forward(upstream):
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if _fuses_convolution(hidden_states, cache, conv_mask, kwargs):
-            from halo.kernels.short_conv import short_conv
+            from halo.kernels.short_conv import short_conv  # noqa: PLC0415 - Triton may be missing
 
             weight = self.conv1d.weight.squeeze(1).float().flip(-1).t()
             return short_conv(
@@ -397,7 +396,7 @@ def _dynamic_short_convolution_forward(upstream):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         group, ragged = divmod(hidden_states.shape[-1], self.num_heads)
         if not ragged and _fuses_convolution(hidden_states, cache, conv_mask, kwargs, (dynamic_input,), (group,)):
-            from halo.kernels.short_conv import short_conv
+            from halo.kernels.short_conv import short_conv  # noqa: PLC0415 - Triton may be missing
 
             weights = self.weight_proj(dynamic_input)
             scale = math.sqrt(2 * self.conv_kernel_size + 1)
