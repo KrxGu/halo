@@ -7,7 +7,6 @@ from __future__ import annotations
 import functools
 import gc
 import logging
-import os
 import time
 from collections.abc import Callable
 
@@ -15,7 +14,7 @@ import torch
 from torch.utils.checkpoint import set_checkpoint_early_stop
 from transformers.modeling_layers import GradientCheckpointingLayer
 
-from halo.env import env_flag
+from halo.env import env_flag, env_str
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.gradient_checkpointing_plan import plan_layers
 from halo.models.layer_cuda_graphs import auto_graphs, release_layer_cuda_graphs
@@ -27,12 +26,12 @@ BUDGET_FRACTION = 0.8
 
 
 # A graphed step may be at most this factor slower than the best skip step and still be kept: it needs less CPU.
-GRAPH_SLACK = 1.05
+GRAPH_SLACK = 1.1
 
 
 def step_speedups_auto() -> bool:
     """``HALO_STEP_SPEEDUPS=auto``: per step size, skip-recompute, or layer graphs where a timed trial shows a gain."""
-    return os.environ.get("HALO_STEP_SPEEDUPS", "").lower() == "auto"
+    return env_str("HALO_STEP_SPEEDUPS", "").lower() == "auto"
 
 
 def skip_recompute_enabled() -> bool:
