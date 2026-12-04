@@ -267,8 +267,7 @@ def tokenize_fused(dataset: Dataset, tokenizer: PreTrainedTokenizer, config: Any
             return None
         eos = tokenizer.eos_token_id if add_eos else -1
         # int32 ids (half the bytes to write and read) when every id fits; a packed artifact drops the mask first thing.
-        wide = max(int(flat.max(initial=0)), eos) >= 2**31
-        values, mask, offsets = native.assemble(flat, counts, cap, eos, wide, not config.pack_sequences)
+        values, mask, offsets = native.assemble(flat, counts, cap, eos, not config.pack_sequences)
     except Exception as exc:
         logger.warning("Fused tokenization failed (%s: %s): tokenizing with the map.", type(exc).__name__, exc)
         return None
