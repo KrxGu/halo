@@ -1,7 +1,7 @@
 //! Parallel parquet text-column decode and the id assembly that feeds Halo's text tokenization.
 //!
-//! `decode_text` reads one BYTE_ARRAY column chunk of a v1-data-page parquet file (snappy or uncompressed; PLAIN,
-//! PLAIN_DICTIONARY or RLE_DICTIONARY values; at most one definition level) page by page on rayon, and returns the
+//! `decode_text` reads the BYTE_ARRAY column chunks (one per row group) of a v1-data-page parquet file (snappy, zstd or
+//! uncompressed; PLAIN, PLAIN_DICTIONARY or RLE_DICTIONARY values; at most one definition level) on rayon, and returns the
 //! documents twice: concatenated (the Arrow string buffer) and each followed by a NUL (a gigatoken BytesSource).
 //! Anything else raises, and the Python side falls back to pyarrow. `start_build` runs the decode and the encode of the
 //! whole column on Rust threads beside the encoder build, so they finish while Python still loads the tokenizer. `assemble` turns gigatoken's flat ids and
@@ -98,14 +98,11 @@ fn contains_nul(bytes: &[u8]) -> bool {
 fn decode_text<'py>(
     py: Python<'py>,
     path: &str,
-    offset: u64,
-    size: u64,
-    num_values: u64,
-    snappy: bool,
+    chunks: Vec<parquet::Chunk>,
     max_def: u8,
 ) -> PyResult<Decoded<'py>> {
     let pages = py
-        .detach(|| parquet::decode_column(path, offset, size, num_values, snappy, max_def))
+        .detach(|| parquet::decode_column(path, &chunks, max_def))
         .map_err(PyValueError::new_err)?;
     let (total, total_nul) = page_sizes(&pages);
     // Both buffers are allocated uninitialised (`PyBytes::new_with` would zero them, a gigabyte of first-touch page
@@ -122,7 +119,7 @@ fn decode_text<'py>(
         )
     };
     py.detach(|| fill_text(&pages, text_buf, nul_buf));
-    let (lengths, valid) = row_info(&pages, num_values as usize);
+    let (lengths, valid) = row_info(&pages, pages.iter().map(|p| p.lens.len()).sum());
     Ok((text, text_nul, lengths.into_pyarray(py), valid.map(|v| v.into_pyarray(py))))
 }
 
@@ -318,15 +315,15 @@ struct DecodedVecs {
 }
 
 /// `decode_text` without Python: the buffers are Rust vectors, and a NUL byte in the text is an error.
-fn decode_vecs(file: &str, offset: u64, size: u64, num_values: u64, snappy: bool, max_def: u8) -> Result<DecodedVecs, String> {
-    let pages = parquet::decode_column(file, offset, size, num_values, snappy, max_def)?;
+fn decode_vecs(file: &str, chunks: &[parquet::Chunk], max_def: u8) -> Result<DecodedVecs, String> {
+    let pages = parquet::decode_column(file, chunks, max_def)?;
     let (total, total_nul) = page_sizes(&pages);
     let (mut text, mut text_nul) = (vec![0u8; total], vec![0u8; total_nul]);
     fill_text(&pages, &mut text, &mut text_nul);
     if contains_nul(&text) {
         return Err("the text holds a NUL byte".into());
     }
-    let (lengths, valid) = row_info(&pages, num_values as usize);
+    let (lengths, valid) = row_info(&pages, pages.iter().map(|p| p.lens.len()).sum());
     Ok(DecodedVecs { text, text_nul, lengths, valid })
 }
 
@@ -334,10 +331,10 @@ fn decode_vecs(file: &str, offset: u64, size: u64, num_values: u64, snappy: bool
 /// decode that column beside the build and encode it as soon as both are done.
 #[pyfunction]
 #[pyo3(signature = (path, text=None))]
-fn start_build(path: String, text: Option<(String, u64, u64, u64, bool, u8)>) -> EncoderBuild {
+fn start_build(path: String, text: Option<(String, Vec<parquet::Chunk>, u8)>) -> EncoderBuild {
     let (send, built) = mpsc::channel();
-    let decoding = text.map(|(file, offset, size, num_values, snappy, max_def)| {
-        std::thread::spawn(move || decode_vecs(&file, offset, size, num_values, snappy, max_def))
+    let decoding = text.map(|(file, chunks, max_def)| {
+        std::thread::spawn(move || decode_vecs(&file, &chunks, max_def))
     });
     let early = std::thread::spawn(move || {
         let outcome: Built = std::fs::read(path).map_err(|e| e.to_string()).and_then(|json| {

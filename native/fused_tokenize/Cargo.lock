@@ -471,6 +471,7 @@ dependencies = [
  "pyo3",
  "rayon",
  "snap",
+ "zstd",
 ]
 
 [[package]]

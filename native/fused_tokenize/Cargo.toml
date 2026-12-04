@@ -13,6 +13,7 @@ numpy = "0.29"
 gigatoken = { path = "../gigatoken" }
 rayon = "1.10"
 snap = "1.1"
+zstd = "0.13"
 memmap2 = "0.9"
 memchr = "2.7"
 

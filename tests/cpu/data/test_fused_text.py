@@ -140,9 +140,7 @@ def test_every_document_null_or_empty_still_fails_like_the_ordinary_path(tmp_pat
 @pytest.mark.parametrize(
     ("name", "docs", "kwargs"),
     [
-        ("row_groups", _texts(100), {"row_group_size": 10}),
         ("nul_byte", [*_texts(50), "a\0b", *_texts(50, seed=3)], {}),
-        ("zstd", _texts(100), {"compression": "zstd"}),
         ("gzip", _texts(100), {"compression": "gzip"}),
         ("page_v2", _texts(100), {"data_page_version": "2.0"}),
     ],
@@ -150,6 +148,98 @@ def test_every_document_null_or_empty_still_fails_like_the_ordinary_path(tmp_pat
 def test_unsupported_files_fall_back(tmp_path, tokenizer_dir, monkeypatch, name, docs, kwargs):
     path = _write(tmp_path / f"{name}.parquet", docs, **kwargs)
     _assert_same_as_ordinary(path, _config(tokenizer_dir), monkeypatch, fused_expected=False)
+
+
+def _write_groups(path, groups, **kwargs):
+    """One row group per list of documents, empty lists included."""
+    schema = pa.schema([("id", pa.string()), ("text", pa.string())])
+    with pq.ParquetWriter(path, schema, **kwargs) as writer:
+        for docs in groups:
+            ids = pa.array([str(i) for i in range(len(docs))], pa.string())
+            writer.write_table(pa.table({"id": ids, "text": pa.array(docs, pa.string())}, schema=schema))
+    return str(path)
+
+
+def _mixed_groups():
+    """Row groups of very different sizes and encodings: one row, empty, nulls only, dictionary, plain, large."""
+    return [
+        ["a single row"],
+        [],
+        [None, None, None],
+        ["repeated document"] * 400 + ["other"] * 100,  # dictionary
+        _texts(700, seed=7),  # mostly distinct: plain after the dictionary overflows
+        _mixed_docs(),
+        ["", "x"],
+    ]
+
+
+@pytest.mark.parametrize("pack", [True, False])
+def test_many_row_groups_match_the_ordinary_path(tmp_path, tokenizer_dir, monkeypatch, pack):
+    path = _write_groups(tmp_path / "g.parquet", _mixed_groups(), dictionary_pagesize_limit=2048, data_page_size=2048)
+    assert 0 in [pq.ParquetFile(path).metadata.row_group(i).num_rows for i in range(7)]
+    _assert_same_as_ordinary(path, _config(tokenizer_dir, pack_sequences=pack), monkeypatch, fused_expected=True)
+
+
+def test_many_equal_row_groups_and_uncompressed_ones(tmp_path, tokenizer_dir, monkeypatch):
+    for kwargs in ({"row_group_size": 10}, {"row_group_size": 33, "compression": "none"}):
+        path = _write(tmp_path / "r.parquet", _texts(100), **kwargs)
+        _assert_same_as_ordinary(path, _config(tokenizer_dir), monkeypatch, fused_expected=True)
+
+
+@pytest.mark.parametrize("level", [1, 19])
+def test_zstd_row_groups_match_the_ordinary_path(tmp_path, tokenizer_dir, monkeypatch, level):
+    path = _write_groups(tmp_path / "z.parquet", _mixed_groups(), compression="zstd", compression_level=level)
+    _assert_same_as_ordinary(path, _config(tokenizer_dir), monkeypatch, fused_expected=True)
+    path = _write(tmp_path / "zs.parquet", _mixed_docs(), compression="zstd", data_page_size=2048)  # many pages
+    _assert_same_as_ordinary(path, _config(tokenizer_dir), monkeypatch, fused_expected=True)
+
+
+def test_more_than_2_gib_of_text_loads_with_64_bit_offsets(tmp_path, tokenizer_dir, monkeypatch):
+    monkeypatch.setattr(fused_text, "_LARGE_TEXT", 1000)  # stands in for 2 GiB of text
+    path = _write_groups(tmp_path / "l.parquet", _mixed_groups())
+    config = _config(tokenizer_dir)
+    _assert_same_as_ordinary(path, config, monkeypatch, fused_expected=True)
+    monkeypatch.setenv("HALO_FUSED_TEXT", "1")
+    load_tokenizer(config)
+    loaded = load_input_dataset(PrepareDatasetArguments(input=path, output="unused"))["train"]
+    assert loaded.data.schema.field("text").type == pa.large_string()
+    assert loaded["text"] == pq.read_table(path)["text"].to_pylist()
+
+
+def test_a_nul_byte_in_a_later_row_group_falls_back(tmp_path, tokenizer_dir, monkeypatch):
+    path = _write_groups(tmp_path / "n.parquet", [_texts(20), ["a\0b"], _texts(20, seed=2)])
+    _assert_same_as_ordinary(path, _config(tokenizer_dir), monkeypatch, fused_expected=False)
+
+
+def test_a_file_without_rows_falls_back(tmp_path, tokenizer_dir, monkeypatch):
+    path = _write_groups(tmp_path / "z.parquet", [[], []])
+    outcomes = []
+    for fused in (True, False):
+        try:
+            outcomes.append(_bake(path, _config(tokenizer_dir), monkeypatch, fused)[0])
+        except Exception as exc:
+            outcomes.append(type(exc))
+    assert outcomes[0] == outcomes[1]
+
+
+@pytest.mark.parametrize("seed", range(6))
+def test_a_damaged_file_gives_the_ordinary_result_or_error(tmp_path, tokenizer_dir, monkeypatch, seed):
+    path = _write_groups(tmp_path / "c.parquet", [_texts(80, seed=s) for s in range(4)], data_page_size=1024)
+    data = bytearray(open(path, "rb").read())
+    rng = random.Random(seed)
+    size = len(data) - 600  # leave the footer alone
+    for _ in range(3):
+        data[rng.randrange(4, size)] = rng.randrange(256)
+    if seed == 5:
+        del data[len(data) // 2 :]  # truncated: no footer
+    open(path, "wb").write(data)
+    outcomes = []
+    for fused in (True, False):
+        try:
+            outcomes.append(_bake(path, _config(tokenizer_dir), monkeypatch, fused)[0])
+        except Exception as exc:
+            outcomes.append(type(exc))
+    assert outcomes[0] == outcomes[1]
 
 
 def test_test_size_and_hub_style_inputs_fall_back(tmp_path, tokenizer_dir, monkeypatch):

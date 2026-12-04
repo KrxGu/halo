@@ -1,5 +1,6 @@
-//! Minimal parquet column-chunk reader: thrift page headers, snappy, PLAIN and dictionary BYTE_ARRAY values.
+//! Minimal parquet column-chunk reader: thrift page headers, snappy and zstd, PLAIN and dictionary BYTE_ARRAY values.
 use memmap2::Mmap;
+use std::io::Read;
 use rayon::prelude::*;
 
 pub struct PageOut {
@@ -211,19 +212,27 @@ fn read_plain(body: &[u8], n: usize) -> Result<Vec<(u32, u32)>, String> {
     Ok(entries)
 }
 
-fn decompress(raw: &[u8], snappy: bool, expected: usize) -> Result<Vec<u8>, String> {
-    if !snappy {
+fn decompress(raw: &[u8], codec: u8, expected: usize) -> Result<Vec<u8>, String> {
+    if codec == 0 {
         return Ok(raw.to_vec());
     }
-    let out = snap::raw::Decoder::new().decompress_vec(raw).map_err(|e| e.to_string())?;
+    let out = if codec == 2 {
+        // bounded by the page header's size, so a damaged frame cannot grow without limit
+        let mut out = Vec::with_capacity(expected.min(1 << 28));
+        let frame = zstd::stream::read::Decoder::new(raw).map_err(|e| e.to_string())?;
+        frame.take(expected as u64 + 1).read_to_end(&mut out).map_err(|e| e.to_string())?;
+        out
+    } else {
+        snap::raw::Decoder::new().decompress_vec(raw).map_err(|e| e.to_string())?
+    };
     if out.len() != expected {
         return Err("page size mismatch".into());
     }
     Ok(out)
 }
 
-fn decode_page(h: &Header, raw: &[u8], snappy: bool, max_def: u8, dict: Option<&Dict>) -> Result<PageOut, String> {
-    let body = decompress(raw, snappy, h.uncompressed)?;
+fn decode_page(h: &Header, raw: &[u8], codec: u8, max_def: u8, dict: Option<&Dict>) -> Result<PageOut, String> {
+    let body = decompress(raw, codec, h.uncompressed)?;
     let n = h.num_values;
     let mut p = 0usize;
     let mut valid: Option<Vec<u8>> = None;
@@ -281,21 +290,11 @@ fn decode_page(h: &Header, raw: &[u8], snappy: bool, max_def: u8, dict: Option<&
     Ok(PageOut { data, lens, valid, n_valid })
 }
 
-/// Decode the column chunk at `[offset, offset + size)` of `path` into one `PageOut` per data page, in order.
-pub fn decode_column(
-    path: &str,
-    offset: u64,
-    size: u64,
-    num_values: u64,
-    snappy: bool,
-    max_def: u8,
-) -> Result<Vec<PageOut>, String> {
-    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
-    let map = unsafe { Mmap::map(&file) }.map_err(|e| e.to_string())?;
-    let end = (offset + size) as usize;
-    if end > map.len() {
-        return Err("column chunk outside the file".into());
-    }
+/// One column chunk: `(offset, size, num_values, codec)`, codec 0 uncompressed, 1 snappy, 2 zstd.
+pub type Chunk = (u64, u64, u64, u8);
+
+fn decode_chunk(map: &[u8], (offset, size, num_values, codec): Chunk, max_def: u8) -> Result<Vec<PageOut>, String> {
+    let end = offset.checked_add(size).filter(|&e| e <= map.len() as u64).ok_or("column chunk outside the file")? as usize;
     let mut pos = offset as usize;
     let mut dict: Option<Dict> = None;
     let mut pages: Vec<(Header, &[u8])> = Vec::new();
@@ -307,7 +306,7 @@ pub fn decode_column(
         pos = body_start + h.compressed;
         match h.kind {
             2 => {
-                let buf = decompress(body, snappy, h.uncompressed)?;
+                let buf = decompress(body, codec, h.uncompressed)?;
                 let entries = read_plain(&buf, h.num_values)?;
                 dict = Some(Dict { buf, entries });
             }
@@ -316,11 +315,21 @@ pub fn decode_column(
         }
     }
     let out: Result<Vec<PageOut>, String> =
-        pages.par_iter().map(|(h, body)| decode_page(h, body, snappy, max_def, dict.as_ref())).collect();
+        pages.par_iter().map(|(h, body)| decode_page(h, body, codec, max_def, dict.as_ref())).collect();
     let out = out?;
     let rows: usize = out.iter().map(|p| p.lens.len()).sum();
     if rows as u64 != num_values {
         return Err("decoded row count differs from the column's value count".into());
     }
     Ok(out)
+}
+
+/// Decode the column chunks of `path` (one per row group, each with its own dictionary page) into one `PageOut` per
+/// data page, in order: chunks and pages are decoded in parallel.
+pub fn decode_column(path: &str, chunks: &[Chunk], max_def: u8) -> Result<Vec<PageOut>, String> {
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    let map = unsafe { Mmap::map(&file) }.map_err(|e| e.to_string())?;
+    let per_chunk: Result<Vec<Vec<PageOut>>, String> =
+        chunks.par_iter().map(|&chunk| decode_chunk(&map, chunk, max_def)).collect();
+    Ok(per_chunk?.into_iter().flatten().collect())
 }

@@ -58,7 +58,7 @@ def start_encoder_build(config: Any) -> None:
         found = _eligible(args, config) if args is not None else None
         if found:
             _early_key = _input_key(found, config)
-            _build = native.start_build(path, (found[1], *found[2][:5]))
+            _build = native.start_build(path, (found[1], *found[2][:2]))
         else:
             _build = native.start_build(path)
 
@@ -95,39 +95,39 @@ class _Decoded:
     encoder: Any
 
 
+_LARGE_TEXT = 2**31  # bytes of text from which the loaded column has 64-bit offsets
+_CODECS = {"UNCOMPRESSED": 0, "SNAPPY": 1, "ZSTD": 2}  # the native decoder's codec numbers
+
+
 def _column_chunk(path: str, text_field: str):
-    """``(offset, size, num_values, snappy, max_def, other_columns, all_columns)`` of a one-row-group file's string column, or None
-    when it is not a shape the native decoder reads."""
+    """``(chunks, max_def, other_columns, all_columns)`` of a file's string column, ``chunks`` being ``(offset, size,
+    num_values, codec)`` of its non-empty row groups' column chunks, or None when it is not a shape the native decoder
+    reads."""
     pf = pq.ParquetFile(path)
     meta = pf.metadata
     names = pf.schema_arrow.names
-    if (
-        meta.num_row_groups != 1
-        or text_field not in names
-        or not pa.types.is_string(pf.schema_arrow.field(text_field).type)
-    ):
+    if text_field not in names or not pa.types.is_string(pf.schema_arrow.field(text_field).type):
         return None
     index = names.index(text_field)
-    column, schema = meta.row_group(0).column(index), meta.schema.column(index)
-    if (
-        column.path_in_schema != text_field
-        or column.physical_type != "BYTE_ARRAY"
-        or column.compression not in ("SNAPPY", "UNCOMPRESSED")
-        or schema.max_repetition_level != 0
-        or schema.max_definition_level > 1
-        or column.num_values != meta.num_rows
-    ):
+    schema = meta.schema.column(index)
+    if schema.max_repetition_level != 0 or schema.max_definition_level > 1:
         return None
-    offset = column.dictionary_page_offset if column.has_dictionary_page else column.data_page_offset
-    return (
-        offset,
-        column.total_compressed_size,
-        column.num_values,
-        column.compression == "SNAPPY",
-        schema.max_definition_level,
-        [name for name in names if name != text_field],
-        names,
-    )
+    chunks = []
+    for i in range(meta.num_row_groups):
+        group = meta.row_group(i)
+        column = group.column(index)
+        if (
+            column.path_in_schema != text_field
+            or column.physical_type != "BYTE_ARRAY"
+            or column.compression not in _CODECS
+            or column.num_values != group.num_rows
+        ):
+            return None
+        if group.num_rows:
+            offset = column.dictionary_page_offset if column.has_dictionary_page else column.data_page_offset
+            chunks.append((offset, column.total_compressed_size, column.num_values, _CODECS[column.compression]))
+    others = [name for name in names if name != text_field]
+    return (chunks, schema.max_definition_level, others, names) if chunks else None
 
 
 def _eligible(args: Any, config: Any):
@@ -170,14 +170,14 @@ def load_fused(args: Any) -> DatasetDict | None:
     found = _eligible(args, config)
     if found is None:
         return None
-    native, path, (offset, size, num_values, snappy, max_def, others, names), _stamp = found
+    native, path, (chunks, max_def, others, names), _stamp = found
     early_read, _early_key = _early_key == _input_key(found, config), None
     box: dict[str, Any] = {}
 
     def decode() -> None:
         try:
             if not early_read:
-                box["native"] = native.decode_text(path, offset, size, num_values, snappy, max_def)
+                box["native"] = native.decode_text(path, chunks, max_def)
             box["others"] = pq.read_table(path, columns=others) if others else None
         except BaseException as exc:  # reported on the main thread
             box["error"] = exc
@@ -203,9 +203,7 @@ def load_fused(args: Any) -> DatasetDict | None:
         documents = None
     else:
         try:
-            text, documents, lengths, valid = box.get("native") or native.decode_text(
-                path, offset, size, num_values, snappy, max_def
-            )
+            text, documents, lengths, valid = box.get("native") or native.decode_text(path, chunks, max_def)
         except Exception as exc:
             logger.info("Fused text load not used (%s).", exc)
             return None
@@ -217,13 +215,15 @@ def load_fused(args: Any) -> DatasetDict | None:
     lengths = np.asarray(lengths)
     cumulative = np.zeros(len(lengths) + 1, dtype=np.int64)
     np.cumsum(lengths, out=cumulative[1:])
-    if cumulative[-1] >= 2**31:
-        return None
-    offsets = cumulative.astype(np.int32)
+    large = cumulative[-1] >= _LARGE_TEXT  # int64 offsets, which Arrow calls large_string
+    offsets = cumulative if large else cumulative.astype(np.int32)
     validity = pa.py_buffer(np.packbits(np.asarray(valid), bitorder="little")) if valid is not None else None
     nulls = int(len(lengths) - int(np.count_nonzero(valid))) if valid is not None else 0
     column = pa.Array.from_buffers(
-        pa.string(), len(lengths), [validity, pa.py_buffer(offsets), pa.py_buffer(text)], null_count=nulls
+        pa.large_string() if large else pa.string(),
+        len(lengths),
+        [validity, pa.py_buffer(offsets), pa.py_buffer(text)],
+        null_count=nulls,
     )
     others_table = box["others"]
     if others_table is None:  # the text is the only column
