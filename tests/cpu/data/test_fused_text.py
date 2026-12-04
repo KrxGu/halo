@@ -199,6 +199,7 @@ def test_more_than_2_gib_of_text_loads_with_64_bit_offsets(tmp_path, tokenizer_d
     path = _write_groups(tmp_path / "l.parquet", _mixed_groups())
     config = _config(tokenizer_dir)
     _assert_same_as_ordinary(path, config, monkeypatch, fused_expected=True)
+    monkeypatch.setenv("HALO_FUSED_TEXT", "1")  # the line above left it at 0
     load_tokenizer(config)
     loaded = load_input_dataset(PrepareDatasetArguments(input=path, output="unused"))["train"]
     assert loaded.data.schema.field("text").type == pa.large_string()
@@ -318,6 +319,7 @@ def test_load_input_dataset_without_load_tokenizer_first(tmp_path, tokenizer_dir
 def _early_bake(path, config, monkeypatch, change=None):
     """``(ids, early_ids_used)`` of a bake whose arguments exist before ``load_tokenizer``, so the Rust threads read the
     input beside the load; ``change`` runs between that load and the dataset load."""
+    monkeypatch.setenv("HALO_FUSED_TEXT", "1")  # an ordinary bake before it left it at 0
     args = PrepareDatasetArguments(input=path, output="unused")
     tokenizer = load_tokenizer(config)
     if change:
