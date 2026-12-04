@@ -13,7 +13,7 @@ use rayon::prelude::*;
 use std::thread::JoinHandle;
 
 use gigatoken_rs::load_tokenizer::hf::{load_hf_slice, HfTokenizer};
-use gigatoken_rs::{encode_docs_ragged, Tokenizer, WorkerPool};
+use gigatoken_rs::{encode_docs_ragged, sp_encode_docs_ragged, WorkerPool};
 
 mod parquet;
 
@@ -194,53 +194,69 @@ fn assemble<'py>(
     Ok((ids, mask, offsets.into_pyarray(py)))
 }
 
-/// gigatoken's byte-level BPE encoder.
+/// A gigatoken encoder: the ids and id counts of documents, on every core.
 #[pyclass]
 struct Encoder {
-    tokenizer: Tokenizer,
+    tokenizer: HfTokenizer,
     workers: WorkerPool,
 }
 
 impl Encoder {
-    /// `(ids, counts)` of `docs` encoded on every core with the GIL released.
-    fn encode<'py>(&self, py: Python<'py>, docs: Vec<&[u8]>) -> (Bound<'py, PyArray1<u32>>, Bound<'py, PyArray1<i64>>) {
-        let (ids, counts) = py.detach(|| encode_docs_ragged(&self.workers, &self.tokenizer, &docs));
-        (ids.into_pyarray(py), counts.into_pyarray(py))
+    fn encode<'py>(&self, py: Python<'py>, docs: Vec<&[u8]>) -> PyResult<(Bound<'py, PyArray1<u32>>, Bound<'py, PyArray1<i64>>)> {
+        let (ids, counts) = py
+            .detach(|| match &self.tokenizer {
+                HfTokenizer::Bpe(tokenizer) => Ok(encode_docs_ragged(&self.workers, tokenizer, &docs)),
+                HfTokenizer::SentencePiece(tokenizer) => docs
+                    .iter()
+                    .map(|d| std::str::from_utf8(d))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map(|texts| sp_encode_docs_ragged(tokenizer, &texts)),
+            })
+            .map_err(|e: std::str::Utf8Error| PyValueError::new_err(e.to_string()))?;
+        Ok((ids.into_pyarray(py), counts.into_pyarray(py)))
     }
 }
 
 #[pymethods]
 impl Encoder {
     /// Ids and id count of every text, in order.
-    fn encode_texts<'py>(&self, py: Python<'py>, texts: Vec<String>) -> (Bound<'py, PyArray1<u32>>, Bound<'py, PyArray1<i64>>) {
+    fn encode_texts<'py>(&self, py: Python<'py>, texts: Vec<String>) -> PyResult<(Bound<'py, PyArray1<u32>>, Bound<'py, PyArray1<i64>>)> {
         self.encode(py, texts.iter().map(|t| t.as_bytes()).collect())
     }
 
     /// Ids and id count of every non-empty piece of `documents` between NULs.
-    fn encode_documents<'py>(&self, py: Python<'py>, documents: &[u8]) -> (Bound<'py, PyArray1<u32>>, Bound<'py, PyArray1<i64>>) {
-        self.encode(py, documents.split(|&b| b == 0).filter(|d| !d.is_empty()).collect())
+    fn encode_documents<'py>(&self, py: Python<'py>, documents: &[u8]) -> PyResult<(Bound<'py, PyArray1<u32>>, Bound<'py, PyArray1<i64>>)> {
+        let mut pieces = Vec::new();
+        let mut start = 0;
+        for end in memchr::memchr_iter(0, documents).chain([documents.len()]) {
+            if end > start {
+                pieces.push(&documents[start..end]);
+            }
+            start = end + 1;
+        }
+        self.encode(py, pieces)
     }
 }
-
-/// The encoder and the parsed JSON of the file it was built from.
-type Built = Result<(Tokenizer, serde_json::Value), String>;
 
 /// An encoder being built from a tokenizer.json on a Rust thread, so the build runs beside Python code that holds the
 /// GIL.
 #[pyclass]
-struct EncoderBuild(Option<JoinHandle<Built>>);
+struct EncoderBuild(Option<JoinHandle<Result<(HfTokenizer, Vec<u8>), String>>>);
 
 #[pymethods]
 impl EncoderBuild {
-    /// The built encoder, provided `expected` (the loaded tokenizer's own JSON) is the same document as the file the
-    /// encoder was built from; raises otherwise, and when the build failed or the tokenizer is not byte-level BPE.
+    /// The built encoder, provided `expected` (the loaded tokenizer's own JSON) is byte for byte the file the encoder
+    /// was built from; raises otherwise, and when the build failed.
     fn finish(&mut self, py: Python<'_>, expected: &str) -> PyResult<Encoder> {
         let thread = self.0.take().ok_or_else(|| PyValueError::new_err("the build was already taken"))?;
-        let built = py.detach(|| thread.join().map(|b| b.map(|(t, file)| (t, file == serde_json::from_str::<serde_json::Value>(expected).unwrap_or_default()))));
-        match built.map_err(|_| PyValueError::new_err("the build thread panicked"))?.map_err(PyValueError::new_err)? {
-            (tokenizer, true) => Ok(Encoder { tokenizer, workers: WorkerPool::new() }),
-            _ => Err(PyValueError::new_err("the loaded tokenizer differs from its tokenizer.json")),
+        let (tokenizer, json) = py
+            .detach(|| thread.join())
+            .map_err(|_| PyValueError::new_err("the build thread panicked"))?
+            .map_err(PyValueError::new_err)?;
+        if json != expected.as_bytes() {
+            return Err(PyValueError::new_err("the loaded tokenizer is not its tokenizer.json"));
         }
+        Ok(Encoder { tokenizer, workers: WorkerPool::new() })
     }
 }
 
@@ -249,12 +265,7 @@ impl EncoderBuild {
 fn start_build(path: String) -> EncoderBuild {
     EncoderBuild(Some(std::thread::spawn(move || {
         let json = std::fs::read(path).map_err(|e| e.to_string())?;
-        let tokenizer = match load_hf_slice(&json) {
-            Ok(HfTokenizer::Bpe(tokenizer)) => tokenizer,
-            Ok(_) => return Err("not a byte-level BPE tokenizer".to_string()),
-            Err(e) => return Err(e.to_string()),
-        };
-        Ok((tokenizer, serde_json::from_slice(&json).map_err(|e| e.to_string())?))
+        Ok((load_hf_slice(&json).map_err(|e| e.to_string())?, json))
     })))
 }
 

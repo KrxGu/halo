@@ -45,12 +45,13 @@ def start_encoder_build(config: Any) -> None:
 
 
 def _prebuilt_encoder(tokenizer: PreTrainedTokenizer) -> Any:
-    """The encoder :func:`start_encoder_build` built when the file it read is the loaded tokenizer's own JSON, else None."""
+    """The encoder :func:`start_encoder_build` built when the file it read is byte for byte the loaded tokenizer's own
+    JSON (as ``tokenizers`` saves it), else None."""
     global _build
     build, _build = _build, None
     try:
-        return build.finish(tokenizer.backend_tokenizer.to_str()) if build else None
-    except Exception as exc:  # another tokenizer.json than the loaded one, or not byte-level BPE: build the usual way
+        return build.finish(tokenizer.backend_tokenizer.to_str(pretty=True)) if build else None
+    except Exception as exc:  # the loaded tokenizer is not its file, or the file does not build: build the usual way
         logger.info("Encoder built from the tokenizer file not used (%s).", exc)
         return None
 
