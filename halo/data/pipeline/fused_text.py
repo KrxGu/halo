@@ -153,7 +153,8 @@ def load_fused(args: Any) -> DatasetDict | None:
     thread = threading.Thread(target=decode)
     thread.start()
     try:
-        encoder = resolve_text_ids_encoder(tokenizer, _prebuilt_encoder(tokenizer))  # checks and probes beside the decode
+        # the prebuilt encoder's check and the probes run beside the decode
+        encoder = resolve_text_ids_encoder(tokenizer, _prebuilt_encoder(tokenizer))
     finally:
         thread.join()
     if "error" in box or not hasattr(encoder, "encode_documents"):

@@ -276,7 +276,9 @@ def _find_gigatoken_encoder(tokenizer: PreTrainedTokenizer, native: Any = None) 
     return encoder
 
 
-def resolve_text_ids_encoder(tokenizer: PreTrainedTokenizer, native: Any = None) -> Callable[[list[str]], list[list[int]]]:
+def resolve_text_ids_encoder(
+    tokenizer: PreTrainedTokenizer, native: Any = None
+) -> Callable[[list[str]], list[list[int]]]:
     """A batch encoder of texts to ids with no special tokens and no truncation, the ids of
     ``tokenizer(text, add_special_tokens=False, truncation=False)``. A stock fast tokenizer encodes through
     gigatoken's Rust encoder when it is installed and returns the Rust backend's ids on the probe texts, else through
