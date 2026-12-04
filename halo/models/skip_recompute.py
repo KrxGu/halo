@@ -1,8 +1,6 @@
 """Opt-in (``HALO_SKIP_RECOMPUTE``): leave decoder layers unchecked where measured free memory holds their saved
-activations, so their forward is not run again in backward. Checkpointing is a flag per layer module, so a looped layer
-(Inkling-2-Mini) is unchecked on every pass and keeps one activation set per pass, which is what its measured recompute
-bytes sum. A step larger than any measured runs fully checkpointed first and reads its peak; a step that runs out of
-memory with layers unchecked is redone fully checkpointed and the policy stays off."""
+activations, a looped layer's on every pass, so their forward is not run again in backward. A step larger than any
+measured runs fully checkpointed first; one that runs out of memory unchecked is redone checkpointed, policy off."""
 
 from __future__ import annotations
 

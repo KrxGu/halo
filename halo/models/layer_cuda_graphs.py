@@ -1,11 +1,6 @@
-"""Opt-in CUDA graphs over a decoder layer's forward and backward, one graph pair per call signature.
-
-A layer whose launch count dwarfs its kernel time (many small elementwise ops at a few thousand tokens) replays one
-graph in place of its launches. A signature is the tree structure of the call, each tensor's shape, dtype and grad flag
-and every other leaf's value. A backward graph reads the activations of its forward graph's latest replay, so a graph
-runs with grad only inside a checkpoint's recompute, which is followed at once by its backward, or without grad; any
-other call, a signature that cannot be keyed or captured included, runs eagerly.
-"""
+"""Opt-in CUDA graphs over a decoder layer's forward and backward, one graph pair per call signature (tree structure,
+tensor shapes, dtypes and grad flags, other leaves' values). A backward graph reads its forward graph's latest replay, so
+a graph runs with grad only inside a checkpoint's recompute, or without grad; any other call runs eagerly."""
 
 from __future__ import annotations
 

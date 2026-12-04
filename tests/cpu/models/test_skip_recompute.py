@@ -6,8 +6,6 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.models.skip_recompute import BUDGET_FRACTION, SkipRecompute
 
-pytestmark = pytest.mark.cpu
-
 
 def _policy(saved: dict[int, int]) -> SkipRecompute:
     policy = SkipRecompute.__new__(SkipRecompute)

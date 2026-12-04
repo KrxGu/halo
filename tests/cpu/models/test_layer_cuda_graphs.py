@@ -11,8 +11,6 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 import halo.models.layer_cuda_graphs as layer_cuda_graphs
 from halo.models.layer_cuda_graphs import _CloneGradient, _Signature, install_layer_cuda_graphs
 
-pytestmark = pytest.mark.cpu
-
 
 class _Layer(GradientCheckpointingLayer):
     def __init__(self):
