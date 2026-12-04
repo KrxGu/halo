@@ -22,7 +22,7 @@ from halo.kernels.short_conv import short_conv
 from halo.kernels.softcapped_swiglu import kernel_available, softcapped_swiglu
 from halo.kernels.unweighted_rms_norm import unweighted_rms_norm
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
-from halo.models.gradient_checkpointing import in_backward_pass, patch_layer_forward
+from halo.models.gradient_checkpointing import in_backward_pass, patch_layer_forward, sizing_kept_sets
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.segment_markers import positions_restart
 from halo.models.upstream.upstream_guard import takes_legacy_cache_names, verify_upstream_parameters
@@ -222,7 +222,7 @@ def _relative_position_bias_forward(upstream):
         logits = (relative_states @ self.proj).transpose(1, 2)
         # What the logits are the product of, for a kernel that rebuilds them in backward instead of keeping them: a
         # layer left unchecked holds its set from forward to backward, where a checkpoint recompute uses it at once.
-        keeps = torch.is_grad_enabled() and not in_backward_pass()
+        keeps = torch.is_grad_enabled() and (sizing_kept_sets[0] or not in_backward_pass())
         logits.relative_logits_source = (relative_states.detach(), self.proj.detach()) if keeps else None
         return logits
 
