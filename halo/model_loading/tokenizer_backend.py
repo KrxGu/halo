@@ -197,8 +197,7 @@ class _GigatokenIdsEncoder:
         self._encoder = None if native else gigatoken.Tokenizer(tokenizer)
 
     def _batch(self, texts, flat: bool):
-        """gigatoken's batch encode. Its first call imports awkward (~0.75 s) to build the array result; with a stand-in
-        module in place for the call it returns ``(flat ids, counts)`` instead, and the lists need no awkward at all."""
+        """gigatoken's batch encode; the stand-in ``awkward`` module spares its 0.75 s import and returns ``(ids, counts)``."""
         if self._encoder is None:
             self._encoder = gigatoken.Tokenizer(self._tokenizer)
         call = self._encoder.encode_batch if flat else self._encoder.encode_batch_list
@@ -255,8 +254,8 @@ def _rebuild_ids_encoder(tokenizer: PreTrainedTokenizer) -> _GigatokenIdsEncoder
 
 
 def _find_gigatoken_encoder(tokenizer: PreTrainedTokenizer, native: Any = None) -> _GigatokenIdsEncoder | None:
-    """The gigatoken batch encoder when it is installed, builds for ``tokenizer`` and returns the Rust batch encoder's
-    ids on every probe; None, with the reason logged, otherwise. Ids that differ would change a baked artifact."""
+    """The gigatoken encoder when it builds for ``tokenizer`` and returns the HF backend's ids on every probe, else None
+    (reason logged): differing ids would change a baked artifact."""
     if gigatoken is None:
         logger.info("gigatoken is not installed: encoding text with the tokenizer's own Rust batch encoder.")
         return None
@@ -283,11 +282,9 @@ def _find_gigatoken_encoder(tokenizer: PreTrainedTokenizer, native: Any = None) 
 def resolve_text_ids_encoder(
     tokenizer: PreTrainedTokenizer, native: Any = None
 ) -> Callable[[list[str]], list[list[int]]]:
-    """A batch encoder of texts to ids with no special tokens and no truncation, the ids of
-    ``tokenizer(text, add_special_tokens=False, truncation=False)``. A stock fast tokenizer encodes through
-    gigatoken's Rust encoder when it is installed and returns the Rust backend's ids on the probe texts, else through
-    that backend's ``encode_batch_fast``, which skips the offsets and the per-text Python objects of the call; any
-    other tokenizer is called once per text. ``native`` is an encoder already built for ``tokenizer``, still probed."""
+    """A batch encoder giving the ids of ``tokenizer(text, add_special_tokens=False, truncation=False)``: gigatoken when
+    it matches the probes, else the backend's ``encode_batch_fast``; a non-stock tokenizer is called once per text.
+    ``native`` is an encoder already built for ``tokenizer``, still probed."""
     if not _uses_stock_fast_call(tokenizer):
         return lambda texts: [
             tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts

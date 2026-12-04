@@ -11,6 +11,9 @@ use pyo3::exceptions::PyValueError;
 use pyo3::prelude::*;
 use pyo3::types::PyBytes;
 use rayon::prelude::*;
+use serde_json::value::RawValue;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::sync::{mpsc::{self, Receiver}, Arc, Mutex};
 use std::thread::JoinHandle;
 
@@ -294,92 +297,32 @@ fn compact_json(json: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The end of the JSON value that starts at `i` of compact `b` (at a `,`, `}` or `]` for a scalar).
-fn skip_value(b: &[u8], mut i: usize) -> usize {
-    let (mut depth, mut in_string, mut escaped) = (0usize, false, false);
-    while i < b.len() {
-        let c = b[i];
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if c == b'\\' {
-                escaped = true;
-            } else if c == b'"' {
-                in_string = false;
-                if depth == 0 {
-                    return i + 1;
-                }
+/// A tokenizer JSON as its ids see it: sections by name, without the decoder, truncation and padding, and without the
+/// offset-only `trim_offsets` flags of the sections other than the model and the added tokens (a tokenizer class that
+/// edits its backend on loading sets them, Qwen's does). The model and the added tokens stay as written: their keys are vocabulary.
+fn ids_view(json: &[u8]) -> Option<Vec<(&str, Cow<'_, str>)>> {
+    fn strip(value: &mut serde_json::Value) {
+        match value {
+            serde_json::Value::Object(map) => {
+                map.remove("trim_offsets");
+                map.values_mut().for_each(strip);
             }
-        } else {
-            match c {
-                b'"' => in_string = true,
-                b'{' | b'[' => depth += 1,
-                b'}' | b']' if depth == 0 => return i,
-                b'}' | b']' => {
-                    depth -= 1;
-                    if depth == 0 {
-                        return i + 1;
-                    }
-                }
-                b',' if depth == 0 => return i,
-                _ => {}
-            }
-        }
-        i += 1;
-    }
-    i
-}
-
-/// Compact tokenizer JSON without what cannot change an id: the decoder, truncation and padding (top level) and the
-/// offset-only `trim_offsets` flags below the other sections (a tokenizer class that edits its backend on loading sets
-/// them, Qwen's does). The model and the added tokens are copied as they are: their keys are vocabulary.
-fn ids_view(b: &[u8], mut i: usize, top: bool, out: &mut Vec<u8>) -> usize {
-    let (open, close) = match b[i] {
-        b'{' => (b'{', b'}'),
-        b'[' => (b'[', b']'),
-        _ => {
-            let end = skip_value(b, i);
-            out.extend_from_slice(&b[i..end]);
-            return end;
-        }
-    };
-    out.push(open);
-    i += 1;
-    let mut first = true;
-    while b[i] != close {
-        if b[i] == b',' {
-            i += 1;
-        }
-        let (member, mut value, mut keep) = (i, i, true);
-        if open == b'{' {
-            let key_end = skip_value(b, i);
-            let key = &b[i + 1..key_end - 1];
-            value = key_end + 1;
-            keep = !(if top { matches!(key, b"decoder" | b"truncation" | b"padding") } else { key == b"trim_offsets" });
-            if top && matches!(key, b"model" | b"added_tokens") {
-                let end = skip_value(b, value);
-                if !first {
-                    out.push(b',');
-                }
-                first = false;
-                out.extend_from_slice(&b[member..end]);
-                i = end;
-                continue;
-            }
-        }
-        if keep {
-            if !first {
-                out.push(b',');
-            }
-            first = false;
-            out.extend_from_slice(&b[member..value]);
-            i = ids_view(b, value, false, out);
-        } else {
-            i = skip_value(b, value);
+            serde_json::Value::Array(items) => items.iter_mut().for_each(strip),
+            _ => {}
         }
     }
-    out.push(close);
-    i + 1
+    let top: BTreeMap<&str, &RawValue> = serde_json::from_slice(json).ok()?;
+    let sections = top.into_iter().filter(|(key, _)| !matches!(*key, "decoder" | "truncation" | "padding"));
+    sections
+        .map(|(key, raw)| {
+            if matches!(key, "model" | "added_tokens") {
+                return Some((key, Cow::Borrowed(raw.get())));
+            }
+            let mut value: serde_json::Value = serde_json::from_str(raw.get()).ok()?;
+            strip(&mut value);
+            Some((key, Cow::Owned(value.to_string())))
+        })
+        .collect()
 }
 
 /// An encoder being built from a tokenizer.json on a Rust thread, so the build (and the decode and encode of the text
@@ -400,13 +343,7 @@ impl EncoderBuild {
         let (tokenizer, json) = built
             .map_err(|_| PyValueError::new_err("the build thread failed"))?
             .map_err(PyValueError::new_err)?;
-        let same_ids = |a: &[u8], b: &[u8]| {
-            let (mut x, mut y) = (Vec::new(), Vec::new());
-            ids_view(a, 0, true, &mut x);
-            ids_view(b, 0, true, &mut y);
-            x == y
-        };
-        if json != expected.as_bytes() && !same_ids(&json, expected.as_bytes()) {
+        if json != expected.as_bytes() && !matches!((ids_view(&json), ids_view(expected.as_bytes())), (Some(a), Some(b)) if a == b) {
             return Err(PyValueError::new_err("the loaded tokenizer is not its tokenizer.json"));
         }
         Ok(Encoder { tokenizer, workers: WorkerPool::new(), early: Mutex::new(self.early.take()) })

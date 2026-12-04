@@ -10,7 +10,6 @@ import os
 import shutil
 import types
 import uuid
-from collections import defaultdict, deque
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
@@ -24,7 +23,7 @@ from datasets import Dataset, DatasetDict, load_from_disk
 from datasets import fingerprint as hf_fingerprint
 from datasets.table import InMemoryTable
 from multiprocess.reduction import ForkingPickler
-from trl.data_utils import _check_if_columns_can_be_packed, _pack_bfd, _pack_wrapped
+from trl.data_utils import _pack_bfd, _pack_wrapped
 
 from halo.data.pipeline.map_cache_key import (
     map_cache_file_name,
@@ -67,68 +66,15 @@ def _pack_wrapped_with_document_lengths(examples: pa.Table, seq_length: int) -> 
     return packed.append_column("seq_lengths", lengths)
 
 
-def _best_fit_decreasing_bins(lengths: np.ndarray, seq_length: int) -> list[list]:
-    """TRL's best-fit-decreasing bins as ``[document ids, total length]``: documents longest first (ties in input
-    order), each into the fullest bin it fits, the oldest such bin first, else a new bin. TRL finds the fullest fit in
-    a segment tree; here the open spaces are the set bits of one int, so a search is a shift and a lowest-bit read."""
-    open_spaces = 1 << seq_length
-    bins_by_space: dict[int, deque] = defaultdict(deque)
-    bins: list[list] = []
-    for idx in np.argsort(-lengths, kind="stable").tolist():
-        length = int(lengths[idx])
-        above = open_spaces >> length
-        space = (above & -above).bit_length() - 1 + length
-        if space < seq_length:
-            bin_ = bins_by_space[space].popleft()
-            if not bins_by_space[space]:
-                open_spaces ^= 1 << space
-        else:
-            bin_ = [[], 0]
-            bins.append(bin_)
-        bin_[0].append(idx)
-        bin_[1] += length
-        space -= length
-        bins_by_space[space].append(bin_)
-        if space > 0:
-            open_spaces |= 1 << space
-    return bins
-
-
-def _pack_bfd_truncating(examples: pa.Table, seq_length: int) -> pa.Table:
-    """TRL's ``_pack_bfd`` with ``on_seq_length_overflow="truncate"``, row for row, without its per-batch Arrow passes
-    where a batch holds no empty or overlong document."""
-    columns = [column.chunks[0] for column in examples.combine_chunks().columns]
-    _check_if_columns_can_be_packed(columns)
-    lengths = pc.list_value_length(columns[0])
-    if lengths.null_count or pc.any(pc.equal(lengths, 0)).as_py():
-        non_empty = pc.greater(lengths, 0)
-        columns = [pc.filter(column, non_empty) for column in columns]
-        lengths = pc.filter(lengths, non_empty)
-    if pc.any(pc.greater(lengths, seq_length)).as_py():
-        columns = [pc.list_slice(column, 0, seq_length) for column in columns]
-        lengths = pc.list_value_length(columns[0])
-    bins = _best_fit_decreasing_bins(lengths.to_numpy(), seq_length)
-    order = np.fromiter((idx for ids, _ in bins for idx in ids), dtype=np.int64, count=len(lengths))
-    bin_lengths = np.cumsum([0] + [total for _, total in bins])
-    packed_columns = []
-    for column in columns:
-        taken = pc.take(column, order)
-        dtype = taken.offsets.type.to_pandas_dtype()
-        packed_columns.append(type(taken).from_arrays(bin_lengths.astype(dtype), taken.values))
-    documents_per_bin = np.cumsum([0] + [len(ids) for ids, _ in bins], dtype=np.int32)
-    seq_lengths = pa.ListArray.from_arrays(documents_per_bin, pc.take(lengths, order))
-    return pa.Table.from_arrays(packed_columns + [seq_lengths], names=examples.column_names + ["seq_lengths"])
-
-
 _TRL_PACKERS = {
-    "bfd": _pack_bfd_truncating,
+    "bfd": functools.partial(_pack_bfd, on_seq_length_overflow="truncate"),
     "bfd_split": functools.partial(_pack_bfd, on_seq_length_overflow="split"),
     "wrapped": _pack_wrapped_with_document_lengths,
 }
 
 
 def _pack_bfd_native(table: pa.Table, seq_length: int) -> pa.Table | None:
-    """:func:`_pack_bfd_truncating` of every ``_PACK_BATCH_ROWS`` rows of a table of one int32 id column, packed on all
+    """TRL's ``bfd`` pack of every ``_PACK_BATCH_ROWS`` rows of a table of one int32 id column, packed on all
     cores by the native extension; None where the extension is missing or the table is another shape."""
     native = load_native("fused_tokenize")
     if native is None or table.schema.names != ["input_ids"] or table.schema.types != [pa.list_(pa.int32())]:
@@ -236,11 +182,9 @@ def _load_inherited_callable(digest: str, cache_key: str) -> Callable:
 
 
 class _PickledOnceCallable:
-    """A multi-worker map callable that pickles itself once: ``datasets`` pickles the callable into each task serially,
-    about a second each for a captured tokenizer. Under the fork start method the workers take the parent's own copy,
-    registered here before the pool forks, so a task carries only the pickle's digest and no worker rebuilds the
-    tokenizer; other start methods send the bytes. ``cache_key`` rides along so the fingerprint ``datasets`` takes of
-    the task, which holds no helper's source, changes with the cache name."""
+    """A map callable pickled once, not per task (about a second each for a captured tokenizer): forked workers take the
+    parent's registered copy by digest, other start methods the bytes. ``cache_key`` rides along so the task's
+    fingerprint changes with the cache name."""
 
     def __init__(self, fn: Callable, fn_kwargs: dict | None, cache_key: str):
         self._fn = functools.partial(fn, **fn_kwargs) if fn_kwargs else fn

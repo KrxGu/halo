@@ -37,9 +37,8 @@ def _texts(rows: int, seed: int = 0) -> list[str]:
 @pytest.fixture(autouse=True)
 def _isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "hf_datasets"))
-    monkeypatch.setattr(fused_text, "_remembered", None)
-    monkeypatch.setattr(fused_text, "_announced", None)
-    monkeypatch.setattr(fused_text, "_early_key", None)
+    monkeypatch.setattr(fused_text, "_handoff", fused_text._Handoff())
+    monkeypatch.setenv("HALO_FUSED_TEXT", "1")  # the tests that bake the ordinary way set it to 0
 
 
 @pytest.fixture(scope="module")
@@ -200,7 +199,7 @@ def test_more_than_2_gib_of_text_loads_with_64_bit_offsets(tmp_path, tokenizer_d
     path = _write_groups(tmp_path / "l.parquet", _mixed_groups())
     config = _config(tokenizer_dir)
     _assert_same_as_ordinary(path, config, monkeypatch, fused_expected=True)
-    monkeypatch.setenv("HALO_FUSED_TEXT", "1")
+    monkeypatch.setenv("HALO_FUSED_TEXT", "1")  # the line above left it at 0
     load_tokenizer(config)
     loaded = load_input_dataset(PrepareDatasetArguments(input=path, output="unused"))["train"]
     assert loaded.data.schema.field("text").type == pa.large_string()
@@ -253,7 +252,6 @@ def test_test_size_and_hub_style_inputs_fall_back(tmp_path, tokenizer_dir, monke
 def test_load_tokenizer_twice_uses_the_latest_and_a_stale_one_is_ignored(tmp_path, tokenizer_dir, monkeypatch):
     path = _write(tmp_path / "m.parquet", _mixed_docs())
     config = _config(tokenizer_dir)
-    monkeypatch.setenv("HALO_FUSED_TEXT", "1")
     stale = load_tokenizer(config)
     current = load_tokenizer(config)
     loaded = load_input_dataset(PrepareDatasetArguments(input=path, output="unused"))["train"]
@@ -270,7 +268,6 @@ def test_encoder_built_from_the_tokenizer_file_is_used_only_while_it_describes_t
 ):
     path = _write(tmp_path / "b.parquet", _mixed_docs())
     config = _config(tokenizer_dir)
-    monkeypatch.setenv("HALO_FUSED_TEXT", "1")
     args = PrepareDatasetArguments(input=path, output="unused")
     load_tokenizer(config)
     assert load_input_dataset(args)["train"]._halo_fused.encoder._native is not None
@@ -294,7 +291,6 @@ def test_nfc_follows_tokenizers_unicode_tables_and_a_decoder_change_keeps_the_en
     docs = _mixed_docs() + ["a\u032c\u0d3b b\u0333\u0d3c c\u031d\u0c3c", "e\u0301 e\u0323\u0301 \u1e0b\u0323"]
     path = _write(tmp_path / "n.parquet", docs)
     config = _config(str(directory))
-    monkeypatch.setenv("HALO_FUSED_TEXT", "1")
     args = PrepareDatasetArguments(input=path, output="unused")
     tokenizer = load_tokenizer(config)
     tokenizer.backend_tokenizer.decoder = decoders.Metaspace()
@@ -312,7 +308,6 @@ def test_nfc_follows_tokenizers_unicode_tables_and_a_decoder_change_keeps_the_en
 def test_load_input_dataset_without_load_tokenizer_first(tmp_path, tokenizer_dir, monkeypatch):
     path = _write(tmp_path / "n.parquet", _mixed_docs())
     config = _config(tokenizer_dir)
-    monkeypatch.setenv("HALO_FUSED_TEXT", "1")
     loaded = load_input_dataset(PrepareDatasetArguments(input=path, output="unused"))["train"]
     assert getattr(loaded, "_halo_fused", None) is None
     tokenizer = load_tokenizer(config)
@@ -324,7 +319,7 @@ def test_load_input_dataset_without_load_tokenizer_first(tmp_path, tokenizer_dir
 def _early_bake(path, config, monkeypatch, change=None):
     """``(ids, early_ids_used)`` of a bake whose arguments exist before ``load_tokenizer``, so the Rust threads read the
     input beside the load; ``change`` runs between that load and the dataset load."""
-    monkeypatch.setenv("HALO_FUSED_TEXT", "1")
+    monkeypatch.setenv("HALO_FUSED_TEXT", "1")  # an ordinary bake before it left it at 0
     args = PrepareDatasetArguments(input=path, output="unused")
     tokenizer = load_tokenizer(config)
     if change:
@@ -357,7 +352,6 @@ def test_early_read_is_dropped_when_the_file_changes_or_the_tokenizer_does(tmp_p
 def test_ids_are_int32_and_only_an_unpacked_bake_keeps_the_mask(tmp_path, tokenizer_dir, monkeypatch, pack):
     path = _write(tmp_path / "w.parquet", _mixed_docs())
     config = _config(tokenizer_dir, pack_sequences=pack)
-    monkeypatch.setenv("HALO_FUSED_TEXT", "1")
     tokenizer = load_tokenizer(config)
     loaded = load_input_dataset(PrepareDatasetArguments(input=path, output="unused"))["train"]
     out = tokenize_dataset(loaded, tokenizer, config, "train")
