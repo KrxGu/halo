@@ -15,6 +15,7 @@ GT=native/gigatoken GT_SHA=5053ab0f5dcb03430d41951c120bf6a96531048741ff611f3e265
 if [ ! -f $GT/Cargo.toml ]; then
   curl -fsSL https://files.pythonhosted.org/packages/64/f6/ba85ab3fb76d27b8e9babf0244617ca3d4de331d5c0eabe413f1e297d278/gigatoken-0.9.0.tar.gz -o "$GT.tgz"
   echo "$GT_SHA  $GT.tgz" | sha256sum -c - && mkdir -p $GT && tar xzf "$GT.tgz" --strip-components=1 -C $GT
+  sed -i '1i cargo-features = ["profile-rustflags"]' $GT/Cargo.toml  # its profiling profile needs the unstable feature
 fi
 rustup toolchain install nightly --profile minimal --no-self-update
 export RUSTUP_TOOLCHAIN=nightly
