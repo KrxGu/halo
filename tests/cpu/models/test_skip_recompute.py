@@ -2,16 +2,28 @@
 unchecks one when the measured peak already fills the budget."""
 
 import pytest
+import torch
 from transformers.modeling_layers import GradientCheckpointingLayer
 
-from halo.models.skip_recompute import BUDGET_FRACTION, SkipRecompute
+import halo.models.skip_recompute as skip_recompute
+from halo.models.skip_recompute import BUDGET_FRACTION, SkipRecompute, step_speedups_auto
 
 
 def _policy(saved: dict[int, int]) -> SkipRecompute:
     policy = SkipRecompute.__new__(SkipRecompute)
     policy.layers = [GradientCheckpointingLayer() for _ in range(4)]
     policy.saved = saved
+    policy.unchecked, policy.plans, policy.disabled = set(), {}, False
     return policy
+
+
+def _cuda(monkeypatch, present=True, world_size=1):
+    for name in ("HALO_STEP_SPEEDUPS", "HALO_SKIP_RECOMPUTE", "HALO_LAYER_CUDA_GRAPHS"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: present)
+    monkeypatch.setattr(skip_recompute, "get_global_world_size", lambda: world_size)
+    for name in ("synchronize", "empty_cache"):
+        monkeypatch.setattr(torch.cuda, name, lambda *a: None)
 
 
 def test_unchecks_the_smallest_layers_that_fit():
@@ -33,6 +45,62 @@ def test_graphs_fit_when_their_scaled_saved_sets_fit_the_free_memory():
     policy.free, policy.measured_tokens = 4, 4096
     assert not policy._graphs_fit(4096)  # 6 > 4
     assert policy._graphs_fit(2048)  # 3 <= 4
+
+
+@pytest.mark.parametrize(
+    ("env", "present", "world_size", "expected"),
+    [
+        ({}, True, 1, True),
+        ({"HALO_STEP_SPEEDUPS": "auto"}, True, 1, True),
+        ({"HALO_STEP_SPEEDUPS": "0"}, True, 1, False),
+        ({"HALO_STEP_SPEEDUPS": "off"}, True, 1, False),
+        ({"HALO_SKIP_RECOMPUTE": "0"}, True, 1, False),
+        ({"HALO_SKIP_RECOMPUTE": "1"}, True, 1, False),
+        ({"HALO_LAYER_CUDA_GRAPHS": "1"}, True, 1, False),
+        ({}, False, 1, False),
+        ({}, True, 2, False),
+    ],
+)
+def test_the_automatic_choice_is_on_for_one_cuda_process_unless_turned_off_or_replaced(
+    monkeypatch, env, present, world_size, expected
+):
+    _cuda(monkeypatch, present, world_size)
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    assert step_speedups_auto() is expected
+
+
+def _step_that_runs_out_of_memory(times: int):
+    calls = []
+
+    def step():
+        calls.append(1)
+        if len(calls) <= times:
+            raise torch.OutOfMemoryError("out of memory")
+        return "loss"
+
+    return step, calls
+
+
+def test_a_skip_trial_that_runs_out_of_memory_is_redone_fully_checkpointed(monkeypatch):
+    _cuda(monkeypatch)
+    policy = _policy({0: 1})
+    step, calls = _step_that_runs_out_of_memory(1)
+    assert policy._auto(step, 4096, lambda: None) == "loss"
+    assert len(calls) == 2 and policy.disabled
+    assert all(layer.gradient_checkpointing for layer in policy.layers)
+
+
+def test_a_graph_trial_that_runs_out_of_memory_is_redone_without_graphs(monkeypatch):
+    _cuda(monkeypatch)
+    policy = _policy({0: 1})
+    policy.free, policy.measured_tokens = 10, 4096
+    policy.plans[4096] = {"skip": [1.0, 1.0], "graphs": [], "pick": None}
+    step, calls = _step_that_runs_out_of_memory(1)
+    cleared = []
+    assert policy._auto(step, 4096, lambda: cleared.append(1)) == "loss"
+    assert len(calls) == 2 and cleared and policy.plans[4096]["pick"] == "skip"
+    assert not skip_recompute.auto_graphs[0] and not policy.disabled
 
 
 if __name__ == "__main__":
