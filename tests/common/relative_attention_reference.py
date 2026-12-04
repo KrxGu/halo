@@ -10,7 +10,7 @@ import torch
 from peft import LoraConfig, get_peft_model
 from triton.runtime.interpreter import InterpretedFunction
 
-import halo.models.attention.inkling2_relative_flex as relative_flex
+import halo.kernels.relative_attention as relative_attention
 from halo.models.attention.inkling2_relative_flex import (
     INKLING2_RELATIVE_FLEX,
     inkling2_relative_flex_attention,
@@ -56,7 +56,7 @@ def _dense(q, k, v, bias, sinks, position_ids, padding, window, scale):
 def interpreted_attention_findings() -> list[str]:
     findings = []
     for tiles in _TILES:
-        relative_flex.DEFAULT_TILES = tiles
+        relative_attention.DEFAULT_TILES = tiles
         for case in _CASES:
             batch, heads, kv_heads, length, dim, extent, window, documents, left_pad = case
             generator = torch.Generator().manual_seed(7)
