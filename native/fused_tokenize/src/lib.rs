@@ -1,6 +1,6 @@
 //! Parallel parquet text-column decode and the id assembly that feeds Halo's text tokenization.
 //!
-//! `decode_text` reads the BYTE_ARRAY column chunks (one per row group) of a v1-data-page parquet file (snappy or
+//! `decode_text` reads the BYTE_ARRAY column chunks (one per row group) of a v1-data-page parquet file (snappy, zstd or
 //! uncompressed; PLAIN, PLAIN_DICTIONARY or RLE_DICTIONARY values; at most one definition level) on rayon, and returns the
 //! documents twice: concatenated (the Arrow string buffer) and each followed by a NUL (a gigatoken BytesSource).
 //! Anything else raises, and the Python side falls back to pyarrow. `assemble` turns gigatoken's flat ids and

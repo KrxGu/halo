@@ -139,7 +139,6 @@ def test_every_document_null_or_empty_still_fails_like_the_ordinary_path(tmp_pat
     ("name", "docs", "kwargs"),
     [
         ("nul_byte", [*_texts(50), "a\0b", *_texts(50, seed=3)], {}),
-        ("zstd", _texts(100), {"compression": "zstd"}),
         ("gzip", _texts(100), {"compression": "gzip"}),
         ("page_v2", _texts(100), {"data_page_version": "2.0"}),
     ],
@@ -183,6 +182,14 @@ def test_many_equal_row_groups_and_uncompressed_ones(tmp_path, tokenizer_dir, mo
     for kwargs in ({"row_group_size": 10}, {"row_group_size": 33, "compression": "none"}):
         path = _write(tmp_path / "r.parquet", _texts(100), **kwargs)
         _assert_same_as_ordinary(path, _config(tokenizer_dir), monkeypatch, fused_expected=True)
+
+
+@pytest.mark.parametrize("level", [1, 19])
+def test_zstd_row_groups_match_the_ordinary_path(tmp_path, tokenizer_dir, monkeypatch, level):
+    path = _write_groups(tmp_path / "z.parquet", _mixed_groups(), compression="zstd", compression_level=level)
+    _assert_same_as_ordinary(path, _config(tokenizer_dir), monkeypatch, fused_expected=True)
+    path = _write(tmp_path / "zs.parquet", _mixed_docs(), compression="zstd", data_page_size=2048)  # many pages
+    _assert_same_as_ordinary(path, _config(tokenizer_dir), monkeypatch, fused_expected=True)
 
 
 def test_a_nul_byte_in_a_later_row_group_falls_back(tmp_path, tokenizer_dir, monkeypatch):

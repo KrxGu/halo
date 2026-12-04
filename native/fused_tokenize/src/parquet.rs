@@ -1,5 +1,6 @@
-//! Minimal parquet column-chunk reader: thrift page headers, snappy, PLAIN and dictionary BYTE_ARRAY values.
+//! Minimal parquet column-chunk reader: thrift page headers, snappy and zstd, PLAIN and dictionary BYTE_ARRAY values.
 use memmap2::Mmap;
+use std::io::Read;
 use rayon::prelude::*;
 
 pub struct PageOut {
@@ -215,7 +216,15 @@ fn decompress(raw: &[u8], codec: u8, expected: usize) -> Result<Vec<u8>, String>
     if codec == 0 {
         return Ok(raw.to_vec());
     }
-    let out = snap::raw::Decoder::new().decompress_vec(raw).map_err(|e| e.to_string())?;
+    let out = if codec == 2 {
+        // bounded by the page header's size, so a damaged frame cannot grow without limit
+        let mut out = Vec::with_capacity(expected.min(1 << 28));
+        let frame = zstd::stream::read::Decoder::new(raw).map_err(|e| e.to_string())?;
+        frame.take(expected as u64 + 1).read_to_end(&mut out).map_err(|e| e.to_string())?;
+        out
+    } else {
+        snap::raw::Decoder::new().decompress_vec(raw).map_err(|e| e.to_string())?
+    };
     if out.len() != expected {
         return Err("page size mismatch".into());
     }
@@ -281,7 +290,7 @@ fn decode_page(h: &Header, raw: &[u8], codec: u8, max_def: u8, dict: Option<&Dic
     Ok(PageOut { data, lens, valid, n_valid })
 }
 
-/// One column chunk: `(offset, size, num_values, codec)`, codec 0 uncompressed, 1 snappy.
+/// One column chunk: `(offset, size, num_values, codec)`, codec 0 uncompressed, 1 snappy, 2 zstd.
 pub type Chunk = (u64, u64, u64, u8);
 
 fn decode_chunk(map: &[u8], (offset, size, num_values, codec): Chunk, max_def: u8) -> Result<Vec<PageOut>, String> {

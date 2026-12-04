@@ -67,7 +67,7 @@ class _Decoded:
     encoder: Any
 
 
-_CODECS = {"UNCOMPRESSED": 0, "SNAPPY": 1}  # the native decoder's codec numbers
+_CODECS = {"UNCOMPRESSED": 0, "SNAPPY": 1, "ZSTD": 2}  # the native decoder's codec numbers
 
 
 def _column_chunk(path: str, text_field: str):
