@@ -16,6 +16,7 @@ snap = "1.1"
 zstd = "0.13"
 memmap2 = "0.9"
 memchr = "2.7"
+serde_json = { version = "1", features = ["raw_value"] }
 
 [profile.release]
 opt-level = 3
