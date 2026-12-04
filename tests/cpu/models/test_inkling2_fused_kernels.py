@@ -6,31 +6,21 @@ looped layers, and with LoRA."""
 
 import importlib.util
 import os
-from collections import Counter
-from contextlib import contextmanager
 from types import SimpleNamespace
 
 import pytest
 import torch
 import transformers.models.inkling2_loop.modeling_inkling2_loop as loop_modeling
-from peft import LoraConfig, get_peft_model
-from triton.runtime.interpreter import InterpretedFunction
 
 import halo.kernels.l2_clip as l2_clip_module
 from halo.kernels.fused_flag import fused_flag
 from halo.kernels.softcapped_swiglu import softcapped_swiglu
 from halo.models.attention.inkling2_relative_flex import _fuses_attention
 from halo.models.families import inkling2 as family
-from tests.common.inkling2 import (
-    TINY_INKLING2_LOOP_TEXT,
-    excite_messages,
-    tiny_inkling2_loop_config,
-)
+from tests.common.inkling2 import tiny_inkling2_loop_config
 from tests.common.repo import probe_findings
-from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 FLAG = "HALO_INKLING2_FUSED"
-KERNEL_MODULES = ("softcapped_swiglu", "l2_clip", "short_conv", "inkling2_residual_read", "inkling2_message_gate")
 _MARKER = "FUSED_KERNEL_FINDINGS:"
 _PROBE = f"""
 import os
@@ -42,9 +32,6 @@ print({_MARKER!r} + "|".join({{check}}({{args}})))
 _EXTREMES = (-1e4, -100.0, -25.0, -4.0, -1.0, -1e-6, 0.0, 1e-6, 1.0, 4.0, 25.0, 100.0, 1e4)
 # rtol, and atol as a fraction of the largest reference value: a bf16 rounding flip moves an entry by 2**-8.
 _TOLERANCE = {torch.float32: (1e-4, 1e-5), torch.bfloat16: (2e-2, 2e-2)}
-# A model's gradients: rtol and atol fraction. The kernels sum in another order than eager does; the fused SwiGLU's
-# fp32 tanh differs from eager's in the last bits.
-_MODEL_TOLERANCE = (1e-3, 1e-4)
 
 
 class _KernelRan(Exception):
@@ -110,7 +97,7 @@ def test_the_read_the_gate_and_the_convolution_pick_their_kernels_by_shape(monke
     _interpreted(monkeypatch)
     blocks, partial, queries = torch.zeros(1, 3, 4, 8), torch.zeros(1, 3, 8), torch.zeros(4, 8)
     assert family._fuses_read(blocks, partial, queries)
-    assert not family._fuses_read(torch.zeros(1, 3, 7, 8), partial, queries)
+    assert not family._fuses_read(torch.zeros(1, 3, 8, 8), partial, queries)
     assert not family._fuses_read(blocks, partial, torch.zeros(5, 8))
     assert not family._fuses_read(blocks, partial.double(), queries)
     assert not family._fuses_read(blocks, partial[:, :2], queries)
@@ -141,20 +128,10 @@ def test_the_attention_kernel_needs_a_head_width_it_tiles_and_whole_head_groups(
     assert not _fuses_attention(q, kv, kv.double(), bias, sinks)
 
 
-@contextmanager
 def _launches():
-    """The kernel modules launched from, counted over the block."""
-    launched, run = Counter(), InterpretedFunction.run
+    from tests.common.relative_attention_reference import launches
 
-    def counting(self, *args, **kwargs):
-        launched[self.fn.__module__.rsplit(".", 1)[-1]] += 1
-        return run(self, *args, **kwargs)
-
-    InterpretedFunction.run = counting
-    try:
-        yield launched
-    finally:
-        InterpretedFunction.run = run
+    return launches()
 
 
 def _close(got: torch.Tensor, want: torch.Tensor, rtol: float, atol_fraction: float) -> bool:
@@ -292,37 +269,8 @@ def swiglu_findings(dtype_name: str) -> list[str]:
     return found
 
 
-def _loss_and_grads(value: str, lora: bool, seq: int):
-    os.environ[FLAG] = value
-    torch.manual_seed(0)
-    model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])
-    assert TINY_INKLING2_LOOP_TEXT["loop_num_passes"] == 3
-    excite_messages(model)
-    if lora:
-        model = get_peft_model(
-            model, LoraConfig(r=4, lora_alpha=8, target_modules=r".*self_attn\.(q|k|v|o)_proj\.linear")
-        )
-    model.train().gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": True})
-    ids = torch.randint(0, TINY_INKLING2_LOOP_TEXT["vocab_size"], (1, seq), generator=torch.Generator().manual_seed(1))
-    with _launches() as launched:
-        loss = model(input_ids=ids, labels=ids).loss
-        loss.backward()
-    return launched, loss.detach(), {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
-
-
-def model_findings(lora: str) -> list[str]:
-    """In the interpreter: a tiny Inkling-2-Mini trained a step with the switch off and on, with LoRA or not; every kernel
-    must have run on, none off, and loss and gradients agree."""
-    family.apply_inkling2_patches()
-    use_lora, seq, found = lora == "lora", 17 if lora == "lora" else 24, []
-    (ran_off, want_loss, want), (ran_on, got_loss, got) = (_loss_and_grads(value, use_lora, seq) for value in "01")
-    if any(ran_off.get(name) for name in KERNEL_MODULES) or not all(ran_on.get(name) for name in KERNEL_MODULES):
-        found.append(f"kernel launches {dict(ran_off)} with the switch off, {dict(ran_on)} on")
-    if not want or got.keys() != want.keys():
-        return [*found, "gradient sets differ"]
-    if not _close(got_loss, want_loss, 1e-5, 0.0):
-        found.append(f"loss {got_loss.item()} vs {want_loss.item()}")
-    return found + [f"grad {n}" for n in want if not _close(got[n], want[n], *_MODEL_TOLERANCE)]
+def kernel_findings(dtype_name: str) -> list[str]:
+    return module_findings(dtype_name) + swiglu_findings(dtype_name)
 
 
 def _findings(check: str, arg: str) -> list[str]:
@@ -330,14 +278,8 @@ def _findings(check: str, arg: str) -> list[str]:
 
 
 @pytest.mark.parametrize("dtype_name", ["float32", "bfloat16"])
-@pytest.mark.parametrize("check", ["module_findings", "swiglu_findings"])
-def test_the_kernels_match_the_upstream_code(check, dtype_name):
-    assert _findings(check, dtype_name) == []
-
-
-@pytest.mark.parametrize("lora", ["full", "lora"])
-def test_a_model_trains_the_same_with_the_switch_on(lora):
-    assert _findings("model_findings", lora) == []
+def test_the_kernels_match_the_upstream_code(dtype_name):
+    assert _findings("kernel_findings", dtype_name) == []
 
 
 if __name__ == "__main__":

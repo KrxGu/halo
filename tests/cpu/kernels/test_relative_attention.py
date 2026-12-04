@@ -1,7 +1,7 @@
 #!/usr/bin/env python
 """Inkling 2's Triton attention kernels under Triton's interpreter, against the dense computation: outputs and gradients
 with a sliding window, packed documents, left padding, grouped KV heads and a relative extent shorter than the row; and
-a looped model with LoRA, reentrant checkpointing and a packed row trained as on eager."""
+a looped model with LoRA, reentrant checkpointing and a packed row trained as on eager, every fused kernel on."""
 
 import pytest
 

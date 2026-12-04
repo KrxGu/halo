@@ -3,9 +3,12 @@ eager computation it stands for: outputs and the gradients of the queries, keys,
 packed, windowed and left-padded rows. Imported only by a process that set ``TRITON_INTERPRET=1`` before Triton loaded."""
 
 import os
+from collections import Counter
+from contextlib import contextmanager
 
 import torch
 from peft import LoraConfig, get_peft_model
+from triton.runtime.interpreter import InterpretedFunction
 
 import halo.models.attention.inkling2_relative_flex as relative_flex
 from halo.models.attention.inkling2_relative_flex import (
@@ -91,13 +94,42 @@ def interpreted_attention_findings() -> list[str]:
     return findings
 
 
+KERNEL_MODULES = (
+    "relative_attention", "softcapped_swiglu", "l2_clip", "short_conv", "inkling2_residual_read", "inkling2_message_gate"
+)
+# Half the tiny model's layers, one looped pair: the interpreter's cost is its kernel launches.
+_SMALL_MODEL = {
+    "num_hidden_layers": 4,
+    "n_layers_per_attn_res_block": 2,
+    "loop_layer_index_start": 1,
+    "loop_layer_index_end": 3,
+}
+
+
+@contextmanager
+def launches():
+    """The kernel modules launched from, counted over the block."""
+    launched, run = Counter(), InterpretedFunction.run
+
+    def counting(self, *args, **kwargs):
+        launched[self.fn.__module__.rsplit(".", 1)[-1]] += 1
+        return run(self, *args, **kwargs)
+
+    InterpretedFunction.run = counting
+    try:
+        yield launched
+    finally:
+        InterpretedFunction.run = run
+
+
 def interpreted_model_findings() -> list[str]:
-    """Inkling-2-Mini's tiny model with LoRA on its attention (the relative logits included), reentrant checkpointing and
-    a packed row: the logits and every adapter gradient on the Triton kernels against eager attention."""
+    """Inkling-2-Mini's tiny model with LoRA on its attention (the relative logits included), reentrant checkpointing, three
+    passes of its looped layers and a packed row: the logits and every adapter gradient with the switch on (every fused
+    kernel run, the attention's among them) against off (eager attention, no kernel)."""
     apply_inkling2_patches()
     register_inkling2_relative_flex()
     torch.manual_seed(0)
-    model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])
+    model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"], overrides=_SMALL_MODEL)
     excite_messages(model)
     target = r".*self_attn\.(q_proj|k_proj|v_proj|relative_position_bias|o_proj)\.linear"
     model = get_peft_model(model, LoraConfig(r=4, lora_alpha=8, target_modules=target, init_lora_weights=False))
@@ -111,13 +143,17 @@ def interpreted_model_findings() -> list[str]:
         os.environ["HALO_INKLING2_FUSED"] = flag
         model.config._attn_implementation = implementation
         model.zero_grad(set_to_none=True)
-        logits = model(input_ids=ids, position_ids=position_ids, use_cache=False).logits
-        logits.float().square().mean(-1).sum().backward()
-        return logits.detach(), {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+        with launches() as launched:
+            logits = model(input_ids=ids, position_ids=position_ids, use_cache=False).logits
+            logits.float().square().mean(-1).sum().backward()
+        grads = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+        return launched, logits.detach(), grads
 
-    want_logits, want = run("eager", "0")
-    got_logits, got = run(INKLING2_RELATIVE_FLEX, "1")
+    ran_off, want_logits, want = run("eager", "0")
+    ran_on, got_logits, got = run(INKLING2_RELATIVE_FLEX, "1")
     findings = []
+    if any(ran_off.get(name) for name in KERNEL_MODULES) or not all(ran_on.get(name) for name in KERNEL_MODULES):
+        findings.append(f"kernel launches {dict(ran_off)} with the switch off, {dict(ran_on)} on")
     if want.keys() != got.keys() or not any("relative_position_bias" in n for n in got):
         findings.append(f"gradient sets differ: {sorted(want.keys() ^ got.keys())}")
     gap = ((got_logits - want_logits).abs().max() / want_logits.abs().max()).item()
