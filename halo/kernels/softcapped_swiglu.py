@@ -11,7 +11,15 @@ import torch
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
-from triton.language.extra.libdevice import tanh
+
+
+@triton.jit
+def tanh(x):
+    """Without ``libdevice.tanh``, which the Triton interpreter lacks; absolute error about 6e-8, far under the bf16
+    rounding of the result."""
+    e = tl.exp(-2.0 * tl.abs(x))
+    t = (1.0 - e) / (1.0 + e)
+    return tl.where(x < 0, -t, t)
 
 
 @triton.jit
