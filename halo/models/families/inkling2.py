@@ -103,11 +103,7 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
         gain = self.message_gate_proj(gate_hidden_states.to(self.message_gate_proj.weight.dtype))
         return gate_mix(hidden_states, message, forget, gain)
     hidden_states, message = hidden_states.float(), message.float()
-    if fused_flag("HALO_INKLING2_FUSED_NORM"):  # the two norms are one launch over the pair's rows
-        pair = torch.stack([hidden_states, message], dim=-2)
-        gate_hidden_states = unweighted_rms_norm(pair, self.norm.eps, torch.float32).flatten(-2)
-    else:
-        gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
+    gate_hidden_states = torch.cat([_fp32_norm(self.norm, hidden_states), _fp32_norm(self.norm, message)], dim=-1)
     gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()
     forget_gate = torch.tanh(_gate_projection(self.forget_gate_proj, gate_hidden_states))
     message_gate = torch.tanh(_gate_projection(self.message_gate_proj, gate_hidden_states))
