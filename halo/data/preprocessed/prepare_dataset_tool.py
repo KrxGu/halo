@@ -98,7 +98,6 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     apply_tokenizer_overrides(tokenizer, config)
     remember_tokenizer(tokenizer, config)
 
-    logger.info(f"Tokenizer vocab size: {len(tokenizer)}")
     logger.info(f"Pad token: {tokenizer.pad_token}")
     logger.info(f"EOS token: {tokenizer.eos_token}")
 

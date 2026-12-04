@@ -5,7 +5,6 @@ the ids are used only if the loaded tokenizer then proves to be the file the enc
 cannot be proven exact returns None, and the caller runs the ordinary load and tokenize."""
 
 import hashlib
-import json
 import logging
 import os
 import threading
@@ -28,7 +27,6 @@ logger = logging.getLogger(__name__)
 
 _remembered: tuple[PreTrainedTokenizer, Any] | None = None
 _build: Any = None
-_build_path: str | None = None
 _announced: Any = None
 _early_key: tuple | None = None
 
@@ -51,11 +49,11 @@ def start_encoder_build(config: Any) -> None:
     (no GIL), so it is ready when the load ends, and decodes and encodes the announced input beside it when the native
     route can take it. ``load_fused`` takes the encoder only if it matches the loaded tokenizer, and the ids only if
     the input is still the file read."""
-    global _build, _build_path, _announced, _early_key
+    global _build, _announced, _early_key
     args, _announced = _announced, None
     native = load_native("fused_tokenize")
     path = os.path.join(str(config.model_name_or_path), "tokenizer.json")
-    _build, _build_path, _early_key = None, path, None
+    _build = _early_key = None
     if native and env_flag("HALO_FUSED_TEXT", True) and config.mode == "text" and os.path.isfile(path):
         found = _eligible(args, config) if args is not None else None
         if found:
@@ -72,28 +70,13 @@ def _input_key(found: tuple, config: Any) -> tuple:
     return path, config.text_field, stamp, chunk
 
 
-def _ids_view(node: Any) -> Any:
-    """A tokenizer JSON without what cannot change an id: the decoder, truncation and padding."""
-    if isinstance(node, dict):
-        return {k: _ids_view(v) for k, v in node.items() if k not in ("decoder", "truncation", "padding")}
-    return [_ids_view(v) for v in node] if isinstance(node, list) else node
-
-
 def _prebuilt_encoder(tokenizer: PreTrainedTokenizer) -> Any:
-    """The encoder :func:`start_encoder_build` built when the file it read is the loaded tokenizer's own JSON: byte for
-    byte (as ``tokenizers`` saves it), or the same in everything that decides ids (normalizer, pre-tokenizer, model, added
-    tokens, post-processor), as a loaded tokenizer whose file has other whitespace or a decoder of its own leaves it. Else None."""
-    global _build, _build_path
-    build, path, _build, _build_path = _build, _build_path, None, None
+    """The encoder :func:`start_encoder_build` built when the file it read is, less its formatting whitespace, byte for
+    byte the loaded tokenizer's own JSON (as ``tokenizers`` saves it), else None."""
+    global _build
+    build, _build = _build, None
     try:
-        if not build:
-            return None
-        loaded = tokenizer.backend_tokenizer.to_str(pretty=True)
-        with open(path, encoding="utf-8", newline="") as f:
-            text = f.read()
-        if text != loaded and _ids_view(json.loads(text)) != _ids_view(json.loads(loaded)):
-            text = loaded  # the encoder is refused below: it was built from another file
-        return build.finish(text)  # compares the text with the file it read, byte for byte
+        return build.finish(tokenizer.backend_tokenizer.to_str()) if build else None
     except Exception as exc:  # the loaded tokenizer is not its file, or the file does not build: build the usual way
         logger.info("Encoder built from the tokenizer file not used (%s).", exc)
         return None
@@ -284,8 +267,7 @@ def tokenize_fused(dataset: Dataset, tokenizer: PreTrainedTokenizer, config: Any
             return None
         eos = tokenizer.eos_token_id if add_eos else -1
         # int32 ids (half the bytes to write and read) when every id fits; a packed artifact drops the mask first thing.
-        wide = max(int(flat.max(initial=0)), eos) >= 2**31
-        values, mask, offsets = native.assemble(flat, counts, cap, eos, wide, not config.pack_sequences)
+        values, mask, offsets = native.assemble(flat, counts, cap, eos, not config.pack_sequences)
     except Exception as exc:
         logger.warning("Fused tokenization failed (%s: %s): tokenizing with the map.", type(exc).__name__, exc)
         return None
