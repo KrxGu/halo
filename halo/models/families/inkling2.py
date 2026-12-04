@@ -178,24 +178,18 @@ def _softcapped_swiglu_forward(upstream):
 
 
 def _patch_fused_clip(modeling) -> None:
-    """Mini's L2 clips on :func:`l2_clip` (head widths that are a power of two, up to 1,024, with a scale of the heads'
-    shape), and the value norm on :func:`unweighted_rms_norm`."""
+    """Mini's L2 clips on :func:`l2_clip` and the value norm on :func:`unweighted_rms_norm`, for a head width that is a
+    power of two up to 1,024 and a scale of the heads' shape; the upstream forward otherwise."""
     fused = {
-        modeling.Inkling2LoopL2Clip: (True, lambda self, x: _l2_clip(x, self.threshold)),
-        modeling.Inkling2LoopScaledL2Clip: (
-            True,
-            lambda self, x, position_ids=None: _l2_clip(x, self.threshold, self.scale),
+        modeling.Inkling2LoopL2Clip: lambda self, x: _l2_clip(x, self.threshold),
+        modeling.Inkling2LoopScaledL2Clip: lambda self, x, position_ids=None: _l2_clip(x, self.threshold, self.scale),
+        modeling.Inkling2LoopLogScaledL2Clip: lambda self, x, position_ids: _l2_clip(
+            x, self.l2_clip.threshold, self.scale, _log_scale_tau(self.log_scale, position_ids)
         ),
-        modeling.Inkling2LoopLogScaledL2Clip: (
-            True,
-            lambda self, x, position_ids: _l2_clip(
-                x, self.l2_clip.threshold, self.scale, _log_scale_tau(self.log_scale, position_ids)
-            ),
-        ),
-        modeling.Inkling2LoopUnweightedRMSNorm: (False, lambda self, x: unweighted_rms_norm(x, self.eps, x.dtype)),
+        modeling.Inkling2LoopUnweightedRMSNorm: lambda self, x: unweighted_rms_norm(x, self.eps, x.dtype),
     }
-    for cls, (clip, run_fused) in fused.items():
-        patch_layer_forward(cls, _clip_forward(clip, run_fused, cls.forward))
+    for cls, forward in fused.items():
+        patch_layer_forward(cls, _clip_forward(forward, cls.forward))
 
 
 def _l2_clip(x, threshold, scale=None, tau=None):
@@ -204,16 +198,12 @@ def _l2_clip(x, threshold, scale=None, tau=None):
     return l2_clip(x, threshold, scale, tau)
 
 
-def _clip_forward(is_clip: bool, fused, upstream):
-    """``fused`` while the fused kernels can take the input, else the upstream forward."""
-
+def _clip_forward(fused, upstream):
     @functools.wraps(upstream)
     def forward(self, x, *args, **kwargs):
         scale = getattr(self, "scale", None)
-        ok = fused_flag(x, power_of_two=(x.shape[-1],) if is_clip else (), max_width=1024)
-        if is_clip:
-            ok = ok and x.dim() >= 2 and (scale is None or scale.shape == x.shape[-2:])
-        return (fused if ok else upstream)(self, x, *args, **kwargs)
+        ok = fused_flag(x, power_of_two=(x.shape[-1],), max_width=1024) and x.dim() >= 2
+        return (fused if ok and (scale is None or scale.shape == x.shape[-2:]) else upstream)(self, x, *args, **kwargs)
 
     return forward
 
