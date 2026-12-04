@@ -1,3 +1,3 @@
-rustc    rustc 1.100.1 (20ddd0171 2026-11-25)
-source   9b20c637fe888318ad7d5a1078460e199bcde853
-sha256   5c7be1f8a1eb3a9d074d4fd728b51abfda0aef842742608adf2ebace2b734a29  halo/_native/fused_tokenize.so
+rustc    rustc 1.102.0-nightly (5989b83b1 2026-12-03)
+source   00f7be2029a4f69fbe1b4923e3f8c50bc8d23350
+sha256   23133fd0c25d9a0b260ecc4ebfecccc5e6675b4541d0e2bf8a9299566d6432e7  halo/_native/fused_tokenize.so
