@@ -6,6 +6,7 @@ KV-cache decode step runs the eager attention."""
 from __future__ import annotations
 
 import logging
+import os
 from typing import NamedTuple
 
 import torch
@@ -14,6 +15,9 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_block_mask, flex_attention
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
+
+from halo.env import env_flag, env_str
+from halo.kernels.relative_attention import DEFAULT_TILES, RelativeAttention
 
 logger = logging.getLogger(__name__)
 
@@ -34,6 +38,34 @@ _ATTENTION_CLASSES = (
 # Backward tiles of the 16-bit head_dim-128 kernels: the defaults, with a score_mod reading a captured tensor, exceed
 # SM100's 227 KiB of shared memory per block. fp32 inputs keep the defaults, whose fp32 accumulation these tiles drop.
 _KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32}
+
+
+def _flex_options(dtype: torch.dtype) -> dict[str, int] | None:
+    """The kernel options, with ``HALO_INKLING2_FLEX_OPTIONS`` (``KEY=INT,...``, e.g. ``BLOCK_M1=64,num_warps=8``) over
+    the 16-bit backward tiles; read per call."""
+    if dtype == torch.float32:
+        return None
+    extra = env_str("HALO_INKLING2_FLEX_OPTIONS", "")
+    return {**_KERNEL_OPTIONS, **{k: int(v) for k, v in (item.split("=") for item in extra.split(",") if item)}}
+
+
+def _triton_tiles() -> dict[str, tuple[int, int, int, int]]:
+    """``DEFAULT_TILES`` with ``HALO_INKLING2_TRITON_TILES`` (``fwd=128x64x4x2,bwd=64x64x4x2``: query tile, key tile,
+    warps, stages) over it; read per call."""
+    tiles = dict(DEFAULT_TILES)
+    for item in env_str("HALO_INKLING2_TRITON_TILES", "").split(","):
+        if item:
+            name, shape = item.split("=")
+            if name not in tiles:
+                raise ValueError(f"HALO_INKLING2_TRITON_TILES names {name!r}; the kernels are {sorted(tiles)}.")
+            tiles[name] = tuple(int(n) for n in shape.split("x"))
+    return tiles
+
+
+def _uses_triton(query: torch.Tensor) -> bool:
+    """``HALO_INKLING2_TRITON_ATTN`` on a CUDA tensor, or on a CPU one under Triton's interpreter."""
+    return env_flag("HALO_INKLING2_TRITON_ATTN") and (query.is_cuda or os.environ.get("TRITON_INTERPRET") == "1")
+
 
 # FlexAttention's block-sparsity tile.
 _TILE = 128
@@ -114,6 +146,31 @@ def _row_block_masks(
     return block_masks
 
 
+def _row_reach(
+    position_ids: torch.Tensor, padding_mask: torch.Tensor | None, window: int | None, batch: int, length: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``(first, last, valid)``, int32 ``[batch, length]``: the first key each query reaches, the last query each key
+    is reached by, and the keys that are no padding. Cached on ``position_ids`` as the block masks are."""
+    cache = getattr(position_ids, _BLOCK_MASKS_ATTR, None)
+    if cache is None:
+        cache = {}
+        setattr(position_ids, _BLOCK_MASKS_ATTR, cache)
+    key = ("reach", window, batch, length)
+    entry = cache.get(key)
+    if entry is not None and entry[0] is padding_mask:
+        return entry[1]
+    first = _first_keys(position_ids, window, batch, length).contiguous()
+    index = torch.arange(length, device=first.device, dtype=torch.int32).expand(batch, -1).contiguous()
+    # ``first`` never decreases, so the queries reaching key ``j`` end where it passes ``j``.
+    last = torch.searchsorted(first, index, right=True, out_int32=True) - 1
+    if padding_mask is None:
+        valid = torch.ones(batch, length, dtype=torch.int32, device=first.device)
+    else:
+        valid = padding_mask.bool().to(torch.int32).contiguous()
+    cache[key] = (padding_mask, (first, last, valid))
+    return first, last, valid
+
+
 def _relative_score_mod(position_bias: torch.Tensor):
     """Adds the ``[1, heads, q_len, rel_extent]`` logits' entry at each score's distance, none at or past
     ``rel_extent``."""
@@ -125,6 +182,12 @@ def _relative_score_mod(position_bias: torch.Tensor):
         return torch.where(distance < extent, score + relative, score)
 
     return score_mod
+
+
+def _with_sinks(out: torch.Tensor, lse: torch.Tensor, sinks: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """A query with no key in reach has lse -inf, so a zero share: it attends to the sink alone, as on the eager path."""
+    sink_share = torch.sigmoid(lse - sinks.squeeze(-1).float())
+    return (out.float() * sink_share.unsqueeze(-1)).to(dtype).transpose(1, 2).contiguous()
 
 
 def inkling2_relative_flex_mask(batch_size: int, q_length: int, kv_length: int, **kwargs) -> torch.Tensor | None:
@@ -193,6 +256,13 @@ def inkling2_relative_flex_attention(
         position_ids = torch.arange(length, device=query.device).unsqueeze(0)
     if attention_mask is not None and attention_mask.dim() != 2:
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
+    if _uses_triton(query):
+        first, last, valid = _row_reach(position_ids, attention_mask, sliding_window, batch, length)
+        bias = position_bias if position_bias.stride(-1) == 1 else position_bias.contiguous()
+        out, lse = RelativeAttention.apply(
+            query.contiguous(), key.contiguous(), value.contiguous(), bias, first, last, valid, scaling, _triton_tiles()
+        )
+        return _with_sinks(out, lse, sinks, query.dtype), None
     block_masks = _row_block_masks(position_ids, attention_mask, sliding_window, batch, length)
     padding = max(_MIN_ROW_LENGTH - length, 0)
     if padding:
@@ -222,16 +292,13 @@ def inkling2_relative_flex_attention(
                 scale=scaling,
                 enable_gqa=key.shape[1] != query.shape[1],
                 return_aux=AuxRequest(lse=True),
-                kernel_options=None if query.dtype == torch.float32 else _KERNEL_OPTIONS,
+                kernel_options=_flex_options(query.dtype),
             )
             outputs.append(out)
             normalizers.append(aux.lse)
     out = torch.cat(outputs)[:, :, :length]
     lse = torch.cat(normalizers)[:, :, :length]
-    # A query with no key in reach has lse -inf, so a zero share: it attends to the sink alone, as on the eager path.
-    sink_share = torch.sigmoid(lse - sinks.squeeze(-1).float())
-    out = (out.float() * sink_share.unsqueeze(-1)).to(query.dtype)
-    return out.transpose(1, 2).contiguous(), None
+    return _with_sinks(out, lse, sinks, query.dtype), None
 
 
 def register_inkling2_relative_flex() -> str:
