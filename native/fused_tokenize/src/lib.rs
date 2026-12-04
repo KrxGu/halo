@@ -13,8 +13,8 @@ use rayon::prelude::*;
 use std::sync::Arc;
 use std::thread::JoinHandle;
 
-use gigatoken::load_tokenizer::hf::{load_hf_slice, HfTokenizer};
-use gigatoken::{encode_docs_ragged, Tokenizer, WorkerPool};
+use gigatoken_rs::load_tokenizer::hf::{load_hf_slice, HfTokenizer};
+use gigatoken_rs::{encode_docs_ragged, Tokenizer, WorkerPool};
 
 mod parquet;
 
@@ -45,7 +45,7 @@ fn alloc_bytes<'py>(py: Python<'py>, len: usize) -> PyResult<(Bound<'py, PyBytes
             return Err(PyErr::fetch(py));
         }
         let ptr = pyo3::ffi::PyBytes_AsString(raw) as *mut u8;
-        Ok((Bound::from_owned_ptr(py, raw).downcast_into_unchecked::<PyBytes>(), BufPtr(ptr)))
+        Ok((Bound::from_owned_ptr(py, raw).cast_into_unchecked::<PyBytes>(), BufPtr(ptr)))
     }
 }
 
