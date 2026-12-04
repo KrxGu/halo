@@ -172,6 +172,20 @@ def test_load_tokenizer_twice_uses_the_latest_and_a_stale_one_is_ignored(tmp_pat
     assert loaded._halo_fused is None  # the fused ids were taken once
 
 
+def test_encoder_built_from_the_tokenizer_file_is_used_only_while_it_describes_the_loaded_tokenizer(
+    tmp_path, tokenizer_dir, monkeypatch
+):
+    path = _write(tmp_path / "b.parquet", _mixed_docs())
+    config = _config(tokenizer_dir)
+    monkeypatch.setenv("HALO_FUSED_TEXT", "1")
+    args = PrepareDatasetArguments(input=path, output="unused")
+    load_tokenizer(config)
+    assert load_input_dataset(args)["train"]._halo_fused.encoder._native is not None
+    load_tokenizer(config).add_tokens(["<added after the load>"])
+    changed = load_input_dataset(args)["train"]
+    assert changed._halo_fused.encoder._native is None  # built the usual way, from the loaded tokenizer
+
+
 def test_load_input_dataset_without_load_tokenizer_first(tmp_path, tokenizer_dir, monkeypatch):
     path = _write(tmp_path / "n.parquet", _mixed_docs())
     config = _config(tokenizer_dir)
