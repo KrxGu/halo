@@ -1,0 +1,183 @@
+"""Leave decoder layers unchecked where measured free memory holds their saved activations, a looped layer's on every
+pass, so their forward is not run again in backward (``HALO_SKIP_RECOMPUTE``, or ``HALO_STEP_SPEEDUPS``, on by default
+for one CUDA process). A step larger than any measured runs fully checkpointed first; one that runs out of memory
+unchecked is redone checkpointed, policy off."""
+
+from __future__ import annotations
+
+import functools
+import gc
+import logging
+import time
+from collections.abc import Callable
+
+import torch
+from torch.utils.checkpoint import set_checkpoint_early_stop
+from transformers.modeling_layers import GradientCheckpointingLayer
+
+from halo.env import env_flag, env_str, parse_flag
+from halo.models.gradient_checkpointing import in_backward_pass, sizing_kept_sets
+from halo.models.gradient_checkpointing_plan import plan_layers
+from halo.models.layer_cuda_graphs import auto_graphs, release_layer_cuda_graphs
+from halo.runtime.ranks import get_global_world_size
+
+logger = logging.getLogger(__name__)
+
+# Device share the peak plus the saved sets may fill; the rest is the allocator's fragmentation and non-torch memory.
+BUDGET_FRACTION = 0.8
+
+
+# A graphed step may be at most this factor slower than the best skip step and still be kept: it needs less CPU.
+GRAPH_SLACK = 1.1
+
+
+def step_speedups_auto() -> bool:
+    """Per step size, skip-recompute, or layer graphs where a timed trial shows a gain. On by default for one CUDA
+    process; ``HALO_STEP_SPEEDUPS=0`` turns it off, and any explicit ``HALO_SKIP_RECOMPUTE`` or
+    ``HALO_LAYER_CUDA_GRAPHS`` replaces it."""
+    choice = env_str("HALO_STEP_SPEEDUPS", "").strip()
+    explicit = any(env_str(name, "").strip() for name in ("HALO_SKIP_RECOMPUTE", "HALO_LAYER_CUDA_GRAPHS"))
+    if explicit or (choice and parse_flag(choice) is False):
+        return False
+    return torch.cuda.is_available() and get_global_world_size() == 1
+
+
+def skip_recompute_enabled() -> bool:
+    return env_flag("HALO_SKIP_RECOMPUTE") or step_speedups_auto()
+
+
+class SkipRecompute:
+    def __init__(self, model: torch.nn.Module):
+        self.layers: list[GradientCheckpointingLayer] = plan_layers(model)
+        self.unchecked: set[int] = set()
+        self.saved: dict[int, int] = {}
+        self.measured_tokens = 0
+        self.free = 0
+        self.plans: dict[int, dict] = {}
+        self.measuring = False
+        self.disabled = not self.layers
+        self._wrapped = False
+
+    def run(self, step: Callable, tokens: int, zero_grad: Callable):
+        """``step()`` under the current policy; ``zero_grad`` clears a half-finished step's gradients."""
+        if self.disabled or not skip_recompute_enabled() or not torch.cuda.is_available():
+            self._set(set())
+            return step()
+        self._wrap()
+        if tokens > self.measured_tokens:
+            self._graphs(False)  # pools held now would distort the measured peak and crowd the larger step
+            self._set(set())
+            self.saved, self.measuring = {}, True
+            torch.cuda.reset_peak_memory_stats()
+            sizing_kept_sets[0] = True
+            try:
+                # A non-reentrant recompute stops early, before the layer's saved set is complete.
+                with set_checkpoint_early_stop(False):
+                    loss = step()
+            finally:
+                self.measuring = sizing_kept_sets[0] = False
+            self.measured_tokens = tokens
+            if not self.saved:
+                logger.warning("HALO_SKIP_RECOMPUTE measured no recompute: nothing is skipped.")
+            self._decide(torch.cuda.max_memory_allocated(), torch.cuda.get_device_properties(0).total_memory)
+            return loss
+        return self._auto(step, tokens, zero_grad) if step_speedups_auto() else self._skip_step(step, zero_grad)
+
+    def _skip_step(self, step: Callable, zero_grad: Callable):
+        self._graphs(False)
+        self._set(self.unchecked)
+        try:
+            return step()
+        except torch.OutOfMemoryError:
+            logger.warning("Out of memory with layers unchecked: redoing the step fully checkpointed, policy off.")
+        # Outside the handler: the exception's traceback holds the failed step's activations.
+        self.disabled = True
+        self._set(set())
+        zero_grad()
+        gc.collect()
+        torch.cuda.empty_cache()
+        return step()
+
+    def _auto(self, step: Callable, tokens: int, zero_grad: Callable):
+        """Per step size: two timed skip steps, then, if the graphs fit the free memory, three timed graphed steps (a
+        capture, two replays); the graphs stay unless they lose, else their pools are freed."""
+        plan = self.plans.setdefault(tokens, {"skip": [], "graphs": [], "pick": None})
+        mode = plan["pick"]
+        if mode is None:
+            if len(plan["skip"]) < 2:
+                mode = "skip"
+            elif len(plan["graphs"]) < 3 and self._graphs_fit(tokens):
+                mode = "graphs"
+            else:
+                won = plan["graphs"] and min(plan["graphs"][-2:]) <= GRAPH_SLACK * min(plan["skip"])
+                mode = plan["pick"] = "graphs" if won else "skip"
+        graphed = mode == "graphs"
+        if graphed:
+            self._graphs(True)
+            self._set(set())
+        go = step if graphed else functools.partial(self._skip_step, step, zero_grad)
+        if plan["pick"]:
+            return go()
+        failed = False
+        try:
+            torch.cuda.synchronize()
+            start = time.perf_counter()
+            loss = go()
+            torch.cuda.synchronize()
+        except torch.OutOfMemoryError:
+            failed = True
+        if failed:  # outside the handler, as in _skip_step
+            logger.warning("Out of memory in a graphed step: graphs off for this step size, step redone.")
+            plan["pick"] = "skip"
+            zero_grad()
+            return self._skip_step(step, zero_grad)
+        plan[mode].append(time.perf_counter() - start)
+        return loss
+
+    def _graphs_fit(self, tokens: int) -> bool:
+        """A graphed step's pools hold about the layers' saved sets (scaled to this size) on top of the peak."""
+        return sum(self.saved.values()) * tokens <= self.free * self.measured_tokens
+
+    def _graphs(self, on: bool) -> None:
+        if auto_graphs[0] and not on:
+            release_layer_cuda_graphs(self.layers)
+        auto_graphs[0] = on and step_speedups_auto()
+
+    def _decide(self, peak: int, total: int) -> None:
+        budget = self.free = int(total * BUDGET_FRACTION) - peak
+        self.unchecked = set()
+        for index in sorted(self.saved, key=self.saved.get):
+            if self.saved[index] > budget:
+                break
+            budget -= self.saved[index]
+            self.unchecked.add(index)
+        logger.info(f"Skipping the recompute of {len(self.unchecked)} of {len(self.layers)} layers (peak {peak} B)")
+
+    def _set(self, unchecked: set[int]) -> None:
+        for index, layer in enumerate(self.layers):
+            layer.gradient_checkpointing = index not in unchecked
+
+    def _wrap(self) -> None:
+        """Once, when checkpointing is enabled: each layer's checkpoint function sums what its recomputes leave
+        allocated (the saved set) while a step is measured."""
+        if self._wrapped:
+            return
+        self._wrapped = True
+        for index, layer in enumerate(self.layers):
+            checkpoint = layer._gradient_checkpointing_func
+            layer._gradient_checkpointing_func = self._measuring(index, checkpoint)
+
+    def _measuring(self, index: int, checkpoint: Callable) -> Callable:
+        @functools.wraps(checkpoint)
+        def measuring(function: Callable, *args, **kwargs):
+            def counted(*call_args, **call_kwargs):
+                if not (self.measuring and in_backward_pass()):
+                    return function(*call_args, **call_kwargs)
+                before = torch.cuda.memory_allocated()
+                output = function(*call_args, **call_kwargs)
+                self.saved[index] = self.saved.get(index, 0) + torch.cuda.memory_allocated() - before
+                return output
+
+            return checkpoint(counted, *args, **kwargs)
+
+        return measuring

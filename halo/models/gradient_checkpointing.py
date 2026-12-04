@@ -83,6 +83,11 @@ def current_graph_task() -> int:
     return torch._C._current_graph_task_id()
 
 
+# True while skip-recompute sizes the layers' saved sets in their recomputes, so a kernel that keeps less for a layer
+# left unchecked sizes that smaller set.
+sizing_kept_sets = [False]
+
+
 def in_backward_pass() -> bool:
     """A training forward reaching a layer here is a checkpoint recompute (the signal torch's FSDP2 uses)."""
     return current_graph_task() != -1
@@ -211,7 +216,7 @@ def patch_layer_forward(owner: type, forward: Callable) -> None:
         GradientCheckpointingLayer.__init_subclass__.__func__(owner)
 
 
-def _declares_non_reentrant(checkpoint_func: Callable) -> bool:
+def declares_non_reentrant(checkpoint_func: Callable) -> bool:
     """Read through :func:`scoped_checkpoint_func` to the ``partial`` transformers installs. A function that declares
     nothing counts as reentrant, as the input it then gets changes no gradient under a non-reentrant one."""
     while (wrapped := getattr(checkpoint_func, "__wrapped__", None)) is not None:
@@ -228,7 +233,7 @@ def _with_gradient_carrying_input(layer: GradientCheckpointingLayer, args: tuple
     trainable and no gradient arriving takes no new input."""
     if any(isinstance(arg, torch.Tensor) and arg.requires_grad for arg in args):
         return args, kwargs
-    if _declares_non_reentrant(layer._gradient_checkpointing_func):
+    if declares_non_reentrant(layer._gradient_checkpointing_func):
         return args, kwargs
     if not args:
         first_parameter = next(iter(inspect.signature(layer.forward).parameters), None)
