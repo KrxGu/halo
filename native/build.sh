@@ -16,6 +16,7 @@ if [ ! -f $GT/Cargo.toml ]; then
   curl -fsSL https://files.pythonhosted.org/packages/64/f6/ba85ab3fb76d27b8e9babf0244617ca3d4de331d5c0eabe413f1e297d278/gigatoken-0.9.0.tar.gz -o "$GT.tgz"
   echo "$GT_SHA  $GT.tgz" | sha256sum -c - && mkdir -p $GT && tar xzf "$GT.tgz" --strip-components=1 -C $GT
   sed -i '1i cargo-features = ["profile-rustflags"]' $GT/Cargo.toml  # its profiling profile needs the unstable feature
+  sed -i 's/^#\[pymodule\]$//' $GT/src/lib.rs  # no Python module of its own: the linker then drops its bindings
 fi
 rustup toolchain install nightly --profile minimal --no-self-update
 export RUSTUP_TOOLCHAIN=nightly
