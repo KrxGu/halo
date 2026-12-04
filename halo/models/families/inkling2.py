@@ -15,6 +15,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 
 from halo.env import env_flag
 from halo.kernels.l2_clip import l2_clip
+from halo.kernels.short_conv import short_conv
 from halo.kernels.unweighted_rms_norm import unweighted_rms_norm
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.families import inkling2_glue as glue
@@ -298,6 +299,18 @@ def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tupl
     return taps
 
 
+def _fuses_convolution(cache, conv_mask, kwargs) -> bool:
+    """``HALO_INKLING2_FUSED_CONV`` on a full-sequence forward with no padding mask or ``seq_idx``."""
+    return (
+        cache is None and conv_mask is None and kwargs.get("seq_idx") is None and env_flag("HALO_INKLING2_FUSED_CONV")
+    )
+
+
+def _document_row(convolution, taps) -> torch.Tensor | None:
+    """The one-row positions a packed row's taps stop at, None on a row holding one document."""
+    return convolution.document_positions[0] if taps else None
+
+
 def _short_convolution_forward(upstream):
     """On a packed row, the upstream convolution less the taps that reach into the previous document; a row holding
     one document runs the upstream forward."""
@@ -305,6 +318,11 @@ def _short_convolution_forward(upstream):
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
+        if _fuses_convolution(cache, conv_mask, kwargs):
+            weight = self.conv1d.weight.squeeze(1).float().flip(-1).t()
+            return short_conv(
+                hidden_states, weight, math.sqrt(self.conv_kernel_size + 1), positions=_document_row(self, taps)
+            )
         if not taps:
             return upstream(
                 self,
@@ -337,6 +355,10 @@ def _dynamic_short_convolution_forward(upstream):
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
+        if _fuses_convolution(cache, conv_mask, kwargs):
+            weights = self.weight_proj(dynamic_input)
+            scale = math.sqrt(2 * self.conv_kernel_size + 1)
+            return short_conv(hidden_states, self.static_weight, scale, weights, _document_row(self, taps))
         if not taps:
             return upstream(
                 self,

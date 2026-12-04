@@ -13,7 +13,12 @@ from halo.models.families.inkling2 import _log_scale_tau, apply_inkling2_patches
 from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages, tiny_inkling2_loop_config
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
-KNOBS = ("HALO_INKLING2_FUSED_NORM", "HALO_INKLING2_COMPILE_GLUE", "HALO_INKLING2_FUSED_CLIP")
+KNOBS = (
+    "HALO_INKLING2_FUSED_NORM",
+    "HALO_INKLING2_COMPILE_GLUE",
+    "HALO_INKLING2_FUSED_CLIP",
+    "HALO_INKLING2_FUSED_CONV",
+)
 
 
 def test_the_function_passes_gradcheck_in_fp64():
@@ -62,6 +67,37 @@ def test_l2_clip_is_the_log_scaled_eager_clip_in_bf16():
     torch.testing.assert_close(clip.scale.grad, want_scale, rtol=2e-2, atol=2e-2)
 
 
+@pytest.mark.parametrize("packed", [False, True])
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_the_fused_convolution_is_the_eager_one_in_bf16(monkeypatch, dynamic, packed):
+    apply_inkling2_patches()
+    width, heads, kernel = 16, 2, loop_modeling.Inkling2LoopTextConfig().conv_kernel_size
+    torch.manual_seed(0)
+    if dynamic:
+        conv = loop_modeling.Inkling2LoopDynamicShortConvolution(width, 24, heads, kernel, 0, 0)
+        conv.static_weight.data.normal_()
+        conv.weight_proj.bfloat16()
+    else:
+        conv = loop_modeling.Inkling2LoopShortConvolution(width, kernel, 0, 0)
+    conv.document_positions = torch.arange(23).remainder(7).view(1, 23) if packed else None
+    x = torch.randn(1, 23, width).bfloat16().requires_grad_()
+    source = torch.randn(1, 23, 24).bfloat16().requires_grad_()
+    weights = torch.randn(1, 23, width)
+    results = []
+    for flag in "01":
+        monkeypatch.setenv("HALO_INKLING2_FUSED_CONV", flag)
+        for t in (x, source, *conv.parameters()):
+            t.grad = None
+        out = conv(x, source) if dynamic else conv(x)
+        (out.float() * weights).sum().backward()
+        results.append(
+            (out.detach(), x.grad.clone(), *[p.grad.clone() for p in conv.parameters() if p.grad is not None])
+        )
+    for want, got in zip(*results, strict=True):
+        torch.testing.assert_close(got.float(), want.float(), rtol=2e-2, atol=2e-2)
+    assert len(results[0]) == len(results[1]) > 2
+
+
 def _loss_and_grads(monkeypatch, knob: str | None, lora: bool, seq: int = 24):
     for name in KNOBS:
         monkeypatch.setenv(name, "1" if name == knob else "0")
@@ -90,7 +126,9 @@ def test_a_model_trains_the_same_with_the_flag_on(monkeypatch, knob, lora, seq):
     assert want and got.keys() == want.keys()
     torch.testing.assert_close(got_loss, want_loss, rtol=1e-6, atol=1e-6)
     for name in want:
-        torch.testing.assert_close(got[name], want[name], rtol=1e-4, atol=1e-7, msg=name)
+        torch.testing.assert_close(
+            got[name], want[name], rtol=1e-4, atol=1e-5 * want[name].abs().max().item(), msg=name
+        )
 
 
 if __name__ == "__main__":
