@@ -119,7 +119,10 @@ class _Elementwise(torch.autograd.Function):
         return (None, None, *grads)
 
 
-class _GateNorm(torch.autograd.Function):
+class GateInput(torch.autograd.Function):
+    """``cat([norm(hidden_states), norm(message)], -1).to(dtype)`` with ``norm(x) = x.float() * rsqrt(mean(x^2) + eps)``,
+    ``[..., 2 * hidden]``."""
+
     @staticmethod
     def forward(ctx, hidden_states, message, eps, dtype):
         hidden_states, message = hidden_states.contiguous(), message.contiguous()
@@ -143,33 +146,12 @@ class _GateNorm(torch.autograd.Function):
         return dh, dm, None, None
 
 
-def gate_input(hidden_states: torch.Tensor, message: torch.Tensor, eps: float, dtype: torch.dtype) -> torch.Tensor:
-    """``cat([norm(hidden_states), norm(message)], -1).to(dtype)`` with ``norm(x) = x.float() * rsqrt(mean(x^2) +
-    eps)``, ``[..., 2 * hidden]``."""
-    if not message.is_cuda:
-        return torch.cat([_norm(hidden_states, eps), _norm(message, eps)], dim=-1).to(dtype)
-    return _GateNorm.apply(hidden_states, message, eps, dtype)
-
-
-def _norm(x: torch.Tensor, eps: float) -> torch.Tensor:
-    x = x.to(torch.promote_types(x.dtype, torch.float32))
-    return x * torch.rsqrt(x.square().mean(-1, keepdim=True) + eps)
-
-
 def gate_mix(hidden_states, message, forget, gain) -> torch.Tensor:
     """``(1 - tanh(forget)) * hidden_states + tanh(gain) * message`` in fp32; the gradient of each input is at its
     own dtype."""
-    if not message.is_cuda:
-        dtype = torch.promote_types(message.dtype, torch.float32)
-        return (1 - torch.tanh(forget.to(dtype))) * hidden_states.to(dtype) + torch.tanh(gain.to(dtype)) * message.to(
-            dtype
-        )
     return _Elementwise.apply((_mix_fwd_kernel, _mix_bwd_kernel), torch.float32, hidden_states, message, forget, gain)
 
 
 def attention_gate(attention: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
     """``(attention.float() * sigmoid(gate.float())).to(attention.dtype)``; gradients to both."""
-    if not attention.is_cuda:
-        dtype = torch.promote_types(attention.dtype, torch.float32)
-        return (attention.to(dtype) * torch.sigmoid(gate.to(dtype))).to(attention.dtype)
     return _Elementwise.apply((_attn_gate_fwd_kernel, _attn_gate_bwd_kernel), attention.dtype, attention, gate)

@@ -6,7 +6,6 @@ KV-cache decode step runs the eager attention."""
 from __future__ import annotations
 
 import logging
-import os
 from typing import NamedTuple
 
 import torch
@@ -38,11 +37,6 @@ _ATTENTION_CLASSES = (
 # Backward tiles of the 16-bit head_dim-128 kernels: the defaults, with a score_mod reading a captured tensor, exceed
 # SM100's 227 KiB of shared memory per block. fp32 inputs keep the defaults, whose fp32 accumulation these tiles drop.
 _KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32}
-
-
-def _uses_triton(query: torch.Tensor) -> bool:
-    """``HALO_INKLING2_TRITON_ATTN`` on a CUDA tensor, or on a CPU one under Triton's interpreter."""
-    return fused_flag("HALO_INKLING2_TRITON_ATTN") and (query.is_cuda or os.environ.get("TRITON_INTERPRET") == "1")
 
 
 # FlexAttention's block-sparsity tile.
@@ -234,7 +228,7 @@ def inkling2_relative_flex_attention(
         position_ids = torch.arange(length, device=query.device).unsqueeze(0)
     if attention_mask is not None and attention_mask.dim() != 2:
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
-    if _uses_triton(query):
+    if fused_flag("HALO_INKLING2_TRITON_ATTN", query):
         first, last, valid = _row_reach(position_ids, attention_mask, sliding_window, batch, length)
         bias = position_bias if position_bias.stride(-1) == 1 else position_bias.contiguous()
         out = RelativeAttention.apply(

@@ -176,8 +176,9 @@ def _dquery_kernel(
     b, q = tl.arange(0, NBP), tl.arange(0, QP)
     acc = tl.zeros([QP, TILE], tl.float32)
     for row in range(group, rows, GROUPS):
-        x = _states(blocks_ptr, partial_ptr, row.to(tl.int64), b, cols, hidden, NB)
-        c = tl.load(coeff_ptr + (row.to(tl.int64) * NBP + b[:, None]) * QP + q[None, :])
+        r = group.to(tl.int64) + (row - group)  # ``row`` is a plain int under the interpreter
+        x = _states(blocks_ptr, partial_ptr, r, b, cols, hidden, NB)
+        c = tl.load(coeff_ptr + (r * NBP + b[:, None]) * QP + q[None, :])
         acc += tl.sum(c[:, :, None] * x[:, None, :], axis=0)
     tl.store(out_ptr + (group * QP + q[:, None]) * hidden + cols[None, :], acc, mask=cols[None, :] < hidden)
 
@@ -193,14 +194,10 @@ def _shape(blocks: torch.Tensor, query: torch.Tensor):
     return nb, q, triton.next_power_of_2(nb), triton.next_power_of_2(q)
 
 
-def _torch_read(blocks, partial, query, eps):
-    states = torch.cat([blocks, partial.unsqueeze(-2)], dim=-2).to(query.dtype)
-    states = states * torch.rsqrt(states.square().mean(-1, keepdim=True) + eps)
-    weights = (states @ query.T * states.shape[-1] ** -0.5).softmax(dim=-2)
-    return (weights.transpose(-1, -2) @ states).contiguous()
+class AttentionResidualRead(torch.autograd.Function):
+    """``[..., queries, hidden]`` fp32: each of ``query`` ``[queries, hidden]`` (fp32) attends over the RMS-normalized
+    ``blocks`` ``[..., n, hidden]`` and ``partial`` ``[..., hidden]``, scores scaled by ``hidden ** -0.5``."""
 
-
-class _Read(torch.autograd.Function):
     @staticmethod
     def forward(ctx, blocks, partial, query, eps):
         blocks, partial, query = blocks.contiguous(), partial.contiguous(), query.contiguous()
@@ -246,13 +243,3 @@ class _Read(torch.autograd.Function):
             blocks, partial, coeff, parts, rows, hidden, nb, nbp, qp, _TILE, _ROW_GROUPS, num_warps=_warps(q)
         )
         return dblocks, dpartial, parts.sum(0)[:q], None
-
-
-def attention_residual_read(
-    blocks: torch.Tensor, partial: torch.Tensor, query: torch.Tensor, eps: float
-) -> torch.Tensor:
-    """``[..., queries, hidden]`` fp32: each of ``query`` ``[queries, hidden]`` (fp32) attends over the RMS-normalized
-    ``blocks`` ``[..., n, hidden]`` and ``partial`` ``[..., hidden]``, scores scaled by ``hidden ** -0.5``."""
-    if not partial.is_cuda:
-        return _torch_read(blocks, partial, query, eps)
-    return _Read.apply(blocks, partial, query, eps)

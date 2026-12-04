@@ -6,7 +6,6 @@ gradient is a partial per token stripe summed in torch (no atomic). Off CUDA, th
 from __future__ import annotations
 
 import torch
-import torch.nn.functional as F
 import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
@@ -132,27 +131,8 @@ class _ShortConv(torch.autograd.Function):
         return dx, dtaps[:, :k].sum(0), ddyn, None, None
 
 
-def _torch_short_conv(x, taps, scale, dyn, positions):
-    batch, length, width = x.shape
-    xf = x.float()
-    out = xf
-    if dyn is not None:
-        dyn = dyn.float().view(batch, length, -1, taps.shape[0])
-    for lag in range(taps.shape[0]):
-        w = taps[lag].float()
-        if dyn is not None:
-            w = w + dyn[..., lag].repeat_interleave(width // dyn.shape[2], -1)
-        if positions is not None:
-            w = w * (positions[None, :, None] >= lag)
-        out = out + w * (xf if lag == 0 else F.pad(xf, (0, 0, lag, 0))[:, :length])
-    return (out / scale).to(x.dtype)
-
-
 def short_conv(x, taps, scale: float, dyn=None, positions=None):
     """``x`` ``[batch, length, C]``, ``taps`` ``[K, C]`` (lag 0 first), optional ``dyn`` ``[batch, length, heads * K]``
     and one row's ``positions`` ``[length]``: ``(x + sum_l (taps[l] + dyn[..., l]) * x shifted by l) / scale`` in fp32,
     rounded to ``x.dtype``. Gradients to ``x``, ``taps`` and ``dyn``."""
-    group = x.shape[-1] if dyn is None else x.shape[-1] * taps.shape[0] // dyn.shape[-1]
-    if x.is_cuda and (dyn is None or group == triton.next_power_of_2(group)):
-        return _ShortConv.apply(x, taps.float(), dyn, positions, scale)
-    return _torch_short_conv(x, taps, scale, dyn, positions)
+    return _ShortConv.apply(x, taps.float(), dyn, positions, scale)

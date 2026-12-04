@@ -5,8 +5,6 @@ backward, one input-dtype gradient each). Rows may be strided, so a view into a 
 
 from __future__ import annotations
 
-import os
-
 import torch
 import triton
 import triton.language as tl
@@ -84,11 +82,6 @@ def _bwd_kernel(
         dup = dout * gated * (1.0 - up_tanh * up_tanh)
         tl.store(dgate_ptr + row * width + cols, dgate.to(dgate_ptr.dtype.element_ty), mask=mask)
         tl.store(dup_ptr + row * width + cols, dup.to(dup_ptr.dtype.element_ty), mask=mask)
-
-
-def kernel_available(t: torch.Tensor) -> bool:
-    """The kernel runs on CUDA, and on CPU only under ``TRITON_INTERPRET=1``, which the CPU tests set."""
-    return t.is_cuda or os.environ.get("TRITON_INTERPRET") == "1"
 
 
 def _rows(t: torch.Tensor) -> torch.Tensor:

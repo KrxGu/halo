@@ -11,12 +11,6 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-_EPS = 1e-6
-
-
-def _uses_kernel(x: torch.Tensor) -> bool:
-    return x.is_cuda and x.shape[-1] == triton.next_power_of_2(x.shape[-1])
-
 
 def _flat(tau):
     return None if tau is None else tau.reshape(-1)
@@ -76,37 +70,11 @@ def _bwd_kernel(
     tl.store(dx_ptr + offsets, ds.to(dx_ptr.dtype.element_ty), mask=live)
 
 
-def _compute_dtype(x):
-    return torch.promote_types(x.dtype, torch.float32)
-
-
-def _torch_forward(x, threshold, scale, tau):
-    f = _compute_dtype(x)
-    xs = x.to(f) if scale is None else x.to(f) * scale.to(f)
-    clip = (threshold / (torch.linalg.vector_norm(xs, dim=-1, keepdim=True) + _EPS)).clamp(max=1.0)
-    out = (xs * clip).to(x.dtype)
-    return out if tau is None else (out.to(f) * tau[..., None, None]).to(x.dtype)
-
-
-def _torch_backward(grad, x, threshold, scale, tau):
-    f = _compute_dtype(x)
-    g, x = grad.to(f), x.to(f)
-    g = g if tau is None else g * tau[..., None, None]
-    s = x if scale is None else x * scale.to(f)
-    norm = torch.linalg.vector_norm(s, dim=-1, keepdim=True)
-    c = threshold / (norm + _EPS)
-    shrunk = c * g - s * (c * (g * s).sum(-1, keepdim=True) / ((norm + _EPS) * norm.clamp_min(1e-30)))
-    ds = torch.where(c < 1.0, shrunk, g)
-    return ds * (1.0 if scale is None else scale.to(f)), None if scale is None else ds * x
-
-
 class _L2Clip(torch.autograd.Function):
     @staticmethod
     def forward(ctx, x, threshold, scale, tau):
         ctx.save_for_backward(x, scale, tau)
         ctx.threshold = threshold
-        if not _uses_kernel(x):
-            return _torch_forward(x, threshold, scale, tau)
         x = x.contiguous()
         out = torch.empty_like(x)
         heads, width = x.shape[-2:]
@@ -121,11 +89,6 @@ class _L2Clip(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad):
         x, scale, tau = ctx.saved_tensors
-        if not _uses_kernel(x):
-            dx, dscale = _torch_backward(grad, x, ctx.threshold, scale, tau)
-            if scale is not None:
-                dscale = dscale.sum(tuple(range(x.dim() - 2))).to(scale.dtype)
-            return dx.to(x.dtype), None, dscale, None
         grad, x = grad.contiguous(), x.contiguous()
         heads, width = x.shape[-2:]
         tokens, rows = x.numel() // (heads * width), _rows(width)
