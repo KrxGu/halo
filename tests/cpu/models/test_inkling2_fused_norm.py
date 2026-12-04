@@ -36,7 +36,9 @@ def test_the_function_is_the_eager_norm_with_the_cast_folded_in(dtype):
 
 
 def test_l2_clip_passes_gradcheck_in_fp64_clipped_and_not():
-    x = (torch.randn(2, 5, 3, 8, dtype=torch.float64) * torch.tensor([0.1, 1.0, 10.0]).view(1, 1, 3, 1)).requires_grad_()
+    x = (
+        torch.randn(2, 5, 3, 8, dtype=torch.float64) * torch.tensor([0.1, 1.0, 10.0]).view(1, 1, 3, 1)
+    ).requires_grad_()
     scale = (torch.rand(3, 8, dtype=torch.float64) + 0.5).requires_grad_()
     tau = torch.rand(1, 5, dtype=torch.float64) + 0.5
     assert torch.autograd.gradcheck(lambda t, s: l2_clip(t, 4.0, s, tau), (x, scale))
