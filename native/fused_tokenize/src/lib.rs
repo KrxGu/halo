@@ -1,7 +1,7 @@
 //! Parallel parquet text-column decode and the id assembly that feeds Halo's text tokenization.
 //!
-//! `decode_text` reads one BYTE_ARRAY column chunk of a v1-data-page parquet file (snappy or uncompressed; PLAIN,
-//! PLAIN_DICTIONARY or RLE_DICTIONARY values; at most one definition level) page by page on rayon, and returns the
+//! `decode_text` reads the BYTE_ARRAY column chunks (one per row group) of a v1-data-page parquet file (snappy or
+//! uncompressed; PLAIN, PLAIN_DICTIONARY or RLE_DICTIONARY values; at most one definition level) on rayon, and returns the
 //! documents twice: concatenated (the Arrow string buffer) and each followed by a NUL (a gigatoken BytesSource).
 //! Anything else raises, and the Python side falls back to pyarrow. `assemble` turns gigatoken's flat ids and
 //! per-document counts into Halo's truncated, EOS-terminated int64 `input_ids` and `attention_mask` columns.
@@ -57,14 +57,11 @@ fn alloc_bytes<'py>(py: Python<'py>, len: usize) -> PyResult<(Bound<'py, PyBytes
 fn decode_text<'py>(
     py: Python<'py>,
     path: &str,
-    offset: u64,
-    size: u64,
-    num_values: u64,
-    snappy: bool,
+    chunks: Vec<parquet::Chunk>,
     max_def: u8,
 ) -> PyResult<Decoded<'py>> {
     let pages = py
-        .detach(|| parquet::decode_column(path, offset, size, num_values, snappy, max_def))
+        .detach(|| parquet::decode_column(path, &chunks, max_def))
         .map_err(PyValueError::new_err)?;
     let total: usize = pages.iter().map(|p| p.data.len()).sum();
     let total_nul: usize = pages.iter().map(|p| p.data.len() + p.n_valid).sum();
@@ -93,7 +90,7 @@ fn decode_text<'py>(
                 p.write_nul_separated(nul_dst);
             });
     });
-    let mut lengths = Vec::with_capacity(num_values as usize);
+    let mut lengths = Vec::with_capacity(pages.iter().map(|p| p.lens.len()).sum());
     let mut valid: Option<Vec<u8>> = None;
     for p in &pages {
         if p.n_valid != p.lens.len() && valid.is_none() {
