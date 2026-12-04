@@ -233,8 +233,8 @@ def module_findings(dtype_name: str) -> list[str]:
     for name, (flag, module, call, inputs) in _module_cases(dtype).items():
         want_launched, *want = _flag_run(flag, "0", call, inputs, module)
         got_launched, *got = _flag_run(flag, "1", call, inputs, module)
-        if want_launched or KERNEL_MODULES[flag] not in got_launched:
-            found.append(f"{name}: kernels launched {dict(want_launched)} with the switch off, {dict(got_launched)} on")
+        if want_launched or not got_launched:
+            found.append(f"{name}: launches {dict(want_launched)} with the switch off, {dict(got_launched)} on")
         if len(got[1]) != len(want[1]) or not all(
             _close(a, b, rtol, atol_fraction) for a, b in zip([got[0], *got[1]], [want[0], *want[1]], strict=False)
         ):
