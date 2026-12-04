@@ -84,6 +84,7 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
 
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
+    start_encoder_build(config)
     tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
     apply_tokenizer_overrides(tokenizer, config)
     remember_tokenizer(tokenizer, config)

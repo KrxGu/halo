@@ -183,12 +183,14 @@ def _encode_with_backend(tokenizer: PreTrainedTokenizer, texts: list[str]) -> li
 
 
 class _GigatokenIdsEncoder:
-    """Batch text-to-ids through gigatoken's Rust encoder. Pickles as the tokenizer alone, so a map worker rebuilds the
-    encoder on its first batch."""
+    """Batch text-to-ids through gigatoken's Rust encoder, ``native`` when the fused extension built one (the same encoder
+    gigatoken would build from the tokenizer). Pickles as the tokenizer alone, so a map worker rebuilds the encoder on
+    its first batch."""
 
-    def __init__(self, tokenizer: PreTrainedTokenizer) -> None:
+    def __init__(self, tokenizer: PreTrainedTokenizer, native: Any = None) -> None:
         self._tokenizer = tokenizer
-        self._encoder = gigatoken.Tokenizer(tokenizer)
+        self._native = native
+        self._encoder = None if native else gigatoken.Tokenizer(tokenizer)
 
     def _batch(self, texts, flat: bool):
         """gigatoken's batch encode. Its first call imports awkward (~0.75 s) to build the array result; with a stand-in
@@ -209,6 +211,9 @@ class _GigatokenIdsEncoder:
                 sys.modules["awkward"] = loaded
 
     def __call__(self, texts: list[str]) -> list[list[int]]:
+        if self._native is not None:
+            ids, counts = self._native.encode_texts(texts)
+            return [part.tolist() for part in np.split(ids, np.cumsum(counts)[:-1])]
         return self._batch(texts, flat=False)
 
     def encode_flat(self, texts: list[str]) -> tuple[np.ndarray, np.ndarray]:
@@ -226,7 +231,10 @@ class _GigatokenIdsEncoder:
     def encode_documents(self, documents: bytes) -> tuple[np.ndarray, np.ndarray]:
         """Flat ids and per-document counts of NUL-separated, NUL-free ``documents`` (empty pieces are skipped). Raises
         unless gigatoken returned the stand-in's flat ``uint32`` ids and ``int64`` counts."""
-        ids, counts = self._batch(gigatoken.BytesSource(documents, separator=b"\0"), flat=True)
+        if self._native is not None:
+            ids, counts = self._native.encode_documents(documents)
+        else:
+            ids, counts = self._batch(gigatoken.BytesSource(documents, separator=b"\0"), flat=True)
         if ids.dtype != np.uint32 or counts.dtype != np.int64 or int(counts.sum()) != len(ids):
             raise TypeError("gigatoken returned an unexpected batch shape")
         return ids, counts
@@ -238,11 +246,11 @@ class _GigatokenIdsEncoder:
 def _rebuild_ids_encoder(tokenizer: PreTrainedTokenizer) -> _GigatokenIdsEncoder:
     """Unpickle hook: the encoder with its Rust side dropped (rebuilt lazily)."""
     encoder = _GigatokenIdsEncoder.__new__(_GigatokenIdsEncoder)
-    encoder._tokenizer, encoder._encoder = tokenizer, None
+    encoder._tokenizer, encoder._encoder, encoder._native = tokenizer, None, None
     return encoder
 
 
-def _find_gigatoken_encoder(tokenizer: PreTrainedTokenizer) -> _GigatokenIdsEncoder | None:
+def _find_gigatoken_encoder(tokenizer: PreTrainedTokenizer, native: Any = None) -> _GigatokenIdsEncoder | None:
     """The gigatoken batch encoder when it is installed, builds for ``tokenizer`` and returns the Rust batch encoder's
     ids on every probe; None, with the reason logged, otherwise. Ids that differ would change a baked artifact."""
     if gigatoken is None:
@@ -253,7 +261,7 @@ def _find_gigatoken_encoder(tokenizer: PreTrainedTokenizer) -> _GigatokenIdsEnco
         return None
     probes = _batch_probes(tokenizer)
     try:
-        encoder = _GigatokenIdsEncoder(tokenizer)
+        encoder = _GigatokenIdsEncoder(tokenizer, native)
         expected = _encode_with_backend(tokenizer, probes)
         actual = encoder(probes)
     except Exception as exc:  # any gigatoken failure leaves the stock path, whose ids are the reference
@@ -268,17 +276,17 @@ def _find_gigatoken_encoder(tokenizer: PreTrainedTokenizer) -> _GigatokenIdsEnco
     return encoder
 
 
-def resolve_text_ids_encoder(tokenizer: PreTrainedTokenizer) -> Callable[[list[str]], list[list[int]]]:
+def resolve_text_ids_encoder(tokenizer: PreTrainedTokenizer, native: Any = None) -> Callable[[list[str]], list[list[int]]]:
     """A batch encoder of texts to ids with no special tokens and no truncation, the ids of
     ``tokenizer(text, add_special_tokens=False, truncation=False)``. A stock fast tokenizer encodes through
     gigatoken's Rust encoder when it is installed and returns the Rust backend's ids on the probe texts, else through
     that backend's ``encode_batch_fast``, which skips the offsets and the per-text Python objects of the call; any
-    other tokenizer is called once per text."""
+    other tokenizer is called once per text. ``native`` is an encoder already built for ``tokenizer``, still probed."""
     if not _uses_stock_fast_call(tokenizer):
         return lambda texts: [
             tokenizer(text, add_special_tokens=False, truncation=False)["input_ids"] for text in texts
         ]
-    return _find_gigatoken_encoder(tokenizer) or functools.partial(_encode_with_backend, tokenizer)
+    return _find_gigatoken_encoder(tokenizer, native) or functools.partial(_encode_with_backend, tokenizer)
 
 
 def verify_document_encoding(tokenizer: PreTrainedTokenizer, encoder: _GigatokenIdsEncoder) -> bool:

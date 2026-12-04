@@ -24,12 +24,35 @@ from halo.model_loading.tokenizer_backend import resolve_text_ids_encoder, verif
 logger = logging.getLogger(__name__)
 
 _remembered: tuple[PreTrainedTokenizer, Any] | None = None
+_build: Any = None
 
 
 def remember_tokenizer(tokenizer: PreTrainedTokenizer, config: Any) -> None:
     """Called by ``load_tokenizer``: the sample load that follows builds this tokenizer's encoder while it decodes."""
     global _remembered
     _remembered = (tokenizer, config)
+
+
+def start_encoder_build(config: Any) -> None:
+    """Called by ``load_tokenizer`` before it loads: builds the gigatoken encoder from the tokenizer.json on a Rust thread
+    (no GIL), so it is ready when the load ends. ``load_fused`` takes it only if it matches the loaded tokenizer."""
+    global _build
+    native = load_native("fused_tokenize")
+    path = os.path.join(str(config.model_name_or_path), "tokenizer.json")
+    _build = None
+    if native and env_flag("HALO_FUSED_TEXT", True) and config.mode == "text" and os.path.isfile(path):
+        _build = native.start_build(path)
+
+
+def _prebuilt_encoder(tokenizer: PreTrainedTokenizer) -> Any:
+    """The encoder :func:`start_encoder_build` built when the file it read is the loaded tokenizer's own JSON, else None."""
+    global _build
+    build, _build = _build, None
+    try:
+        return build.finish(tokenizer.backend_tokenizer.to_str()) if build else None
+    except Exception as exc:  # another tokenizer.json than the loaded one, or not byte-level BPE: build the usual way
+        logger.info("Encoder built from the tokenizer file not used (%s).", exc)
+        return None
 
 
 @dataclass
@@ -129,7 +152,7 @@ def load_fused(args: Any) -> DatasetDict | None:
     thread = threading.Thread(target=decode)
     thread.start()
     try:
-        encoder = resolve_text_ids_encoder(tokenizer)  # builds and probes while the decode runs (it holds no GIL)
+        encoder = resolve_text_ids_encoder(tokenizer, _prebuilt_encoder(tokenizer))  # checks and probes beside the decode
     finally:
         thread.join()
     if "error" in box or not hasattr(encoder, "encode_documents"):
@@ -160,7 +183,7 @@ def load_fused(args: Any) -> DatasetDict | None:
     ).hexdigest()
     dataset = Dataset(table, fingerprint=fingerprint)
     logger.info(
-        "Fused load: %d rows decoded natively beside the encoder build, %.2fs.",
+        "Fused load: %d rows decoded natively beside the encoder check, %.2fs.",
         len(lengths),
         time.perf_counter() - began,
     )
