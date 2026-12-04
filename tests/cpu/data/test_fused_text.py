@@ -37,9 +37,7 @@ def _texts(rows: int, seed: int = 0) -> list[str]:
 @pytest.fixture(autouse=True)
 def _isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("HF_DATASETS_CACHE", str(tmp_path / "hf_datasets"))
-    monkeypatch.setattr(fused_text, "_remembered", None)
-    monkeypatch.setattr(fused_text, "_announced", None)
-    monkeypatch.setattr(fused_text, "_early_key", None)
+    monkeypatch.setattr(fused_text, "_handoff", fused_text._Handoff())
 
 
 @pytest.fixture(scope="module")
