@@ -289,9 +289,9 @@ class RelativeAttention(torch.autograd.Function):
     each softmax taken over its keys and its sink."""
 
     @staticmethod
-    def forward(ctx, q, k, v, bias, sinks, first, last, valid, scale, tiles, rebuild=None):
+    def forward(ctx, q, k, v, bias, sinks, first, last, valid, scale, rebuild=None):
         batch, heads, length, dim = q.shape
-        bm, bn, warps, stages = tiles["fwd"]
+        bm, bn, warps, stages = DEFAULT_TILES["fwd"]
         out = q.new_empty(batch, length, heads, dim)
         lse = torch.empty(batch, heads, length, device=q.device, dtype=torch.float32)
         extent, ring = bias.shape[-1], _ring_size(bias.shape[-1])
@@ -307,7 +307,7 @@ class RelativeAttention(torch.autograd.Function):
         # ``(states, proj)`` whose product the logits are, 0.8 KB a token, so backward skews them again.
         ctx.rebuilds = rebuild is not None
         ctx.save_for_backward(q, k, v, None if ctx.rebuilds else skewed, sinks, first, last, valid, out, lse, *(rebuild or ()))
-        ctx.scale, ctx.tiles, ctx.bias_layout = scale, tiles, (bias.shape, bias.stride(), bias.dtype)
+        ctx.scale, ctx.bias_layout = scale, (bias.shape, bias.stride(), bias.dtype)
         return out
 
     @staticmethod
@@ -327,7 +327,7 @@ class RelativeAttention(torch.autograd.Function):
         _delta_kernel[(triton.cdiv(delta.numel(), 64),)](out, d_out, delta, delta.numel(), D=dim, ROWS=64)
 
         def config(kernel):
-            bm, bn, warps, stages = ctx.tiles[kernel]
+            bm, bn, warps, stages = DEFAULT_TILES[kernel]
             return {"BLOCK_M": bm, "BLOCK_N": bn, "D": dim, "PRECISION": _precision(q.dtype),
                     "num_warps": warps, "num_stages": stages}  # fmt: skip
 
@@ -336,7 +336,7 @@ class RelativeAttention(torch.autograd.Function):
         dq = dk = dv = dbias = dsinks = None
         if ctx.needs_input_grad[0]:
             dq = torch.empty_like(q)
-            _dq_kernel[(triton.cdiv(length, ctx.tiles["dq"][0]), batch * heads)](
+            _dq_kernel[(triton.cdiv(length, DEFAULT_TILES["dq"][0]), batch * heads)](
                 q, k, v, skewed, first, valid, d_out, lse, delta, dq,
                 length, extent, ctx.scale, heads, group, *bias_strides, **config("dq"),
             )  # fmt: skip
@@ -344,7 +344,7 @@ class RelativeAttention(torch.autograd.Function):
             dk, dv = torch.empty_like(k), torch.empty_like(v)
             wants_bias = ctx.needs_input_grad[3]
             skewed_grad = torch.zeros_like(skewed) if wants_bias else skewed
-            _dkv_kernel[(triton.cdiv(length, ctx.tiles["dkv"][1]), batch * k.shape[1])](
+            _dkv_kernel[(triton.cdiv(length, DEFAULT_TILES["dkv"][1]), batch * k.shape[1])](
                 q, k, v, skewed, first, last, valid, d_out, lse, delta, dk, dv, skewed_grad,
                 length, extent, ctx.scale, heads, group, *bias_strides, **config("dkv"), DBIAS=wants_bias,
             )  # fmt: skip
@@ -353,4 +353,4 @@ class RelativeAttention(torch.autograd.Function):
                 _skew(skewed_grad, dbias, ring, extent, ring)
         if ctx.needs_input_grad[4]:  # the sink's share of each row is exp(sink - lse), and its logit carries no value
             dsinks = (-torch.exp(sinks.float() - lse) * delta.transpose(1, 2)).to(sinks.dtype).unsqueeze(-1)
-        return dq, dk, dv, dbias, dsinks, None, None, None, None, None, None
+        return dq, dk, dv, dbias, dsinks, None, None, None, None, None
