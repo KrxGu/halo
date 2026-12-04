@@ -1,6 +1,7 @@
 """The trainer spine every distributed trainer composes before its TRL/HF base; each concern lives in a sibling
 module."""
 
+import functools
 import logging
 from typing import Any, ClassVar, Literal
 
@@ -50,6 +51,7 @@ from halo.models.introspection.unwrapping import find_peft_model, unwrap_framewo
 from halo.models.layer_cuda_graphs import install_layer_cuda_graphs, layer_cuda_graphs_enabled
 from halo.models.moe.config_fields import resolve_active_router_aux_loss_coef
 from halo.models.moe.router_logits import mark_router_logits_forced_off
+from halo.models.skip_recompute import SkipRecompute
 from halo.optimizers.registry import (
     NAMED_OPTIMIZER_BUILDERS,
     optim_name,
@@ -307,6 +309,7 @@ class DistributedTrainerMixin(
         self._window_end_armed = True
         self._warned_empty_labels = False
         self._memory_margin_checked = False
+        self._skip_recompute = None
 
         type(self).reject_undeclared_axes(cp_size=parallelism_config.cp_size, pp_size=parallelism_config.pp_size)
         reject_pp_named_optimizer(training_args, parallelism_config)
@@ -441,6 +444,9 @@ class DistributedTrainerMixin(
         self._configure_wrapped_model()
         if layer_cuda_graphs_enabled():
             install_layer_cuda_graphs(self._top_level_model())
+        # A half-finished step's gradients are cleared on a retry, which is only right with no accumulation.
+        if self.args.gradient_accumulation_steps == 1 and not self._pp_runner:
+            self._skip_recompute = SkipRecompute(self._top_level_model())
 
         self._verify_save_disk_space()
         # Setup varies per rank (TP materialization, EP patching), so ranks re-align before the first step.
@@ -630,7 +636,11 @@ class DistributedTrainerMixin(
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
         try:
-            loss = super().training_step(model, inputs, num_items_in_batch)
+            step = functools.partial(super().training_step, model, inputs, num_items_in_batch)
+            if self._skip_recompute is None:
+                loss = step()
+            else:
+                loss = self._skip_recompute.run(step, inputs["input_ids"].numel(), self.model.zero_grad)
         except torch.OutOfMemoryError as e:
             # The peers die on launch failures in whatever kernel is on-stream (DeepEP combine, cuBLAS; Xid 43),
             # which read like a compute bug, so the rank that ran out of memory says so, whichever rank it is.
