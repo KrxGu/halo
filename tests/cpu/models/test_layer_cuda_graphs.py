@@ -84,3 +84,7 @@ def test_a_layer_with_no_cuda_tensor_runs_its_own_forward():
     assert torch.equal(actual, expected)
     assert torch.equal(hidden.grad, expected_grad)
     assert model.layer._cuda_graphs.graphed == {}
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

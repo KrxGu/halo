@@ -58,3 +58,7 @@ def test_a_model_trains_the_same_with_the_flag_on(monkeypatch, lora):
     torch.testing.assert_close(got_loss, want_loss, rtol=1e-6, atol=1e-6)
     for name in want:
         torch.testing.assert_close(got[name], want[name], rtol=1e-4, atol=1e-7, msg=name)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

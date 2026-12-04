@@ -28,3 +28,7 @@ def test_unchecks_nothing_when_the_peak_fills_the_budget():
     policy = _policy({0: 1, 1: 1, 2: 1, 3: 1})
     policy._decide(peak=int(10 * BUDGET_FRACTION), total=10)
     assert policy.unchecked == set()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

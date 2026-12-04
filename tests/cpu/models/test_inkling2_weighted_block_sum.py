@@ -25,3 +25,7 @@ def test_weighted_block_sum_matches_batched_matmul(blocks: int, queries: int, mo
         results.append((out.detach(), w.grad, s.grad))
     for reference, candidate in zip(*results, strict=True):
         torch.testing.assert_close(candidate, reference, rtol=1e-12, atol=1e-12)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
