@@ -63,10 +63,10 @@ def _weighted_block_sum(weights: torch.Tensor, stacked_states: torch.Tensor) -> 
 
 
 def _fuses_read(block_states, partial, queries) -> bool:
-    """``HALO_INKLING2_FUSED_READ`` on states of the shape the kernel holds in registers: at most 7 blocks and 4 queries
-    (their padded product is its tile)."""
+    """The read kernel on states of the shape it holds in registers: at most 7 blocks and 4 queries (their padded
+    product is its tile)."""
     return (
-        fused_flag("HALO_INKLING2_FUSED_READ", partial, block_states, queries)
+        fused_flag(partial, block_states, queries)
         and block_states.shape[-2] < 8
         and queries.shape[0] <= 4
         and block_states.shape[:-2] == partial.shape[:-1]
@@ -100,8 +100,8 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
 
 
 def _fuses_gate(hidden_states, message) -> bool:
-    """``HALO_INKLING2_FUSED_GATE`` on two states of one shape (the kernels index them alike)."""
-    return fused_flag("HALO_INKLING2_FUSED_GATE", message, hidden_states) and hidden_states.shape == message.shape
+    """The gate kernels on two states of one shape (the kernels index them alike)."""
+    return fused_flag(message, hidden_states) and hidden_states.shape == message.shape
 
 
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
@@ -168,7 +168,7 @@ def _softcapped_swiglu_forward(upstream):
     """The EP layer latches ``experts.act_fn.forward`` at construction, after these patches, so it latches this one."""
 
     def forward(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-        if fused_flag("HALO_INKLING2_FUSED_SWIGLU", gate, up) and gate.shape == up.shape:
+        if fused_flag(gate, up) and gate.shape == up.shape:
             from halo.kernels.softcapped_swiglu import softcapped_swiglu
 
             return softcapped_swiglu(gate, up, self.gate_softcap.softcap, self.up_softcap.softcap)
@@ -206,12 +206,12 @@ def _l2_clip(x, threshold, scale=None, tau=None):
 
 
 def _clip_forward(is_clip: bool, fused, upstream):
-    """``fused`` while ``HALO_INKLING2_FUSED_CLIP`` is on for the input, else the upstream forward."""
+    """``fused`` while the fused kernels can take the input, else the upstream forward."""
 
     @functools.wraps(upstream)
     def forward(self, x, *args, **kwargs):
         scale = getattr(self, "scale", None)
-        ok = fused_flag("HALO_INKLING2_FUSED_CLIP", x, power_of_two=(x.shape[-1],) if is_clip else (), max_width=1024)
+        ok = fused_flag(x, power_of_two=(x.shape[-1],) if is_clip else (), max_width=1024)
         if is_clip:
             ok = ok and x.dim() >= 2 and (scale is None or scale.shape == x.shape[-2:])
         return (fused if ok else upstream)(self, x, *args, **kwargs)
@@ -333,13 +333,13 @@ def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tupl
 
 
 def _fuses_convolution(hidden_states, cache, conv_mask, kwargs, extra=(), group=()) -> bool:
-    """``HALO_INKLING2_FUSED_CONV`` on a full-sequence forward of ``[batch, length, channels]`` with no padding mask or
+    """The convolution kernel on a full-sequence forward of ``[batch, length, channels]`` with no padding mask or
     ``seq_idx``; ``group``, the dynamic convolution's channels per head, must be a power of two."""
     return (
         cache is None
         and conv_mask is None
         and kwargs.get("seq_idx") is None
-        and fused_flag("HALO_INKLING2_FUSED_CONV", hidden_states, *extra, power_of_two=group)
+        and fused_flag(hidden_states, *extra, power_of_two=group)
         and hidden_states.dim() == 3
     )
 

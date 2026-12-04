@@ -117,13 +117,11 @@ def _row_block_masks(
 
 
 def _fuses_attention(query, key, value, position_bias, sinks) -> bool:
-    """``HALO_INKLING2_TRITON_ATTN`` on tensors the kernel tiles: a head width that is a power of two from 16 to 256,
-    and KV heads that divide the query heads."""
+    """The Triton kernel on tensors it tiles: a head width that is a power of two from 16 to 256, and KV heads that
+    divide the query heads."""
     dim = query.shape[-1]
     return (
-        fused_flag(
-            "HALO_INKLING2_TRITON_ATTN", query, key, value, position_bias, sinks, power_of_two=(dim,), max_width=256
-        )
+        fused_flag(query, key, value, position_bias, sinks, power_of_two=(dim,), max_width=256)
         and dim >= 16
         and key.shape == value.shape
         and key.shape[-1] == dim

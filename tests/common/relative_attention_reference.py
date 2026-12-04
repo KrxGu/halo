@@ -74,7 +74,7 @@ def interpreted_attention_findings() -> list[str]:
                 padding[-1, :left_pad] = 0
             cotangent = torch.randn(batch, length, heads, dim, generator=generator)
             scale = dim**-0.5
-            os.environ["HALO_INKLING2_TRITON_ATTN"] = "1"
+            os.environ["HALO_INKLING2_FUSED"] = "1"
             out, _ = inkling2_relative_flex_attention(
                 None, q, k, v, padding, scale, sliding_window=window, position_bias=bias, sinks=sinks,
                 position_ids=position_ids,
@@ -108,7 +108,7 @@ def interpreted_model_findings() -> list[str]:
     ids = torch.randint(3, 500, (1, sum(documents)), generator=torch.Generator().manual_seed(1))
 
     def run(implementation: str, flag: str):
-        os.environ["HALO_INKLING2_TRITON_ATTN"] = flag
+        os.environ["HALO_INKLING2_FUSED"] = flag
         model.config._attn_implementation = implementation
         model.zero_grad(set_to_none=True)
         logits = model(input_ids=ids, position_ids=position_ids, use_cache=False).logits

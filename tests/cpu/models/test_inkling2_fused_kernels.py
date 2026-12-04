@@ -1,12 +1,11 @@
-"""Inkling 2's fused Triton kernels and their switches: each on by default with CUDA and off under ``0``, the upstream
-code on a CPU tensor outside Triton's interpreter, and, under the interpreter in a fresh process (``TRITON_INTERPRET`` is
-read at kernel definition), every kernel against the upstream code it replaces in outputs and gradients, and a tiny
-Inkling-2-Mini's loss and gradients with each switch on against off, under reentrant checkpointing, three passes of the
-looped layers, and LoRA."""
+"""Inkling 2's fused Triton kernels and their switch: on by default with CUDA and off under ``0``, the upstream code
+wherever a kernel cannot take the input, and, under the interpreter in a fresh process (``TRITON_INTERPRET`` is read at
+kernel definition), every kernel against the upstream code it replaces in outputs and gradients, and a tiny
+Inkling-2-Mini's loss and gradients with the switch on against off, under reentrant checkpointing, three passes of the
+looped layers, and with LoRA."""
 
 import importlib.util
 import os
-import pathlib
 from collections import Counter
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -30,15 +29,8 @@ from tests.common.inkling2 import (
 from tests.common.repo import probe_findings
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
-# Each switch and the kernel module it runs.
-KERNEL_MODULES = {
-    "HALO_INKLING2_FUSED_SWIGLU": "softcapped_swiglu",
-    "HALO_INKLING2_FUSED_CLIP": "l2_clip",
-    "HALO_INKLING2_FUSED_CONV": "short_conv",
-    "HALO_INKLING2_FUSED_READ": "inkling2_residual_read",
-    "HALO_INKLING2_FUSED_GATE": "inkling2_message_gate",
-}
-FUSED_FLAGS = (*KERNEL_MODULES, "HALO_INKLING2_TRITON_ATTN")
+FLAG = "HALO_INKLING2_FUSED"
+KERNEL_MODULES = ("softcapped_swiglu", "l2_clip", "short_conv", "inkling2_residual_read", "inkling2_message_gate")
 _MARKER = "FUSED_KERNEL_FINDINGS:"
 _PROBE = f"""
 import os
@@ -52,7 +44,7 @@ _EXTREMES = (-1e4, -100.0, -25.0, -4.0, -1.0, -1e-6, 0.0, 1e-6, 1.0, 4.0, 25.0, 
 _TOLERANCE = {torch.float32: (1e-4, 1e-5), torch.bfloat16: (2e-2, 2e-2)}
 # A model's gradients: rtol and atol fraction. The kernels sum in another order than eager does; the fused SwiGLU's
 # fp32 tanh differs from eager's in the last bits.
-_MODEL_TOLERANCE = {"HALO_INKLING2_FUSED_SWIGLU": (1e-3, 1e-4)}
+_MODEL_TOLERANCE = (1e-3, 1e-4)
 
 
 class _KernelRan(Exception):
@@ -63,87 +55,38 @@ def _stub(*args, **kwargs):
     raise _KernelRan
 
 
-def _cuda(monkeypatch, present: bool):
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: present)
-
-
-def test_every_fused_kernel_is_on_by_default_with_cuda_and_zero_turns_it_off(monkeypatch):
-    for name in FUSED_FLAGS:
-        monkeypatch.delenv(name, raising=False)
-    _cuda(monkeypatch, False)
-    assert not any(fused_flag(name) for name in FUSED_FLAGS)
-    _cuda(monkeypatch, True)
-    assert all(fused_flag(name) for name in FUSED_FLAGS)
-    for name in FUSED_FLAGS:
-        monkeypatch.setenv(name, "0")
-        assert not fused_flag(name)
-        monkeypatch.setenv(name, "1")
-        assert fused_flag(name)
-
-
-def test_no_fused_flag_is_read_past_the_default():
-    for path in pathlib.Path(family.__file__).parents[2].rglob("*.py"):
-        text = path.read_text()
-        for name in FUSED_FLAGS:
-            assert f'env_flag("{name}"' not in text, f"{path} reads {name} without the CUDA default"
-
-
-def test_a_cpu_tensor_runs_the_upstream_code_outside_the_interpreter(monkeypatch):
-    for name in FUSED_FLAGS:
-        monkeypatch.setenv(name, "1")
-    monkeypatch.delenv("TRITON_INTERPRET", raising=False)
-    assert not any(fused_flag(name, torch.zeros(1)) for name in FUSED_FLAGS)
+def test_the_switch_is_on_by_default_with_cuda_and_zero_turns_it_off(monkeypatch):
+    x = torch.zeros(1)
+    monkeypatch.delenv(FLAG, raising=False)
     monkeypatch.setenv("TRITON_INTERPRET", "1")
-    assert all(fused_flag(name, torch.zeros(1)) for name in FUSED_FLAGS)
-    family.apply_inkling2_patches()
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
+    assert not fused_flag(x)
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    assert fused_flag(x)
+    monkeypatch.setenv(FLAG, "0")
+    assert not fused_flag(x)
+    monkeypatch.setenv(FLAG, "1")
     monkeypatch.delenv("TRITON_INTERPRET")
-    act = loop_modeling.Inkling2LoopSoftcappedSwiGLU(SimpleNamespace(mlp_gate_softcap=4.0, mlp_up_softcap=25.0))
-    gate, up = torch.randn(4, 8), torch.randn(4, 8)
-    want = (act.gate_softcap(gate) * torch.sigmoid(gate) * act.up_softcap(up)).to(gate.dtype)
-    assert torch.equal(act.forward(gate, up), want)
-
-
-@pytest.mark.parametrize("env", [None, "0"])
-def test_the_read_and_the_gate_run_their_kernels_by_default_and_not_under_zero(monkeypatch, env):
-    for name in FUSED_FLAGS:
-        monkeypatch.delenv(name, raising=False) if env is None else monkeypatch.setenv(name, env)
-    _cuda(monkeypatch, True)
-    monkeypatch.setenv("TRITON_INTERPRET", "1")
-    for name in ("AttentionResidualRead", "GateInput"):
-        monkeypatch.setattr(family, name, SimpleNamespace(apply=_stub))
-    config = tiny_inkling2_loop_config().text_config
-    read = loop_modeling.Inkling2LoopBlockAttentionResidual(config)
-    gate = loop_modeling.Inkling2LoopMessageGate(config)
-    blocks, partial = torch.randn(1, 3, 2, config.hidden_size), torch.randn(1, 3, config.hidden_size)
-    for call in (
-        lambda: family._block_attention_residual_forward(read, blocks, partial),
-        lambda: family._message_gate_forward(gate, partial, partial),
-    ):
-        if env is None:
-            with pytest.raises(_KernelRan):
-                call()
-        else:
-            call()
+    assert not fused_flag(x)  # a CPU tensor outside the interpreter
 
 
 def _interpreted(monkeypatch):
-    for name in FUSED_FLAGS:
-        monkeypatch.setenv(name, "1")
+    monkeypatch.setenv(FLAG, "1")
     monkeypatch.setenv("TRITON_INTERPRET", "1")
 
 
 def test_a_missing_triton_a_dtype_or_a_width_the_kernels_cannot_take_runs_the_upstream_code(monkeypatch):
     _interpreted(monkeypatch)
     x = torch.zeros(2, 4, 8)
-    assert fused_flag("HALO_INKLING2_FUSED_CLIP", x, power_of_two=(8,))
-    assert not fused_flag("HALO_INKLING2_FUSED_CLIP", x.double())
-    assert not fused_flag("HALO_INKLING2_FUSED_CLIP", x, x.long())
-    assert not fused_flag("HALO_INKLING2_FUSED_CLIP", x, power_of_two=(6,))
-    assert not fused_flag("HALO_INKLING2_FUSED_CLIP", x, power_of_two=(2048,), max_width=1024)
-    assert not fused_flag("HALO_INKLING2_FUSED_CLIP", x, power_of_two=(0,))
-    assert not fused_flag("HALO_INKLING2_FUSED_CLIP", x, x.to("meta"))
+    assert fused_flag(x, power_of_two=(8,))
+    assert not fused_flag(x.double())
+    assert not fused_flag(x, x.long())
+    assert not fused_flag(x, power_of_two=(6,))
+    assert not fused_flag(x, power_of_two=(2048,), max_width=1024)
+    assert not fused_flag(x, power_of_two=(0,))
+    assert not fused_flag(x, x.to("meta"))
     monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
-    assert not fused_flag("HALO_INKLING2_FUSED_CLIP", x)
+    assert not fused_flag(x)
 
 
 def test_the_clip_runs_upstream_for_a_head_width_dtype_or_scale_it_cannot_take(monkeypatch):
@@ -220,10 +163,10 @@ def _close(got: torch.Tensor, want: torch.Tensor, rtol: float, atol_fraction: fl
     return bool(torch.isfinite(got).all()) and torch.allclose(got, want, rtol=rtol, atol=atol)
 
 
-def _flag_run(flag: str, value: str, call, inputs, module):
-    """``(kernels launched, output, gradients of the inputs and the module's parameters)`` of ``call`` with ``flag`` at
+def _flag_run(value: str, call, inputs, module):
+    """``(kernels launched, output, gradients of the inputs and the module's parameters)`` of ``call`` with the switch at
     ``value``."""
-    os.environ[flag] = value
+    os.environ[FLAG] = value
     inputs = [t.detach().clone().requires_grad_() for t in inputs]
     module.zero_grad(set_to_none=True)
     with _launches() as launched:
@@ -235,7 +178,7 @@ def _flag_run(flag: str, value: str, call, inputs, module):
 
 
 def _module_cases(dtype: torch.dtype) -> dict:
-    """Name -> (flag, module, call, inputs): an upstream module or the toolkit's forward patched on it, and its inputs."""
+    """Name -> (module, call, inputs): an upstream module or the toolkit's forward patched on it, and its inputs."""
     family.apply_inkling2_patches()
     torch.manual_seed(0)
     config = tiny_inkling2_loop_config().text_config
@@ -252,25 +195,21 @@ def _module_cases(dtype: torch.dtype) -> dict:
         for parameter in module.parameters():
             parameter.data.normal_(1.0 if "scale" in module.__class__.__name__.lower() else 0.0, 0.5)
     blocks, partial = torch.randn(2, 3, 4, hidden).to(dtype), torch.randn(2, 3, hidden).to(dtype)
-    clip_flag = "HALO_INKLING2_FUSED_CLIP"
     cases = {
-        "clip": (clip_flag, plain, plain, [clip_input]),
-        "scaled_clip": (clip_flag, scaled, scaled, [clip_input]),
-        "log_scaled_clip": (clip_flag, log_scaled, lambda x: log_scaled(x, positions), [clip_input]),
+        "clip": (plain, plain, [clip_input]),
+        "scaled_clip": (scaled, scaled, [clip_input]),
+        "log_scaled_clip": (log_scaled, lambda x: log_scaled(x, positions), [clip_input]),
         "read": (
-            "HALO_INKLING2_FUSED_READ",
             read,
             lambda *x: family._block_attention_residual_forward(read, *x),
             [blocks, partial],
         ),
         "message_read": (
-            "HALO_INKLING2_FUSED_READ",
             message_read,
             lambda *x: family._message_attention_residual_forward(message_read, *x, 1),
             [blocks, partial],
         ),
         "gate": (
-            "HALO_INKLING2_FUSED_GATE",
             gate,
             lambda *x: family._message_gate_forward(gate, *x),
             [partial, partial.flip(0)],
@@ -288,8 +227,7 @@ def _module_cases(dtype: torch.dtype) -> dict:
             conv.document_positions = torch.arange(23).remainder(7).view(1, 23) if packed else None
             inputs = [torch.randn(1, 23, width).to(dtype)] + [torch.randn(1, 23, 24).to(dtype)] * dynamic
             cases[f"conv_{'dynamic' if dynamic else 'static'}_{'packed' if packed else 'single'}"] = (
-                "HALO_INKLING2_FUSED_CONV",
-                conv,
+                    conv,
                 conv,
                 inputs,
             )
@@ -301,9 +239,9 @@ def module_findings(dtype_name: str) -> list[str]:
     inputs and parameters, the kernels launched with the switch on and none with it off."""
     dtype, found = getattr(torch, dtype_name), []
     rtol, atol_fraction = _TOLERANCE[dtype]
-    for name, (flag, module, call, inputs) in _module_cases(dtype).items():
-        want_launched, *want = _flag_run(flag, "0", call, inputs, module)
-        got_launched, *got = _flag_run(flag, "1", call, inputs, module)
+    for name, (module, call, inputs) in _module_cases(dtype).items():
+        want_launched, *want = _flag_run("0", call, inputs, module)
+        got_launched, *got = _flag_run("1", call, inputs, module)
         if want_launched or not got_launched:
             found.append(f"{name}: launches {dict(want_launched)} with the switch off, {dict(got_launched)} on")
         if len(got[1]) != len(want[1]) or not all(
@@ -354,9 +292,8 @@ def swiglu_findings(dtype_name: str) -> list[str]:
     return found
 
 
-def _loss_and_grads(knob: str, value: str, lora: bool, seq: int):
-    for name in FUSED_FLAGS:
-        os.environ[name] = value if name == knob else "0"
+def _loss_and_grads(value: str, lora: bool, seq: int):
+    os.environ[FLAG] = value
     torch.manual_seed(0)
     model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"])
     assert TINY_INKLING2_LOOP_TEXT["loop_num_passes"] == 3
@@ -373,26 +310,19 @@ def _loss_and_grads(knob: str, value: str, lora: bool, seq: int):
     return launched, loss.detach(), {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
 
 
-def model_findings(knob: str) -> list[str]:
-    """In the interpreter: a tiny Inkling-2-Mini trained a step with ``knob`` off and on, once at a length on a tile edge
-    and once with LoRA off it; its kernels must have run, and loss and gradients agree."""
+def model_findings(lora: str) -> list[str]:
+    """In the interpreter: a tiny Inkling-2-Mini trained a step with the switch off and on, with LoRA or not; every kernel
+    must have run on, none off, and loss and gradients agree."""
     family.apply_inkling2_patches()
-    rtol, atol_fraction = _MODEL_TOLERANCE.get(knob, (1e-4, 1e-5))
-    found = []
-    for lora, seq in ((False, 24), (True, 17)):
-        case = f"lora={lora} seq={seq}"
-        (ran_off, want_loss, want), (ran_on, got_loss, got) = (
-            _loss_and_grads(knob, value, lora, seq) for value in ("0", "1")
-        )
-        if ran_off.get(KERNEL_MODULES[knob]) or not ran_on.get(KERNEL_MODULES[knob]):
-            found.append(f"{case}: kernel launches {dict(ran_off)} with the switch off, {dict(ran_on)} on")
-        if not want or got.keys() != want.keys():
-            found.append(f"{case}: gradient sets differ")
-            continue
-        if not _close(got_loss, want_loss, 1e-5, 0.0):
-            found.append(f"{case}: loss {got_loss.item()} vs {want_loss.item()}")
-        found += [f"{case}: grad {n}" for n in want if not _close(got[n], want[n], rtol, atol_fraction)]
-    return found
+    use_lora, seq, found = lora == "lora", 17 if lora == "lora" else 24, []
+    (ran_off, want_loss, want), (ran_on, got_loss, got) = (_loss_and_grads(value, use_lora, seq) for value in "01")
+    if any(ran_off.get(name) for name in KERNEL_MODULES) or not all(ran_on.get(name) for name in KERNEL_MODULES):
+        found.append(f"kernel launches {dict(ran_off)} with the switch off, {dict(ran_on)} on")
+    if not want or got.keys() != want.keys():
+        return [*found, "gradient sets differ"]
+    if not _close(got_loss, want_loss, 1e-5, 0.0):
+        found.append(f"loss {got_loss.item()} vs {want_loss.item()}")
+    return found + [f"grad {n}" for n in want if not _close(got[n], want[n], *_MODEL_TOLERANCE)]
 
 
 def _findings(check: str, arg: str) -> list[str]:
@@ -405,9 +335,9 @@ def test_the_kernels_match_the_upstream_code(check, dtype_name):
     assert _findings(check, dtype_name) == []
 
 
-@pytest.mark.parametrize("knob", KERNEL_MODULES)
-def test_a_model_trains_the_same_with_the_flag_on(knob):
-    assert _findings("model_findings", knob) == []
+@pytest.mark.parametrize("lora", ["full", "lora"])
+def test_a_model_trains_the_same_with_the_switch_on(lora):
+    assert _findings("model_findings", lora) == []
 
 
 if __name__ == "__main__":
