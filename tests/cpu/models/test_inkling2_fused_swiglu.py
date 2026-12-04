@@ -134,3 +134,7 @@ def test_off_cuda_the_flag_leaves_the_upstream_activation(monkeypatch):
     gate, up = torch.randn(4, 8, dtype=torch.bfloat16), torch.randn(4, 8, dtype=torch.bfloat16)
     want = (act.gate_softcap(gate.float()) * torch.sigmoid(gate.float()) * act.up_softcap(up.float())).to(gate.dtype)
     assert torch.equal(act.forward(gate, up), want)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
