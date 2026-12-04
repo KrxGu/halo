@@ -20,18 +20,39 @@ def _states(blocks_ptr, partial_ptr, row, b, cols, hidden, NB: tl.constexpr):
     ok = cols[None, :] < hidden
     base = (row * (NB - 1) + b[:, None]) * hidden + cols[None, :]
     x = tl.load(blocks_ptr + base, mask=(b[:, None] < NB - 1) & ok, other=0.0).to(tl.float32)
-    p = tl.load(partial_ptr + row * hidden + cols[None, :] + b[:, None] * 0, mask=(b[:, None] == NB - 1) & ok, other=0.0)
+    p = tl.load(
+        partial_ptr + row * hidden + cols[None, :] + b[:, None] * 0, mask=(b[:, None] == NB - 1) & ok, other=0.0
+    )
     return x + p.to(tl.float32)
 
 
 @triton.jit
-def _queries(query_ptr, q, cols, hidden, Q: tl.constexpr):
-    return tl.load(query_ptr + q[:, None] * hidden + cols[None, :], mask=(q[:, None] < Q) & (cols[None, :] < hidden), other=0.0)
+def _queries(ptr, first, q, cols, hidden, Q: tl.constexpr):
+    """``[QP, tile]``: query ``q`` of the table at ``ptr`` (rows ``first + q``), zero past ``Q`` and ``hidden``."""
+    return tl.load(
+        ptr + (first + q[:, None]) * hidden + cols[None, :],
+        mask=(q[:, None] < Q) & (cols[None, :] < hidden),
+        other=0.0,
+    )
 
 
 @triton.jit
-def _scores(blocks_ptr, partial_ptr, query_ptr, g_ptr, row, hidden, eps, scale, NB: tl.constexpr, Q: tl.constexpr,
-            NBP: tl.constexpr, QP: tl.constexpr, TILE: tl.constexpr, WITH_G: tl.constexpr):
+def _scores(
+    blocks_ptr,
+    partial_ptr,
+    query_ptr,
+    g_ptr,
+    row,
+    hidden,
+    eps,
+    scale,
+    NB: tl.constexpr,
+    Q: tl.constexpr,
+    NBP: tl.constexpr,
+    QP: tl.constexpr,
+    TILE: tl.constexpr,
+    WITH_G: tl.constexpr,
+):
     """Pass one over the row: per block ``rstd`` and the softmax ``w`` over blocks, ``[NBP, QP]``; with ``WITH_G`` also
     ``x . g`` (the raw dot of each state with each query's output gradient) and ``x . query``."""
     b, q, k = tl.arange(0, NBP), tl.arange(0, QP), tl.arange(0, TILE)
@@ -42,9 +63,9 @@ def _scores(blocks_ptr, partial_ptr, query_ptr, g_ptr, row, hidden, eps, scale, 
         cols = start + k
         x = _states(blocks_ptr, partial_ptr, row, b, cols, hidden, NB)
         sumsq += tl.sum(x * x, axis=1)
-        qdot += tl.sum(x[:, None, :] * _queries(query_ptr, q, cols, hidden, Q)[None, :, :], axis=2)
+        qdot += tl.sum(x[:, None, :] * _queries(query_ptr, 0, q, cols, hidden, Q)[None, :, :], axis=2)
         if WITH_G:
-            g = tl.load(g_ptr + (row * Q + q[:, None]) * hidden + cols[None, :], mask=(q[:, None] < Q) & (cols[None, :] < hidden), other=0.0)
+            g = _queries(g_ptr, row * Q, q, cols, hidden, Q)
             gdot += tl.sum(x[:, None, :] * g[None, :, :], axis=2)
     rstd = tl.rsqrt(sumsq / hidden + eps)
     s = tl.where(b[:, None] < NB, qdot * rstd[:, None] * scale, float("-inf"))
@@ -53,26 +74,61 @@ def _scores(blocks_ptr, partial_ptr, query_ptr, g_ptr, row, hidden, eps, scale, 
 
 
 @triton.jit
-def _fwd_kernel(blocks_ptr, partial_ptr, query_ptr, out_ptr, hidden, eps, scale, NB: tl.constexpr, Q: tl.constexpr,
-                NBP: tl.constexpr, QP: tl.constexpr, TILE: tl.constexpr):
+def _fwd_kernel(
+    blocks_ptr,
+    partial_ptr,
+    query_ptr,
+    out_ptr,
+    hidden,
+    eps,
+    scale,
+    NB: tl.constexpr,
+    Q: tl.constexpr,
+    NBP: tl.constexpr,
+    QP: tl.constexpr,
+    TILE: tl.constexpr,
+):
     row = tl.program_id(0).to(tl.int64)
-    rstd, w, _, _ = _scores(blocks_ptr, partial_ptr, query_ptr, out_ptr, row, hidden, eps, scale, NB, Q, NBP, QP, TILE, False)
+    rstd, w, _, _ = _scores(
+        blocks_ptr, partial_ptr, query_ptr, out_ptr, row, hidden, eps, scale, NB, Q, NBP, QP, TILE, False
+    )
     b, q, k = tl.arange(0, NBP), tl.arange(0, QP), tl.arange(0, TILE)
     wr = w * rstd[:, None]
     for start in range(0, hidden, TILE):
         cols = start + k
         x = _states(blocks_ptr, partial_ptr, row, b, cols, hidden, NB)
         out = tl.sum(wr[:, :, None] * x[:, None, :], axis=0)
-        tl.store(out_ptr + (row * Q + q[:, None]) * hidden + cols[None, :], out, mask=(q[:, None] < Q) & (cols[None, :] < hidden))
+        tl.store(
+            out_ptr + (row * Q + q[:, None]) * hidden + cols[None, :],
+            out,
+            mask=(q[:, None] < Q) & (cols[None, :] < hidden),
+        )
 
 
 @triton.jit
-def _bwd_kernel(g_ptr, blocks_ptr, partial_ptr, query_ptr, dblocks_ptr, dpartial_ptr, coeff_ptr, hidden, eps, scale,
-                NB: tl.constexpr, Q: tl.constexpr, NBP: tl.constexpr, QP: tl.constexpr, TILE: tl.constexpr):
+def _bwd_kernel(
+    g_ptr,
+    blocks_ptr,
+    partial_ptr,
+    query_ptr,
+    dblocks_ptr,
+    dpartial_ptr,
+    coeff_ptr,
+    hidden,
+    eps,
+    scale,
+    NB: tl.constexpr,
+    Q: tl.constexpr,
+    NBP: tl.constexpr,
+    QP: tl.constexpr,
+    TILE: tl.constexpr,
+):
     # o_q = sum_b w_bq n_b, n_b = r_b x_b, score_bq = scale n_b . query_q. dw = n . g; ds = w (dw - sum_b w dw);
     # dn_b = sum_q (w_bq g_q + scale ds_bq query_q); dx_b = r_b dn_b - x_b r_b^3 mean(dn_b x_b).
     row = tl.program_id(0).to(tl.int64)
-    rstd, w, qdot, gdot = _scores(blocks_ptr, partial_ptr, query_ptr, g_ptr, row, hidden, eps, scale, NB, Q, NBP, QP, TILE, True)
+    rstd, w, qdot, gdot = _scores(
+        blocks_ptr, partial_ptr, query_ptr, g_ptr, row, hidden, eps, scale, NB, Q, NBP, QP, TILE, True
+    )
     b, q, k = tl.arange(0, NBP), tl.arange(0, QP), tl.arange(0, TILE)
     dw = rstd[:, None] * gdot
     ds = w * (dw - tl.sum(w * dw, axis=0)[None, :]) * scale
@@ -81,17 +137,39 @@ def _bwd_kernel(g_ptr, blocks_ptr, partial_ptr, query_ptr, dblocks_ptr, dpartial
     for start in range(0, hidden, TILE):
         cols = start + k
         x = _states(blocks_ptr, partial_ptr, row, b, cols, hidden, NB)
-        g = tl.load(g_ptr + (row * Q + q[:, None]) * hidden + cols[None, :], mask=(q[:, None] < Q) & (cols[None, :] < hidden), other=0.0)
-        dn = tl.sum(w[:, :, None] * g[None, :, :] + ds[:, :, None] * _queries(query_ptr, q, cols, hidden, Q)[None, :, :], axis=1)
+        g = _queries(g_ptr, row * Q, q, cols, hidden, Q)
+        dn = tl.sum(
+            w[:, :, None] * g[None, :, :] + ds[:, :, None] * _queries(query_ptr, 0, q, cols, hidden, Q)[None, :, :],
+            axis=1,
+        )
         dx = rstd[:, None] * dn - x * cx[:, None]
         ok = cols[None, :] < hidden
-        tl.store(dblocks_ptr + (row * (NB - 1) + b[:, None]) * hidden + cols[None, :], dx.to(dblocks_ptr.dtype.element_ty), mask=(b[:, None] < NB - 1) & ok)
-        tl.store(dpartial_ptr + row * hidden + cols[None, :] + b[:, None] * 0, dx.to(dpartial_ptr.dtype.element_ty), mask=(b[:, None] == NB - 1) & ok)
+        tl.store(
+            dblocks_ptr + (row * (NB - 1) + b[:, None]) * hidden + cols[None, :],
+            dx.to(dblocks_ptr.dtype.element_ty),
+            mask=(b[:, None] < NB - 1) & ok,
+        )
+        tl.store(
+            dpartial_ptr + row * hidden + cols[None, :] + b[:, None] * 0,
+            dx.to(dpartial_ptr.dtype.element_ty),
+            mask=(b[:, None] == NB - 1) & ok,
+        )
 
 
 @triton.jit
-def _dquery_kernel(blocks_ptr, partial_ptr, coeff_ptr, out_ptr, rows, hidden, NB: tl.constexpr, NBP: tl.constexpr,
-                   QP: tl.constexpr, TILE: tl.constexpr, GROUPS: tl.constexpr):
+def _dquery_kernel(
+    blocks_ptr,
+    partial_ptr,
+    coeff_ptr,
+    out_ptr,
+    rows,
+    hidden,
+    NB: tl.constexpr,
+    NBP: tl.constexpr,
+    QP: tl.constexpr,
+    TILE: tl.constexpr,
+    GROUPS: tl.constexpr,
+):
     """``out[group] = sum over the group's rows of coeff_bq * x_b``, the query gradient's partial sums."""
     cols = tl.program_id(0) * TILE + tl.arange(0, TILE)
     group = tl.program_id(1)
@@ -140,7 +218,21 @@ class _Read(torch.autograd.Function):
         dblocks, dpartial = torch.empty_like(blocks), torch.empty_like(partial)
         coeff = torch.empty(rows, nbp, qp, device=grad.device, dtype=torch.float32)
         _bwd_kernel[(rows,)](
-            grad, blocks, partial, query, dblocks, dpartial, coeff, hidden, ctx.eps, hidden**-0.5, nb, q, nbp, qp, _TILE,
+            grad,
+            blocks,
+            partial,
+            query,
+            dblocks,
+            dpartial,
+            coeff,
+            hidden,
+            ctx.eps,
+            hidden**-0.5,
+            nb,
+            q,
+            nbp,
+            qp,
+            _TILE,
             num_warps=4,
         )
         parts = torch.empty(_ROW_GROUPS, qp, hidden, device=grad.device, dtype=torch.float32)
@@ -150,7 +242,9 @@ class _Read(torch.autograd.Function):
         return dblocks, dpartial, parts.sum(0)[:q], None
 
 
-def attention_residual_read(blocks: torch.Tensor, partial: torch.Tensor, query: torch.Tensor, eps: float) -> torch.Tensor:
+def attention_residual_read(
+    blocks: torch.Tensor, partial: torch.Tensor, query: torch.Tensor, eps: float
+) -> torch.Tensor:
     """``[..., queries, hidden]`` fp32: each of ``query`` ``[queries, hidden]`` (fp32) attends over the RMS-normalized
     ``blocks`` ``[..., n, hidden]`` and ``partial`` ``[..., hidden]``, scores scaled by ``hidden ** -0.5``."""
     if not partial.is_cuda:
