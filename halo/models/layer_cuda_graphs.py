@@ -15,7 +15,7 @@ from torch.utils._pytree import TreeSpec, tree_flatten, tree_unflatten
 from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.env import env_flag
-from halo.models.gradient_checkpointing import _declares_non_reentrant, in_backward_pass, patch_layer_forward
+from halo.models.gradient_checkpointing import declares_non_reentrant, in_backward_pass, patch_layer_forward
 from halo.runtime.ranks import get_global_world_size
 
 logger = logging.getLogger(__name__)
@@ -126,7 +126,7 @@ class LayerCudaGraphs:
 
     def _is_graphable(self, signature: _Signature) -> bool:
         checkpoint = getattr(self.layer, "_gradient_checkpointing_func", None)
-        if checkpoint is not None and _declares_non_reentrant(checkpoint):
+        if checkpoint is not None and declares_non_reentrant(checkpoint):
             # A non-reentrant recompute stops its forward early with an exception a capture cannot survive.
             if not _warned_non_reentrant:
                 _warned_non_reentrant.append(True)
