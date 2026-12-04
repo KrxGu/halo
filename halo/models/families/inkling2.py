@@ -13,6 +13,7 @@ import torch.nn.functional as F
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
+from halo.env import env_flag
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
@@ -45,6 +46,20 @@ def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, to
     return logits, weights * self.routed_scaling_factor, indices
 
 
+def _weighted_block_sum(weights: torch.Tensor, stacked_states: torch.Tensor) -> torch.Tensor:
+    """``weights.transpose(-1, -2) @ stacked_states`` for ``weights`` ``[..., blocks, queries]`` and ``stacked_states``
+    ``[..., blocks, hidden]``, as one multiply-add per block. The blocks number one to five, so the matmul is a batch
+    of one row per token with a contraction of at most five: cuBLAS hands it to MAGMA's fp32 kernel, which runs about
+    25x slower than the memory-bound multiply-adds. Off (``HALO_SPLIT_READOUT`` unset), the matmul."""
+    if not env_flag("HALO_SPLIT_READOUT"):
+        return weights.transpose(-1, -2) @ stacked_states
+    total = None
+    for block in range(stacked_states.shape[-2]):
+        term = weights[..., block, :, None] * stacked_states[..., block, None, :]
+        total = term if total is None else total + term
+    return total
+
+
 def _block_attention_residual_forward(self, block_states, partial_block_states):
     """Each position's queries attend over its block states, as two matmuls and a softmax over the blocks. Under SDPA the
     memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times this peak
@@ -56,7 +71,7 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     queries = self.query.float().view(-1, hidden_size)
     # [..., blocks, queries], normalized over the blocks
     weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
-    return (weights.transpose(-1, -2) @ stacked_states).unbind(-2)
+    return _weighted_block_sum(weights, stacked_states).unbind(-2)
 
 
 def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
@@ -87,7 +102,7 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     queries = self.query[loop_layer_idx].float()
     # [..., blocks, 4], normalized over the blocks -> [..., 4, hidden]
     weights = (stacked_states @ queries.T * hidden_size**-0.5).softmax(dim=-2)
-    return weights.transpose(-1, -2) @ stacked_states
+    return _weighted_block_sum(weights, stacked_states)
 
 
 def _relative_distance_forward(upstream):
