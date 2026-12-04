@@ -17,7 +17,7 @@ if [ ! -f $GT/Cargo.toml ]; then
   echo "$GT_SHA  $GT.tgz" | sha256sum -c - && mkdir -p $GT && tar xzf "$GT.tgz" --strip-components=1 -C $GT
   sed -i '1i cargo-features = ["profile-rustflags"]' $GT/Cargo.toml  # its profiling profile needs the unstable feature
   sed -i 's/^#\[pymodule\]$//' $GT/src/lib.rs  # no Python module of its own: the linker then drops its bindings
-  find $GT/src -name '*.rs' | xargs sed -i 's/pub(crate)/pub/g'  # the batch encode its Python bindings call
+  find $GT/src -name '*.rs' | xargs sed -i 's/pub(crate) \(mod\|fn\|enum\|struct\)/pub \1/'  # the batch encode its Python bindings call
 fi
 rustup toolchain install nightly-2026-12-04 --profile minimal --no-self-update
 export RUSTUP_TOOLCHAIN=nightly-2026-12-04
