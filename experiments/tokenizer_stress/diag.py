@@ -18,7 +18,15 @@ bt = tok.backend_tokenizer
 print("MODEL", name, "tokenizers", tokenizers.__version__, "python unicode", unicodedata.unidata_version, "docs", len(docs), flush=True)
 native = load_native("fused_tokenize")
 b = native.start_build(os.path.join(d, "tokenizer.json"))
-enc = b.finish(bt.to_str()) if True else None
+def compact(j):
+    out, ins, esc = [], False, False
+    for c in j:
+        if ins: esc, ins = (not esc and c == "\\"), (esc or c != '"')
+        elif c in " \n\r\t": continue
+        else: ins = c == '"'
+        out.append(c)
+    return "".join(out)
+enc = b.finish(compact(open(os.path.join(d, "tokenizer.json"), encoding="utf-8").read()))  # the file itself, whatever the loaded tokenizer differs in
 ref = [e.ids for e in bt.encode_batch(docs, add_special_tokens=False)]
 flat, counts = enc.encode_texts(docs)
 ends = np.cumsum(counts)
