@@ -14,6 +14,8 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
 from halo.env import env_flag
+from halo.kernels.inkling2_message_gate import gate_input, gate_mix
+from halo.kernels.inkling2_residual_read import attention_residual_read
 from halo.kernels.l2_clip import l2_clip
 from halo.kernels.short_conv import short_conv
 from halo.kernels.softcapped_swiglu import kernel_available, softcapped_swiglu
@@ -70,6 +72,10 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times this peak
     at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this family, the same two
     matmuls."""
+    if env_flag("HALO_INKLING2_FUSED_READ"):
+        return attention_residual_read(
+            block_states, partial_block_states, self.query.float().view(-1, self.query.shape[-1]), self.norm.eps
+        ).unbind(-2)
     if glue.enabled() and self.norm.eps == glue.EPS:
         return glue.read(block_states, partial_block_states, self.query.float().view(-1, self.query.shape[-1])).unbind(
             -2
@@ -93,6 +99,11 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
     inputs against the weights it pins to fp32, which the run dtype casts."""
+    if env_flag("HALO_INKLING2_FUSED_GATE"):
+        gate_hidden_states = self.down_proj(gate_input(hidden_states, message, self.norm.eps, self.down_proj.weight.dtype)).float()
+        forget = self.forget_gate_proj(gate_hidden_states.to(self.forget_gate_proj.weight.dtype))
+        gain = self.message_gate_proj(gate_hidden_states.to(self.message_gate_proj.weight.dtype))
+        return gate_mix(hidden_states, message, forget, gain)
     if glue.enabled() and self.norm.eps == glue.EPS:
         gate_hidden_states = self.down_proj(
             glue.gate_input(hidden_states, message, self.down_proj.weight.dtype)
@@ -116,6 +127,8 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
     pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
     which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
+    if env_flag("HALO_INKLING2_FUSED_READ"):
+        return attention_residual_read(block_states, partial_block_states, self.query[loop_layer_idx].float(), self.norm.eps)
     if glue.enabled() and self.norm.eps == glue.EPS:
         return glue.read(block_states, partial_block_states, self.query[loop_layer_idx].float())
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2)
