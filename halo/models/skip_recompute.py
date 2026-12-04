@@ -16,7 +16,7 @@ from torch.utils.checkpoint import set_checkpoint_early_stop
 from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.env import env_flag, env_str, parse_flag
-from halo.models.gradient_checkpointing import in_backward_pass
+from halo.models.gradient_checkpointing import in_backward_pass, sizing_kept_sets
 from halo.models.gradient_checkpointing_plan import plan_layers
 from halo.models.layer_cuda_graphs import auto_graphs, release_layer_cuda_graphs
 from halo.runtime.ranks import get_global_world_size
@@ -69,12 +69,13 @@ class SkipRecompute:
             self._set(set())
             self.saved, self.measuring = {}, True
             torch.cuda.reset_peak_memory_stats()
+            sizing_kept_sets[0] = True
             try:
                 # A non-reentrant recompute stops early, before the layer's saved set is complete.
                 with set_checkpoint_early_stop(False):
                     loss = step()
             finally:
-                self.measuring = False
+                self.measuring = sizing_kept_sets[0] = False
             self.measured_tokens = tokens
             if not self.saved:
                 logger.warning("HALO_SKIP_RECOMPUTE measured no recompute: nothing is skipped.")

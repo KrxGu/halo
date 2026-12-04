@@ -83,6 +83,11 @@ def current_graph_task() -> int:
     return torch._C._current_graph_task_id()
 
 
+# True while skip-recompute sizes the layers' saved sets in their recomputes, so a kernel that keeps less for a layer
+# left unchecked sizes that smaller set.
+sizing_kept_sets = [False]
+
+
 def in_backward_pass() -> bool:
     """A training forward reaching a layer here is a checkpoint recompute (the signal torch's FSDP2 uses)."""
     return current_graph_task() != -1

@@ -289,7 +289,7 @@ class RelativeAttention(torch.autograd.Function):
     each softmax taken over its keys and its sink."""
 
     @staticmethod
-    def forward(ctx, q, k, v, bias, sinks, first, last, valid, scale, tiles):
+    def forward(ctx, q, k, v, bias, sinks, first, last, valid, scale, tiles, rebuild=None):
         batch, heads, length, dim = q.shape
         bm, bn, warps, stages = tiles["fwd"]
         out = q.new_empty(batch, length, heads, dim)
@@ -303,14 +303,24 @@ class RelativeAttention(torch.autograd.Function):
             BLOCK_M=bm, BLOCK_N=bn, D=dim, PRECISION=_precision(q.dtype), num_warps=warps,
             num_stages=stages,
         )  # fmt: skip
-        ctx.save_for_backward(q, k, v, skewed, sinks, first, last, valid, out, lse)  # the skewed copy stands for the logits
+        # The skewed copy stands for the logits, ``[B, H, L, ring]``: 48 KB a token at 24 heads. ``rebuild`` is the
+        # ``(states, proj)`` whose product the logits are, 0.8 KB a token, so backward skews them again.
+        ctx.rebuilds = rebuild is not None
+        ctx.save_for_backward(q, k, v, None if ctx.rebuilds else skewed, sinks, first, last, valid, out, lse, *(rebuild or ()))
         ctx.scale, ctx.tiles, ctx.bias_layout = scale, tiles, (bias.shape, bias.stride(), bias.dtype)
         return out
 
     @staticmethod
     def backward(ctx, d_out):
-        q, k, v, skewed, sinks, first, last, valid, out, lse = ctx.saved_tensors
+        q, k, v, skewed, sinks, first, last, valid, out, lse, *rebuild = ctx.saved_tensors
         batch, heads, length, dim = q.shape
+        if ctx.rebuilds:
+            states, proj = rebuild
+            dtype = ctx.bias_layout[2]
+            logits = torch.matmul(states.to(dtype), proj.to(dtype)).transpose(1, 2)
+            extent = logits.shape[-1]
+            ring = _ring_size(extent)
+            skewed = _skew(logits, logits.new_empty(batch, heads, length, ring), extent, ring, ring)
         group = heads // k.shape[1]
         d_out = d_out.contiguous()
         delta = torch.empty(batch, length, heads, device=q.device, dtype=torch.float32)
@@ -343,4 +353,4 @@ class RelativeAttention(torch.autograd.Function):
                 _skew(skewed_grad, dbias, ring, extent, ring)
         if ctx.needs_input_grad[4]:  # the sink's share of each row is exp(sink - lse), and its logit carries no value
             dsinks = (-torch.exp(sinks.float() - lse) * delta.transpose(1, 2)).to(sinks.dtype).unsqueeze(-1)
-        return dq, dk, dv, dbias, dsinks, None, None, None, None, None
+        return dq, dk, dv, dbias, dsinks, None, None, None, None, None, None

@@ -46,5 +46,36 @@ def test_int64_offsets_are_normalized_and_grads_keep_input_dtype():
     assert mat_b.grad is not None and mat_b.grad.dtype == torch.bfloat16
 
 
+def _saved_shapes(mat_a, mat_b, offs):
+    saved = []
+
+    def pack(tensor):
+        saved.append(tuple(tensor.shape))
+        return tensor
+
+    with torch.autograd.graph.saved_tensors_hooks(pack, lambda tensor: tensor):
+        out = grouped_mm(mat_a, mat_b, offs=offs)
+    return out, saved
+
+
+def test_a_frozen_weight_keeps_no_activations_and_gradients_are_unchanged():
+    mat_a, mat_b, offs = _inputs()
+    out, saved = _saved_shapes(mat_a, mat_b.detach(), offs)
+    assert (6, 8) not in saved and (2, 8, 4) in saved
+    out.float().sum().backward()
+    reference_a, reference_b, _ = _inputs()
+    reference_b.requires_grad_(False)
+    grouped_mm(reference_a, reference_b, offs=offs).float().sum().backward()
+    assert torch.equal(mat_a.grad, reference_a.grad)
+
+
+def test_a_weight_gradient_alone_keeps_the_activations_and_not_the_weights():
+    mat_a, mat_b, offs = _inputs()
+    out, saved = _saved_shapes(mat_a.detach(), mat_b, offs)
+    assert (6, 8) in saved and (2, 8, 4) not in saved
+    out.float().sum().backward()
+    assert mat_b.grad is not None
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
