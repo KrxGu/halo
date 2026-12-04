@@ -14,6 +14,7 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
 from halo.env import env_flag
+from halo.kernels.l2_clip import l2_clip
 from halo.kernels.unweighted_rms_norm import unweighted_rms_norm
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.families import inkling2_glue as glue
@@ -151,6 +152,37 @@ def _patch_glue(modeling) -> None:
             lambda self, attn, states: self.linear(glue.attention_gate(attn, self.gate_proj(states))), gated.forward
         ),
     )
+
+
+def _log_scale_tau(log_scale: nn.Module, position_ids: torch.Tensor) -> torch.Tensor:
+    """``Inkling2LoopLogScale``'s per-token factor, as it computes it."""
+    floor = log_scale.log_scaling_n_floor
+    return 1.0 + log_scale.log_scaling_alpha * torch.log(((position_ids + 1).float() / floor).clamp(min=1.0))
+
+
+def _fused_clip_forward(fused, upstream):
+    """``fused`` under ``HALO_INKLING2_FUSED_CLIP``, else the upstream forward: one kernel per direction in place of the
+    cast, scale, norm, clamp and multiply passes."""
+
+    @functools.wraps(upstream)
+    def forward(self, hidden_states, *args):
+        return (fused if env_flag("HALO_INKLING2_FUSED_CLIP") else upstream)(self, hidden_states, *args)
+
+    return forward
+
+
+def _patch_fused_clip(modeling) -> None:
+    """Mini's L2 clips on :func:`l2_clip`, and the value norm on :func:`unweighted_rms_norm`."""
+    fused = {
+        modeling.Inkling2LoopL2Clip: lambda self, x: l2_clip(x, self.threshold),
+        modeling.Inkling2LoopScaledL2Clip: lambda self, x, position_ids=None: l2_clip(x, self.threshold, self.scale),
+        modeling.Inkling2LoopLogScaledL2Clip: lambda self, x, position_ids: l2_clip(
+            x, self.l2_clip.threshold, self.scale, _log_scale_tau(self.log_scale, position_ids)
+        ),
+        modeling.Inkling2LoopUnweightedRMSNorm: lambda self, x: unweighted_rms_norm(x, self.eps, x.dtype),
+    }
+    for cls, forward in fused.items():
+        patch_layer_forward(cls, _fused_clip_forward(forward, cls.forward))
 
 
 def _relative_distance_forward(upstream):
@@ -409,6 +441,7 @@ def apply_inkling2_patches() -> None:
         patch_layer_forward(message_residual, _message_attention_residual_forward)
         patch_layer_forward(message_gate, _message_gate_forward)
         _patch_glue(inkling2_loop_modeling)
+        _patch_fused_clip(inkling2_loop_modeling)
     # A later pass hands each looped layer its messages as an fp32 positional input, which one process keeps fp32. The
     # FSDP2 wrap's forward-input cast would round them to the run dtype at every looped layer, so it is left off.
     for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):

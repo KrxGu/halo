@@ -7,12 +7,13 @@ import torch
 import transformers.models.inkling2_loop.modeling_inkling2_loop as loop_modeling
 from peft import LoraConfig, get_peft_model
 
+from halo.kernels.l2_clip import l2_clip
 from halo.kernels.unweighted_rms_norm import unweighted_rms_norm
-from halo.models.families.inkling2 import apply_inkling2_patches
-from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages
+from halo.models.families.inkling2 import _log_scale_tau, apply_inkling2_patches
+from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages, tiny_inkling2_loop_config
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
-KNOBS = ("HALO_INKLING2_FUSED_NORM", "HALO_INKLING2_COMPILE_GLUE")
+KNOBS = ("HALO_INKLING2_FUSED_NORM", "HALO_INKLING2_COMPILE_GLUE", "HALO_INKLING2_FUSED_CLIP")
 
 
 def test_the_function_passes_gradcheck_in_fp64():
@@ -32,6 +33,31 @@ def test_the_function_is_the_eager_norm_with_the_cast_folded_in(dtype):
     assert got.dtype == torch.float32 and x.grad.dtype == dtype
     torch.testing.assert_close(got, want, rtol=1e-6, atol=1e-6)
     torch.testing.assert_close(x.grad, want_grad, rtol=1e-5 if dtype == torch.float32 else 1e-2, atol=1e-6)
+
+
+def test_l2_clip_passes_gradcheck_in_fp64_clipped_and_not():
+    x = (torch.randn(2, 5, 3, 8, dtype=torch.float64) * torch.tensor([0.1, 1.0, 10.0]).view(1, 1, 3, 1)).requires_grad_()
+    scale = (torch.rand(3, 8, dtype=torch.float64) + 0.5).requires_grad_()
+    tau = torch.rand(1, 5, dtype=torch.float64) + 0.5
+    assert torch.autograd.gradcheck(lambda t, s: l2_clip(t, 4.0, s, tau), (x, scale))
+    assert torch.autograd.gradcheck(lambda t: l2_clip(t, 4.0), (x,))
+
+
+def test_l2_clip_is_the_log_scaled_eager_clip_in_bf16():
+    clip = loop_modeling.Inkling2LoopLogScaledL2Clip(tiny_inkling2_loop_config().text_config, 3, 8, 4.0)
+    clip.scale.data = torch.rand(3, 8) + 0.5
+    positions = torch.arange(40).view(1, 40) * 300
+    x = (torch.randn(1, 40, 3, 8) * 3).bfloat16().requires_grad_()
+    weights = torch.randn(1, 40, 3, 8)
+    want = clip(x, positions)
+    (want.float() * weights).sum().backward()
+    want_grad, want_scale, x.grad, clip.scale.grad = x.grad.clone(), clip.scale.grad.clone(), None, None
+    tau = _log_scale_tau(clip.log_scale, positions)
+    got = l2_clip(x, 4.0, clip.scale, tau)
+    (got.float() * weights).sum().backward()
+    torch.testing.assert_close(got.float(), want.float(), rtol=1e-2, atol=1e-2)
+    torch.testing.assert_close(x.grad.float(), want_grad.float(), rtol=2e-2, atol=2e-2)
+    torch.testing.assert_close(clip.scale.grad, want_scale, rtol=2e-2, atol=2e-2)
 
 
 def _loss_and_grads(monkeypatch, knob: str | None, lora: bool, seq: int = 24):

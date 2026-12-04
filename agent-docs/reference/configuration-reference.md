@@ -138,6 +138,7 @@ Read from the environment (not the YAML); set in the launch command / `.env`. To
 | `HALO_FUSED_TEXT` | on | `0` skips the fused native parquet decode and tokenize of a raw-text bake in `prepare_dataset.py`, which then runs the ordinary load and map. It is also off under several ranks. |
 | `HALO_FUSED_HEAD_LOSS` | off | `1` scores Inkling-2-Mini's training head through Liger's fused linear cross-entropy. Token accuracy is kept; entropy is not recorded on those steps |
 | `HALO_INKLING2_FUSED_NORM` | off | `1` normalizes Inkling-2's attention-residual and message-gate reads in one kernel, at fp32 |
+| `HALO_INKLING2_FUSED_CLIP` | off | `1` runs Inkling-2-Mini's attention L2 clips (query, key and relative-logit clips, with their scale and log scale) and its value norm as one Triton kernel per direction. Read per call. |
 | `HALO_INKLING2_COMPILE_GLUE` | off | `1` runs Inkling-2-Mini's fp32 glue (the attention-residual reads, the message gate's norms and mix, the gated output projection's gate, the L2 clips) as `torch.compile`d functions of tensors only, one dynamic-shape graph set per function; compiles in the first steps. Read per call. |
 | `HALO_LAYER_CUDA_GRAPHS` | off | `1` replays each checkpointed decoder layer as a CUDA graph, on one process |
 | `HALO_SKIP_RECOMPUTE` | off | `1` leaves decoder layers unchecked where measured free memory holds their saved activations |
