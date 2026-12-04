@@ -51,6 +51,8 @@ class SkipRecompute:
             finally:
                 self.measuring = False
             self.measured_tokens = tokens
+            if not self.saved:
+                logger.warning("HALO_SKIP_RECOMPUTE measured no recompute (non-reentrant checkpointing?): nothing is skipped.")
             self._decide(torch.cuda.max_memory_allocated(), torch.cuda.get_device_properties(0).total_memory)
             return loss
         self._set(self.unchecked)
