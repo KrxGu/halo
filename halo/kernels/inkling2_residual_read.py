@@ -10,7 +10,7 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-_TILE = 128  # columns per step: the [blocks, queries, tile] product stays a few registers per thread
+_TILE = 512  # columns per step; the [blocks, queries, tile] product is held in registers
 _ROW_GROUPS = 128  # programs reducing the query gradient, each over its share of the rows
 
 
@@ -182,6 +182,12 @@ def _dquery_kernel(
     tl.store(out_ptr + (group * QP + q[:, None]) * hidden + cols[None, :], acc, mask=cols[None, :] < hidden)
 
 
+def _warps(queries: int) -> int:
+    """One query: a small product per row, four warps keep the loads in flight. Several: the product is four times as
+    large, and two warps (more registers each) run it faster."""
+    return 4 if queries == 1 else 2
+
+
 def _shape(blocks: torch.Tensor, query: torch.Tensor):
     nb, q = blocks.shape[-2] + 1, query.shape[0]
     return nb, q, triton.next_power_of_2(nb), triton.next_power_of_2(q)
@@ -204,7 +210,7 @@ class _Read(torch.autograd.Function):
         nb, q, nbp, qp = _shape(blocks, query)
         out = torch.empty(*partial.shape[:-1], q, hidden, device=partial.device, dtype=torch.float32)
         _fwd_kernel[(partial.numel() // hidden,)](
-            blocks, partial, query, out, hidden, eps, hidden**-0.5, nb, q, nbp, qp, _TILE, num_warps=4
+            blocks, partial, query, out, hidden, eps, hidden**-0.5, nb, q, nbp, qp, _TILE, num_warps=_warps(q)
         )
         return out
 
@@ -233,11 +239,11 @@ class _Read(torch.autograd.Function):
             nbp,
             qp,
             _TILE,
-            num_warps=4,
+            num_warps=_warps(q),
         )
         parts = torch.empty(_ROW_GROUPS, qp, hidden, device=grad.device, dtype=torch.float32)
         _dquery_kernel[(triton.cdiv(hidden, _TILE), _ROW_GROUPS)](
-            blocks, partial, coeff, parts, rows, hidden, nb, nbp, qp, _TILE, _ROW_GROUPS, num_warps=4
+            blocks, partial, coeff, parts, rows, hidden, nb, nbp, qp, _TILE, _ROW_GROUPS, num_warps=_warps(q)
         )
         return dblocks, dpartial, parts.sum(0)[:q], None
 
