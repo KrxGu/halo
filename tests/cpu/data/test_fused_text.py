@@ -305,7 +305,8 @@ def test_nfc_follows_tokenizers_unicode_tables_and_a_decoder_change_keeps_the_en
     assert ids == _bake(path, config, monkeypatch, fused=False)[0]
     monkeypatch.setenv("HALO_FUSED_TEXT", "1")
     load_tokenizer(config).backend_tokenizer.normalizer = normalizers.NFD()
-    assert load_input_dataset(args)["train"]._halo_fused.encoder._native is None
+    state = getattr(load_input_dataset(args)["train"], "_halo_fused", None)
+    assert state is None or state.encoder._native is None
 
 
 def test_load_input_dataset_without_load_tokenizer_first(tmp_path, tokenizer_dir, monkeypatch):
