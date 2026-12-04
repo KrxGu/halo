@@ -285,9 +285,7 @@ def test_nfc_follows_tokenizers_unicode_tables_and_a_decoder_change_keeps_the_en
     loading, leaves the file's encoder in use, but a changed normalizer does not."""
     backend = Tokenizer(models.BPE())
     backend.normalizer = normalizers.NFC()
-    backend.pre_tokenizer = pre_tokenizers.Sequence(
-        [pre_tokenizers.Split(r"\p{L}+| ?\p{N}+| ?[^\s\p{L}\p{N}]+|\s+", "isolated"), pre_tokenizers.ByteLevel(False, False)]
-    )
+    backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     backend.decoder = decoders.ByteLevel()
     trainer = trainers.BpeTrainer(vocab_size=500, special_tokens=[EOS], initial_alphabet=pre_tokenizers.ByteLevel.alphabet())
     backend.train_from_iterator(_texts(200, seed=1), trainer)
