@@ -17,6 +17,7 @@ use gigatoken_rs::batch::{encode_files_docs, sp_encode_files_docs};
 use gigatoken_rs::input::file_source::DocFormat;
 use gigatoken_rs::WorkerPool;
 
+mod pack;
 mod parquet;
 
 type Decoded<'py> = (Bound<'py, PyBytes>, Bound<'py, PyBytes>, Bound<'py, PyArray1<u32>>, Option<Bound<'py, PyArray1<u8>>>);
@@ -270,5 +271,6 @@ fn fused_tokenize(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_function(wrap_pyfunction!(has_nul, m)?)?;
     m.add_function(wrap_pyfunction!(assemble, m)?)?;
     m.add_function(wrap_pyfunction!(start_build, m)?)?;
+    pack::register(m)?;
     Ok(())
 }

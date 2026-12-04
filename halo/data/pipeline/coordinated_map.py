@@ -32,6 +32,7 @@ from halo.data.pipeline.map_cache_key import (
     stamp_cache_key,
     transform_cache_name,
 )
+from halo.data.pipeline.native_library import load_native
 from halo.data.pipeline.rejected_rows import dataset_total_size, is_valid_example, report_rejected_rows
 from halo.data.sources.dataset_cache import publish_cached_download
 from halo.env import env_int
@@ -124,6 +125,29 @@ _TRL_PACKERS = {
     "bfd_split": functools.partial(_pack_bfd, on_seq_length_overflow="split"),
     "wrapped": _pack_wrapped_with_document_lengths,
 }
+
+
+def _pack_bfd_native(table: pa.Table, seq_length: int) -> pa.Table | None:
+    """:func:`_pack_bfd_truncating` of every ``_PACK_BATCH_ROWS`` rows of a table of one int32 id column, packed on all
+    cores by the native extension; None where the extension is missing or the table is another shape."""
+    native = load_native("fused_tokenize")
+    if native is None or table.schema.names != ["input_ids"] or table.schema.types != [pa.list_(pa.int32())]:
+        return None
+    ids = table.combine_chunks().column("input_ids").chunk(0)
+    if ids.null_count or ids.values.null_count:
+        return None
+    try:
+        values, id_offsets, document_offsets, lengths = native.pack_bfd(
+            ids.values.to_numpy(zero_copy_only=False), ids.offsets.to_numpy(), seq_length, _PACK_BATCH_ROWS
+        )
+    except ValueError:  # ids too many for int32 offsets: the Arrow packer takes them
+        return None
+    return pa.table(
+        {
+            "input_ids": pa.ListArray.from_arrays(id_offsets, pa.array(values)),
+            "seq_lengths": pa.ListArray.from_arrays(document_offsets, pa.array(lengths)),
+        }
+    )
 
 
 def dataset_num_proc_override() -> int | None:
@@ -571,10 +595,12 @@ def coordinated_pack(
         threads = max(1, min(num_proc, -(-len(documents) // _PACK_BATCH_ROWS)))
         logger.info(f"[{operation_name}] Main (rank {get_global_rank()})...")
         source = documents.data.table
-        batches = _packed_batches(
-            lambda start: source.slice(start, _PACK_BATCH_ROWS), len(documents), strategy, seq_length, threads
-        )
-        table = pa.concat_tables(batches)
+        table = _pack_bfd_native(source, seq_length) if strategy == "bfd" else None
+        if table is None:
+            batches = _packed_batches(
+                lambda start: source.slice(start, _PACK_BATCH_ROWS), len(documents), strategy, seq_length, threads
+            )
+            table = pa.concat_tables(batches)
         logger.info(f"[{operation_name}] Main (rank {get_global_rank()}) completed")
         packed = Dataset(InMemoryTable(table), fingerprint=cache_file_name)
         stamp_cache_key(packed, cache_file_name)
