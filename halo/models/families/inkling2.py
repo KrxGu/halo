@@ -15,11 +15,6 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 
 from halo.env import env_flag
 from halo.kernels.fused_flag import fused_flag
-from halo.kernels.inkling2_message_gate import GateInput, attention_gate, gate_mix
-from halo.kernels.inkling2_residual_read import AttentionResidualRead
-from halo.kernels.l2_clip import l2_clip
-from halo.kernels.short_conv import short_conv
-from halo.kernels.softcapped_swiglu import softcapped_swiglu
 from halo.kernels.unweighted_rms_norm import unweighted_rms_norm
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -67,15 +62,27 @@ def _weighted_block_sum(weights: torch.Tensor, stacked_states: torch.Tensor) -> 
     return total
 
 
+def _fuses_read(block_states, partial, queries) -> bool:
+    """``HALO_INKLING2_FUSED_READ`` on states of the shape the kernel holds in registers: at most 7 blocks and 4 queries
+    (their padded product is its tile)."""
+    return (
+        fused_flag("HALO_INKLING2_FUSED_READ", partial, block_states, queries)
+        and block_states.shape[-2] < 8
+        and queries.shape[0] <= 4
+        and block_states.shape[:-2] == partial.shape[:-1]
+    )
+
+
 def _block_attention_residual_forward(self, block_states, partial_block_states):
     """Each position's queries attend over its block states, as two matmuls and a softmax over the blocks. Under SDPA the
     memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times this peak
     at Inkling-2-Small's width; upstream's attention interface runs the eager attention for this family, the same two
     matmuls."""
-    if fused_flag("HALO_INKLING2_FUSED_READ", partial_block_states):
-        return AttentionResidualRead.apply(
-            block_states, partial_block_states, self.query.float().view(-1, self.query.shape[-1]), self.norm.eps
-        ).unbind(-2)
+    queries = self.query.float().view(-1, self.query.shape[-1])
+    if _fuses_read(block_states, partial_block_states, queries):
+        from halo.kernels.inkling2_residual_read import AttentionResidualRead
+
+        return AttentionResidualRead.apply(block_states, partial_block_states, queries, self.norm.eps).unbind(-2)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2)
     stacked_states = self.norm(stacked_states.float())
     hidden_size = stacked_states.shape[-1]
@@ -92,10 +99,17 @@ def _gate_projection(linear: nn.Module, inputs: torch.Tensor) -> torch.Tensor:
     return linear(inputs.to(linear.weight.dtype)).float()
 
 
+def _fuses_gate(hidden_states, message) -> bool:
+    """``HALO_INKLING2_FUSED_GATE`` on two states of one shape (the kernels index them alike)."""
+    return fused_flag("HALO_INKLING2_FUSED_GATE", message, hidden_states) and hidden_states.shape == message.shape
+
+
 def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor) -> torch.Tensor:
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
     inputs against the weights it pins to fp32, which the run dtype casts."""
-    if fused_flag("HALO_INKLING2_FUSED_GATE", message):
+    if _fuses_gate(hidden_states, message):
+        from halo.kernels.inkling2_message_gate import GateInput, gate_mix
+
         gate_hidden_states = self.down_proj(
             GateInput.apply(hidden_states, message, self.norm.eps, self.down_proj.weight.dtype)
         ).float()
@@ -114,7 +128,9 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     """Inkling-2-Mini's messages: a looped layer's four queries (query, key, value, MLP) attend over the previous
     pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
     which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
-    if fused_flag("HALO_INKLING2_FUSED_READ", partial_block_states):
+    if _fuses_read(block_states, partial_block_states, self.query[loop_layer_idx]):
+        from halo.kernels.inkling2_residual_read import AttentionResidualRead
+
         return AttentionResidualRead.apply(
             block_states, partial_block_states, self.query[loop_layer_idx].float(), self.norm.eps
         )
@@ -127,21 +143,19 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     return _weighted_block_sum(weights, stacked_states)
 
 
-def _flagged_forward(flag: str, fused, upstream):
-    """``fused`` while ``flag`` is on for the first input, else the upstream forward."""
-
-    @functools.wraps(upstream)
-    def forward(self, tensor, *args, **kwargs):
-        return (fused if fused_flag(flag, tensor) else upstream)(self, tensor, *args, **kwargs)
-
-    return forward
-
-
 def _patch_gated_output(modeling) -> None:
     """Mini's gated output projection with ``attention * sigmoid(gate)`` as one kernel per direction."""
     gated = modeling.Inkling2LoopGatedOutputProjection
-    fused = lambda self, attn, states: self.linear(attention_gate(attn, self.gate_proj(states)))  # noqa: E731
-    patch_layer_forward(gated, _flagged_forward("HALO_INKLING2_FUSED_GATE", fused, gated.forward))
+
+    def forward(self, attn, states):
+        gate = self.gate_proj(states)
+        if _fuses_gate(attn, gate):
+            from halo.kernels.inkling2_message_gate import attention_gate
+
+            return self.linear(attention_gate(attn, gate))
+        return self.linear((attn.float() * torch.sigmoid(gate.float())).to(attn.dtype))
+
+    patch_layer_forward(gated, forward)
 
 
 def _log_scale_tau(log_scale: nn.Module, position_ids: torch.Tensor) -> torch.Tensor:
@@ -154,7 +168,9 @@ def _softcapped_swiglu_forward(upstream):
     """The EP layer latches ``experts.act_fn.forward`` at construction, after these patches, so it latches this one."""
 
     def forward(self, gate: torch.Tensor, up: torch.Tensor) -> torch.Tensor:
-        if fused_flag("HALO_INKLING2_FUSED_SWIGLU", gate):
+        if fused_flag("HALO_INKLING2_FUSED_SWIGLU", gate, up) and gate.shape == up.shape:
+            from halo.kernels.softcapped_swiglu import softcapped_swiglu
+
             return softcapped_swiglu(gate, up, self.gate_softcap.softcap, self.up_softcap.softcap)
         return upstream(self, gate, up)
 
@@ -162,17 +178,45 @@ def _softcapped_swiglu_forward(upstream):
 
 
 def _patch_fused_clip(modeling) -> None:
-    """Mini's L2 clips on :func:`l2_clip`, and the value norm on :func:`unweighted_rms_norm`."""
+    """Mini's L2 clips on :func:`l2_clip` (head widths that are a power of two, up to 1,024, with a scale of the heads'
+    shape), and the value norm on :func:`unweighted_rms_norm`."""
+
     fused = {
-        modeling.Inkling2LoopL2Clip: lambda self, x: l2_clip(x, self.threshold),
-        modeling.Inkling2LoopScaledL2Clip: lambda self, x, position_ids=None: l2_clip(x, self.threshold, self.scale),
-        modeling.Inkling2LoopLogScaledL2Clip: lambda self, x, position_ids: l2_clip(
-            x, self.l2_clip.threshold, self.scale, _log_scale_tau(self.log_scale, position_ids)
+        modeling.Inkling2LoopL2Clip: (True, lambda self, x: _l2_clip(x, self.threshold)),
+        modeling.Inkling2LoopScaledL2Clip: (
+            True,
+            lambda self, x, position_ids=None: _l2_clip(x, self.threshold, self.scale),
         ),
-        modeling.Inkling2LoopUnweightedRMSNorm: lambda self, x: unweighted_rms_norm(x, self.eps, x.dtype),
+        modeling.Inkling2LoopLogScaledL2Clip: (
+            True,
+            lambda self, x, position_ids: _l2_clip(
+                x, self.l2_clip.threshold, self.scale, _log_scale_tau(self.log_scale, position_ids)
+            ),
+        ),
+        modeling.Inkling2LoopUnweightedRMSNorm: (False, lambda self, x: unweighted_rms_norm(x, self.eps, x.dtype)),
     }
-    for cls, forward in fused.items():
-        patch_layer_forward(cls, _flagged_forward("HALO_INKLING2_FUSED_CLIP", forward, cls.forward))
+    for cls, (clip, run_fused) in fused.items():
+        patch_layer_forward(cls, _clip_forward(clip, run_fused, cls.forward))
+
+
+def _l2_clip(x, threshold, scale=None, tau=None):
+    from halo.kernels.l2_clip import l2_clip
+
+    return l2_clip(x, threshold, scale, tau)
+
+
+def _clip_forward(is_clip: bool, fused, upstream):
+    """``fused`` while ``HALO_INKLING2_FUSED_CLIP`` is on for the input, else the upstream forward."""
+
+    @functools.wraps(upstream)
+    def forward(self, x, *args, **kwargs):
+        scale = getattr(self, "scale", None)
+        ok = fused_flag("HALO_INKLING2_FUSED_CLIP", x, power_of_two=(x.shape[-1],) if is_clip else (), max_width=1024)
+        if is_clip:
+            ok = ok and x.dim() >= 2 and (scale is None or scale.shape == x.shape[-2:])
+        return (fused if ok else upstream)(self, x, *args, **kwargs)
+
+    return forward
 
 
 def _relative_distance_forward(upstream):
@@ -288,13 +332,15 @@ def _layer_crossing_taps(convolution, hidden_states: torch.Tensor) -> tuple[tupl
     return taps
 
 
-def _fuses_convolution(hidden_states, cache, conv_mask, kwargs) -> bool:
-    """``HALO_INKLING2_FUSED_CONV`` on a full-sequence forward with no padding mask or ``seq_idx``."""
+def _fuses_convolution(hidden_states, cache, conv_mask, kwargs, extra=(), group=()) -> bool:
+    """``HALO_INKLING2_FUSED_CONV`` on a full-sequence forward of ``[batch, length, channels]`` with no padding mask or
+    ``seq_idx``; ``group``, the dynamic convolution's channels per head, must be a power of two."""
     return (
         cache is None
         and conv_mask is None
         and kwargs.get("seq_idx") is None
-        and fused_flag("HALO_INKLING2_FUSED_CONV", hidden_states)
+        and fused_flag("HALO_INKLING2_FUSED_CONV", hidden_states, *extra, power_of_two=group)
+        and hidden_states.dim() == 3
     )
 
 
@@ -311,6 +357,8 @@ def _short_convolution_forward(upstream):
     def forward(self, hidden_states, dynamic_input=None, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
         if _fuses_convolution(hidden_states, cache, conv_mask, kwargs):
+            from halo.kernels.short_conv import short_conv
+
             weight = self.conv1d.weight.squeeze(1).float().flip(-1).t()
             return short_conv(
                 hidden_states, weight, math.sqrt(self.conv_kernel_size + 1), positions=_document_row(self, taps)
@@ -347,7 +395,10 @@ def _dynamic_short_convolution_forward(upstream):
     @takes_legacy_cache_names
     def forward(self, hidden_states, dynamic_input, cache=None, conv_mask=None, cache_offset=0, **kwargs):
         taps = () if cache is not None else _layer_crossing_taps(self, hidden_states)
-        if _fuses_convolution(hidden_states, cache, conv_mask, kwargs):
+        group, ragged = divmod(hidden_states.shape[-1], self.num_heads)
+        if not ragged and _fuses_convolution(hidden_states, cache, conv_mask, kwargs, (dynamic_input,), (group,)):
+            from halo.kernels.short_conv import short_conv
+
             weights = self.weight_proj(dynamic_input)
             scale = math.sqrt(2 * self.conv_kernel_size + 1)
             return short_conv(hidden_states, self.static_weight, scale, weights, _document_row(self, taps))

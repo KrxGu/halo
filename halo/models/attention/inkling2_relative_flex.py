@@ -16,7 +16,6 @@ from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask,
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.kernels.fused_flag import fused_flag
-from halo.kernels.relative_attention import DEFAULT_TILES, RelativeAttention
 
 logger = logging.getLogger(__name__)
 
@@ -37,7 +36,6 @@ _ATTENTION_CLASSES = (
 # Backward tiles of the 16-bit head_dim-128 kernels: the defaults, with a score_mod reading a captured tensor, exceed
 # SM100's 227 KiB of shared memory per block. fp32 inputs keep the defaults, whose fp32 accumulation these tiles drop.
 _KERNEL_OPTIONS = {"BLOCK_M1": 32, "BLOCK_N1": 64, "BLOCK_M2": 64, "BLOCK_N2": 32}
-
 
 # FlexAttention's block-sparsity tile.
 _TILE = 128
@@ -116,6 +114,21 @@ def _row_block_masks(
     ]
     cache[key] = (padding_mask, block_masks)
     return block_masks
+
+
+def _fuses_attention(query, key, value, position_bias, sinks) -> bool:
+    """``HALO_INKLING2_TRITON_ATTN`` on tensors the kernel tiles: a head width that is a power of two from 16 to 256,
+    and KV heads that divide the query heads."""
+    dim = query.shape[-1]
+    return (
+        fused_flag(
+            "HALO_INKLING2_TRITON_ATTN", query, key, value, position_bias, sinks, power_of_two=(dim,), max_width=256
+        )
+        and dim >= 16
+        and key.shape == value.shape
+        and key.shape[-1] == dim
+        and query.shape[1] % key.shape[1] == 0
+    )
 
 
 def _row_reach(
@@ -228,7 +241,9 @@ def inkling2_relative_flex_attention(
         position_ids = torch.arange(length, device=query.device).unsqueeze(0)
     if attention_mask is not None and attention_mask.dim() != 2:
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
-    if fused_flag("HALO_INKLING2_TRITON_ATTN", query):
+    if _fuses_attention(query, key, value, position_bias, sinks):
+        from halo.kernels.relative_attention import DEFAULT_TILES, RelativeAttention
+
         first, last, valid = _row_reach(position_ids, attention_mask, sliding_window, batch, length)
         bias = position_bias if position_bias.stride(-1) == 1 else position_bias.contiguous()
         out = RelativeAttention.apply(

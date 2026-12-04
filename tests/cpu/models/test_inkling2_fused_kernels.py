@@ -4,6 +4,7 @@ read at kernel definition), every kernel against the upstream code it replaces i
 Inkling-2-Mini's loss and gradients with each switch on against off, under reentrant checkpointing, three passes of the
 looped layers, and LoRA."""
 
+import importlib.util
 import os
 import pathlib
 from collections import Counter
@@ -16,8 +17,10 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as loop_modeling
 from peft import LoraConfig, get_peft_model
 from triton.runtime.interpreter import InterpretedFunction
 
+import halo.kernels.l2_clip as l2_clip_module
 from halo.kernels.fused_flag import fused_flag
 from halo.kernels.softcapped_swiglu import softcapped_swiglu
+from halo.models.attention.inkling2_relative_flex import _fuses_attention
 from halo.models.families import inkling2 as family
 from tests.common.inkling2 import (
     TINY_INKLING2_LOOP_TEXT,
@@ -121,6 +124,78 @@ def test_the_read_and_the_gate_run_their_kernels_by_default_and_not_under_zero(m
                 call()
         else:
             call()
+
+
+def _interpreted(monkeypatch):
+    for name in FUSED_FLAGS:
+        monkeypatch.setenv(name, "1")
+    monkeypatch.setenv("TRITON_INTERPRET", "1")
+
+
+def test_a_missing_triton_a_dtype_or_a_width_the_kernels_cannot_take_runs_the_upstream_code(monkeypatch):
+    _interpreted(monkeypatch)
+    x = torch.zeros(2, 4, 8)
+    assert fused_flag("HALO_INKLING2_FUSED_CLIP", x, power_of_two=(8,))
+    assert not fused_flag("HALO_INKLING2_FUSED_CLIP", x.double())
+    assert not fused_flag("HALO_INKLING2_FUSED_CLIP", x, x.long())
+    assert not fused_flag("HALO_INKLING2_FUSED_CLIP", x, power_of_two=(6,))
+    assert not fused_flag("HALO_INKLING2_FUSED_CLIP", x, power_of_two=(2048,), max_width=1024)
+    assert not fused_flag("HALO_INKLING2_FUSED_CLIP", x, power_of_two=(0,))
+    assert not fused_flag("HALO_INKLING2_FUSED_CLIP", x, x.to("meta"))
+    monkeypatch.setattr(importlib.util, "find_spec", lambda name: None)
+    assert not fused_flag("HALO_INKLING2_FUSED_CLIP", x)
+
+
+def test_the_clip_runs_upstream_for_a_head_width_dtype_or_scale_it_cannot_take(monkeypatch):
+    _interpreted(monkeypatch)
+    family.apply_inkling2_patches()
+    monkeypatch.setattr(l2_clip_module, "l2_clip", _stub)
+    for width, dtype in ((8, torch.float64), (6, torch.float32), (2048, torch.float32)):
+        x = torch.randn(2, 3, 2, width).to(dtype)
+        plain = loop_modeling.Inkling2LoopL2Clip(4.0)
+        scaled = loop_modeling.Inkling2LoopScaledL2Clip(2, width, 4.0)
+        assert plain(x).shape == scaled(x).shape == x.shape
+    with pytest.raises(_KernelRan):
+        loop_modeling.Inkling2LoopL2Clip(4.0)(torch.randn(2, 3, 2, 8))
+    with pytest.raises(_KernelRan):
+        loop_modeling.Inkling2LoopScaledL2Clip(2, 8, 4.0)(torch.randn(2, 3, 2, 8))
+    # A scale of other heads than the input's runs upstream, which broadcasts it.
+    loop_modeling.Inkling2LoopScaledL2Clip(1, 8, 4.0)(torch.randn(2, 3, 2, 8))
+
+
+def test_the_read_the_gate_and_the_convolution_pick_their_kernels_by_shape(monkeypatch):
+    _interpreted(monkeypatch)
+    blocks, partial, queries = torch.zeros(1, 3, 4, 8), torch.zeros(1, 3, 8), torch.zeros(4, 8)
+    assert family._fuses_read(blocks, partial, queries)
+    assert not family._fuses_read(torch.zeros(1, 3, 7, 8), partial, queries)
+    assert not family._fuses_read(blocks, partial, torch.zeros(5, 8))
+    assert not family._fuses_read(blocks, partial.double(), queries)
+    assert not family._fuses_read(blocks, partial[:, :2], queries)
+    assert family._fuses_gate(partial, partial)
+    assert not family._fuses_gate(partial, partial[..., :4])
+    assert not family._fuses_gate(partial, partial.double())
+    hidden = torch.zeros(1, 5, 12)
+    assert family._fuses_convolution(hidden, None, None, {}, (hidden,), (4,))
+    assert not family._fuses_convolution(hidden, None, None, {}, (hidden,), (3,))
+    assert not family._fuses_convolution(hidden, None, None, {}, (hidden.double(),), (4,))
+    assert not family._fuses_convolution(hidden[0], None, None, {})
+    assert not family._fuses_convolution(hidden, object(), None, {})
+    assert not family._fuses_convolution(hidden, None, torch.ones(1, 5), {})
+
+
+def test_the_attention_kernel_needs_a_head_width_it_tiles_and_whole_head_groups(monkeypatch):
+    _interpreted(monkeypatch)
+    bias, sinks = torch.zeros(1, 4, 5, 3), torch.zeros(1, 4, 5, 1)
+
+    def heads(count, dim):
+        return torch.zeros(1, count, 5, dim)
+
+    q, kv = heads(4, 16), heads(2, 16)
+    assert _fuses_attention(q, kv, kv, bias, sinks)
+    for dim in (8, 24):
+        assert not _fuses_attention(heads(4, dim), heads(2, dim), heads(2, dim), bias, sinks)
+    assert not _fuses_attention(q, torch.zeros(1, 3, 5, 16), torch.zeros(1, 3, 5, 16), bias, sinks)
+    assert not _fuses_attention(q, kv, kv.double(), bias, sinks)
 
 
 @contextmanager
