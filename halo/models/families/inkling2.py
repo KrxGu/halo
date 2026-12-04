@@ -143,17 +143,8 @@ def _glue_forward(compiled, upstream):
 
 
 def _patch_glue(modeling) -> None:
-    """Mini's L2 clips and gated output projection on :mod:`inkling2_glue`'s compiled functions."""
-    clip, scaled, gated = (
-        getattr(modeling, f"Inkling2Loop{name}") for name in ("L2Clip", "ScaledL2Clip", "GatedOutputProjection")
-    )
-    patch_layer_forward(clip, _glue_forward(lambda self, states: glue.l2_clip(states, self.threshold), clip.forward))
-    patch_layer_forward(
-        scaled,
-        _glue_forward(
-            lambda self, states, position_ids=None: glue.l2_clip(states, self.threshold, self.scale), scaled.forward
-        ),
-    )
+    """Mini's gated output projection on :mod:`inkling2_glue`'s compiled gate."""
+    gated = modeling.Inkling2LoopGatedOutputProjection
     patch_layer_forward(
         gated,
         _glue_forward(
