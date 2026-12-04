@@ -27,9 +27,12 @@ def _states(blocks_ptr, partial_ptr, row, b, cols, hidden, NB: tl.constexpr):
 
 
 @triton.jit
-def _queries(query_ptr, q, cols, hidden, Q: tl.constexpr):
+def _queries(ptr, first, q, cols, hidden, Q: tl.constexpr):
+    """``[QP, tile]``: query ``q`` of the table at ``ptr`` (rows ``first + q``), zero past ``Q`` and ``hidden``."""
     return tl.load(
-        query_ptr + q[:, None] * hidden + cols[None, :], mask=(q[:, None] < Q) & (cols[None, :] < hidden), other=0.0
+        ptr + (first + q[:, None]) * hidden + cols[None, :],
+        mask=(q[:, None] < Q) & (cols[None, :] < hidden),
+        other=0.0,
     )
 
 
@@ -60,13 +63,9 @@ def _scores(
         cols = start + k
         x = _states(blocks_ptr, partial_ptr, row, b, cols, hidden, NB)
         sumsq += tl.sum(x * x, axis=1)
-        qdot += tl.sum(x[:, None, :] * _queries(query_ptr, q, cols, hidden, Q)[None, :, :], axis=2)
+        qdot += tl.sum(x[:, None, :] * _queries(query_ptr, 0, q, cols, hidden, Q)[None, :, :], axis=2)
         if WITH_G:
-            g = tl.load(
-                g_ptr + (row * Q + q[:, None]) * hidden + cols[None, :],
-                mask=(q[:, None] < Q) & (cols[None, :] < hidden),
-                other=0.0,
-            )
+            g = _queries(g_ptr, row * Q, q, cols, hidden, Q)
             gdot += tl.sum(x[:, None, :] * g[None, :, :], axis=2)
     rstd = tl.rsqrt(sumsq / hidden + eps)
     s = tl.where(b[:, None] < NB, qdot * rstd[:, None] * scale, float("-inf"))
@@ -138,13 +137,9 @@ def _bwd_kernel(
     for start in range(0, hidden, TILE):
         cols = start + k
         x = _states(blocks_ptr, partial_ptr, row, b, cols, hidden, NB)
-        g = tl.load(
-            g_ptr + (row * Q + q[:, None]) * hidden + cols[None, :],
-            mask=(q[:, None] < Q) & (cols[None, :] < hidden),
-            other=0.0,
-        )
+        g = _queries(g_ptr, row * Q, q, cols, hidden, Q)
         dn = tl.sum(
-            w[:, :, None] * g[None, :, :] + ds[:, :, None] * _queries(query_ptr, q, cols, hidden, Q)[None, :, :],
+            w[:, :, None] * g[None, :, :] + ds[:, :, None] * _queries(query_ptr, 0, q, cols, hidden, Q)[None, :, :],
             axis=1,
         )
         dx = rstd[:, None] * dn - x * cx[:, None]

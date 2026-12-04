@@ -10,7 +10,13 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-_ELEMENTS = 4096  # elements per mix program
+from halo.kernels.softcapped_swiglu import tanh
+
+_ELEMENTS = 4096  # elements per elementwise program
+
+
+def _row_launch(width: int) -> dict:
+    return {"BLOCK": triton.next_power_of_2(width), "num_warps": 8 if width > 1024 else 4}
 
 
 @triton.jit
@@ -47,19 +53,12 @@ def _norm_bwd_kernel(grad_ptr, hidden_ptr, message_ptr, rstd_ptr, dh_ptr, dm_ptr
 
 
 @triton.jit
-def _tanh(x):
-    e = tl.exp(-2.0 * tl.abs(x))
-    t = (1 - e) / (1 + e)
-    return tl.where(x < 0, -t, t)
-
-
-@triton.jit
 def _mix_fwd_kernel(h_ptr, m_ptr, f_ptr, g_ptr, out_ptr, n, BLOCK: tl.constexpr):
     i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     ok = i < n
     h, m = tl.load(h_ptr + i, mask=ok, other=0.0).to(tl.float32), tl.load(m_ptr + i, mask=ok, other=0.0).to(tl.float32)
     f, g = tl.load(f_ptr + i, mask=ok, other=0.0).to(tl.float32), tl.load(g_ptr + i, mask=ok, other=0.0).to(tl.float32)
-    tl.store(out_ptr + i, (1 - _tanh(f)) * h + _tanh(g) * m, mask=ok)
+    tl.store(out_ptr + i, (1 - tanh(f)) * h + tanh(g) * m, mask=ok)
 
 
 @triton.jit
@@ -68,8 +67,8 @@ def _mix_bwd_kernel(d_ptr, h_ptr, m_ptr, f_ptr, g_ptr, dh_ptr, dm_ptr, df_ptr, d
     ok = i < n
     d = tl.load(d_ptr + i, mask=ok, other=0.0)
     h, m = tl.load(h_ptr + i, mask=ok, other=0.0).to(tl.float32), tl.load(m_ptr + i, mask=ok, other=0.0).to(tl.float32)
-    tf = _tanh(tl.load(f_ptr + i, mask=ok, other=0.0).to(tl.float32))
-    tg = _tanh(tl.load(g_ptr + i, mask=ok, other=0.0).to(tl.float32))
+    tf = tanh(tl.load(f_ptr + i, mask=ok, other=0.0).to(tl.float32))
+    tg = tanh(tl.load(g_ptr + i, mask=ok, other=0.0).to(tl.float32))
     tl.store(dh_ptr + i, (d * (1 - tf)).to(dh_ptr.dtype.element_ty), mask=ok)
     tl.store(dm_ptr + i, (d * tg).to(dm_ptr.dtype.element_ty), mask=ok)
     tl.store(df_ptr + i, (-d * h * (1 - tf * tf)).to(df_ptr.dtype.element_ty), mask=ok)
@@ -128,10 +127,7 @@ class _GateNorm(torch.autograd.Function):
         rows = hidden_states.numel() // width
         out = torch.empty(*hidden_states.shape[:-1], 2 * width, device=message.device, dtype=dtype)
         rstd = torch.empty(rows, 2, device=message.device, dtype=torch.float32)
-        block = triton.next_power_of_2(width)
-        _norm_fwd_kernel[(rows, 2)](
-            hidden_states, message, out, rstd, width, eps, BLOCK=block, num_warps=8 if width > 1024 else 4
-        )
+        _norm_fwd_kernel[(rows, 2)](hidden_states, message, out, rstd, width, eps, **_row_launch(width))
         ctx.save_for_backward(hidden_states, message, rstd)
         return out
 
@@ -142,15 +138,7 @@ class _GateNorm(torch.autograd.Function):
         width = hidden_states.shape[-1]
         dh, dm = torch.empty_like(hidden_states), torch.empty_like(message)
         _norm_bwd_kernel[(rstd.shape[0], 2)](
-            grad.contiguous(),
-            hidden_states,
-            message,
-            rstd,
-            dh,
-            dm,
-            width,
-            BLOCK=triton.next_power_of_2(width),
-            num_warps=8 if width > 1024 else 4,
+            grad.contiguous(), hidden_states, message, rstd, dh, dm, width, **_row_launch(width)
         )
         return dh, dm, None, None
 
