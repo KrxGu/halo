@@ -47,6 +47,7 @@ from halo.models.introspection.config_access import (
 )
 from halo.models.introspection.context_window import bounded_row_length
 from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
+from halo.models.layer_cuda_graphs import install_layer_cuda_graphs, layer_cuda_graphs_enabled
 from halo.models.moe.config_fields import resolve_active_router_aux_loss_coef
 from halo.models.moe.router_logits import mark_router_logits_forced_off
 from halo.optimizers.registry import (
@@ -438,6 +439,8 @@ class DistributedTrainerMixin(
         reject_expert_lora_peft_conflicts(self._top_level_model(), config.expert_lora)
         self._warn_on_zeroed_lora_dropout()
         self._configure_wrapped_model()
+        if layer_cuda_graphs_enabled():
+            install_layer_cuda_graphs(self._top_level_model())
 
         self._verify_save_disk_space()
         # Setup varies per rank (TP materialization, EP patching), so ranks re-align before the first step.
