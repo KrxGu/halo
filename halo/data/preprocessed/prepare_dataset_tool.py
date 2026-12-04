@@ -2,6 +2,7 @@
 arguments, input, staging and the publish to a local path, S3 or the Hub."""
 
 import contextlib
+import gc
 import hashlib
 import logging
 import os
@@ -97,6 +98,9 @@ def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
     tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)
     apply_tokenizer_overrides(tokenizer, config)
     remember_tokenizer(tokenizer, config)
+    # Everything alive now (the imported libraries, the tokenizer) lives to the end of this one-shot tool, and a full
+    # collection that walks it takes about 0.2 s, whenever the bake's allocations happen to trigger one: leave it out.
+    gc.freeze()
 
     logger.info(f"Pad token: {tokenizer.pad_token}")
     logger.info(f"EOS token: {tokenizer.eos_token}")
