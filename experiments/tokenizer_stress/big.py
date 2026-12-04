@@ -29,9 +29,9 @@ tok = load_tokenizer(c)
 ds = load_input_dataset(PrepareDatasetArguments(input=sys.argv[3], output="unused"))["train"]
 fused = getattr(ds, "_halo_fused", None) is not None
 out = tokenize_dataset(ds, tok, c, "train")
-col = out["input_ids"]
+col = out.data.column("input_ids")
 lens, ids = [], []
-for ch in col.data.chunks if hasattr(col, "data") else col.chunks:
+for ch in col.chunks:
     lens.append(np.diff(ch.offsets.to_numpy()).astype(np.int64)); v = ch.flatten().to_numpy(zero_copy_only=False); assert v.max() < 2**31; ids.append(v.astype(np.int32))
 np.save(f"{O}/{name}.{side}.len.npy", np.concatenate(lens)); np.save(f"{O}/{name}.{side}.ids.npy", np.concatenate(ids))
 print("BIGRUN", side, name, "fused" if fused else "NOT-FUSED", "rows", len(col), "tokens", sum(len(i) for i in ids), f"{time.perf_counter() - t0:.0f}s", flush=True)
