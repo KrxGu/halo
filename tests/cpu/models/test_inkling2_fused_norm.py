@@ -126,9 +126,10 @@ def test_a_model_trains_the_same_with_the_flag_on(monkeypatch, knob, lora, seq):
     assert want and got.keys() == want.keys()
     torch.testing.assert_close(got_loss, want_loss, rtol=1e-6, atol=1e-6)
     for name in want:
-        torch.testing.assert_close(
-            got[name], want[name], rtol=1e-4, atol=1e-5 * want[name].abs().max().item(), msg=name
-        )
+        # The fused convolution adds its taps in another order than eager's, so fp32 gradients differ by about 1e-6 of
+        # a tensor's scale, which an absolute floor of 1e-7 flags on near-zero elements.
+        atol = 1e-5 * want[name].abs().max().item() if knob == "HALO_INKLING2_FUSED_CONV" else 1e-7
+        torch.testing.assert_close(got[name], want[name], rtol=1e-4, atol=atol, msg=name)
 
 
 if __name__ == "__main__":
