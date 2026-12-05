@@ -1,7 +1,9 @@
 """Offline tokenization of a corpus: text and VLM rows to input_ids, attention_mask and baked labels."""
 
 import functools
+import gc
 import logging
+from contextlib import contextmanager
 from typing import Any
 
 import torch
@@ -274,6 +276,17 @@ def _bake_labels(
     )
 
 
+@contextmanager
+def _loaded_objects_frozen():
+    """Full garbage collections skip what is already alive (the libraries, the tokenizer): walking it takes 0.2 s."""
+    gc.freeze()
+    try:
+        yield
+    finally:
+        gc.unfreeze()
+
+
+@_loaded_objects_frozen()
 def tokenize_dataset(
     dataset: Dataset,
     tokenizer: PreTrainedTokenizer,
