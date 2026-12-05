@@ -4,14 +4,21 @@ relative logits added at each score's distance, read from a skewed copy (key ``j
 so a tile's logits are aligned. A tile every query reaches skips the mask, one past ``rel_extent`` the logits. Each
 row's sink joins its softmax as a key without a value; scores run in base 2."""
 
+import functools
+
 import torch
 import triton
 import triton.language as tl
 
 _LOG2E = tl.constexpr(1.4426950408889634)
 _LN2 = tl.constexpr(0.6931471805599453)
-# (query tile, key tile, warps, stages) of the forward, query-gradient and key-gradient kernels.
+# (query tile, key tile, warps, stages) of the forward, query-gradient and key-gradient kernels, sized for a card that
+# gives a block about 100 KB of shared memory (RTX 50 series).
 DEFAULT_TILES = {"fwd": (128, 64, 8, 2), "dq": (64, 64, 8, 2), "dkv": (16, 64, 4, 2)}
+# The tiles of a card that gives a block over 200 KB (H100, H200, B200). On one B200 the wider key-gradient tile runs
+# Inkling-2-Mini's attention forward and backward 1.4x to 1.6x faster at 1k to 16k tokens, with the same results.
+WIDE_TILES = {"fwd": (128, 64, 8, 2), "dq": (128, 64, 8, 2), "dkv": (32, 128, 8, 3)}
+_WIDE_SHARED_MEMORY = 200 * 1024
 _NO_SPECIALIZE = ["length", "extent"]
 
 
@@ -278,6 +285,18 @@ def _skew(src: torch.Tensor, dst: torch.Tensor, n_src: int, n_dst: int, ring: in
     return dst
 
 
+def _tiles(device: torch.device) -> dict[str, tuple[int, int, int, int]]:
+    """The tile table for ``device``'s card, read at every call."""
+    if device.type == "cuda" and _shared_memory(device.index) > _WIDE_SHARED_MEMORY:
+        return WIDE_TILES
+    return DEFAULT_TILES
+
+
+@functools.cache
+def _shared_memory(index: int | None) -> int:
+    return torch.cuda.get_device_properties(index).shared_memory_per_block_optin
+
+
 def _ring_size(extent: int) -> int:
     """A power of two over ``extent``, and over the widest key tile."""
     return max(128, 1 << (extent - 1).bit_length())
@@ -291,7 +310,7 @@ class RelativeAttention(torch.autograd.Function):
     @staticmethod
     def forward(ctx, q, k, v, bias, sinks, first, last, valid, scale, rebuild=None):
         batch, heads, length, dim = q.shape
-        bm, bn, warps, stages = DEFAULT_TILES["fwd"]
+        bm, bn, warps, stages = _tiles(q.device)["fwd"]
         out = q.new_empty(batch, length, heads, dim)
         lse = torch.empty(batch, heads, length, device=q.device, dtype=torch.float32)
         extent, ring = bias.shape[-1], _ring_size(bias.shape[-1])
@@ -326,8 +345,10 @@ class RelativeAttention(torch.autograd.Function):
         delta = torch.empty(batch, length, heads, device=q.device, dtype=torch.float32)
         _delta_kernel[(triton.cdiv(delta.numel(), 64),)](out, d_out, delta, delta.numel(), D=dim, ROWS=64)
 
+        tiles = _tiles(q.device)
+
         def config(kernel):
-            bm, bn, warps, stages = DEFAULT_TILES[kernel]
+            bm, bn, warps, stages = tiles[kernel]
             return {"BLOCK_M": bm, "BLOCK_N": bn, "D": dim, "PRECISION": _precision(q.dtype),
                     "num_warps": warps, "num_stages": stages}  # fmt: skip
 
@@ -336,7 +357,7 @@ class RelativeAttention(torch.autograd.Function):
         dq = dk = dv = dbias = dsinks = None
         if ctx.needs_input_grad[0]:
             dq = torch.empty_like(q)
-            _dq_kernel[(triton.cdiv(length, DEFAULT_TILES["dq"][0]), batch * heads)](
+            _dq_kernel[(triton.cdiv(length, tiles["dq"][0]), batch * heads)](
                 q, k, v, skewed, first, valid, d_out, lse, delta, dq,
                 length, extent, ctx.scale, heads, group, *bias_strides, **config("dq"),
             )  # fmt: skip
@@ -344,7 +365,7 @@ class RelativeAttention(torch.autograd.Function):
             dk, dv = torch.empty_like(k), torch.empty_like(v)
             wants_bias = ctx.needs_input_grad[3]
             skewed_grad = torch.zeros_like(skewed) if wants_bias else skewed
-            _dkv_kernel[(triton.cdiv(length, DEFAULT_TILES["dkv"][1]), batch * k.shape[1])](
+            _dkv_kernel[(triton.cdiv(length, tiles["dkv"][1]), batch * k.shape[1])](
                 q, k, v, skewed, first, last, valid, d_out, lse, delta, dk, dv, skewed_grad,
                 length, extent, ctx.scale, heads, group, *bias_strides, **config("dkv"), DBIAS=wants_bias,
             )  # fmt: skip

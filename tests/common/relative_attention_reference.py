@@ -30,6 +30,8 @@ _CASES = (
 _TILES = (
     {"fwd": (16, 16, 4, 1), "dq": (16, 16, 4, 1), "dkv": (16, 16, 4, 1)},
     {"fwd": (32, 16, 4, 1), "dq": (16, 32, 4, 1), "dkv": (32, 16, 4, 1)},
+    # a key-gradient key tile wider than its query tile, as WIDE_TILES runs it
+    {"fwd": (16, 16, 4, 1), "dq": (32, 16, 4, 1), "dkv": (16, 32, 4, 1)},
 )
 
 
