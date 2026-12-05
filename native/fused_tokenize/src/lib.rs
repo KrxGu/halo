@@ -382,13 +382,8 @@ fn start_build(path: String, text: Option<(String, Vec<parquet::Chunk>, u8)>) ->
     });
     let early = std::thread::spawn(move || {
         let outcome: Built = std::fs::read(path).map_err(|e| e.to_string()).and_then(|json| {
-            // the compact form (0.06 s of a byte loop) is made beside the parse and the build, not after them
-            let (tokenizer, compact) = std::thread::scope(|scope| {
-                let compact = scope.spawn(|| compact_json(&json));
-                (load_hf_slice(&json), compact.join())
-            });
-            let tokenizer = tokenizer.map_err(|e| e.to_string())?;
-            Ok((Arc::new(tokenizer), compact.map_err(|_| "the compaction thread failed".to_string())?))
+            let tokenizer = load_hf_slice(&json).map_err(|e| e.to_string())?;
+            Ok((Arc::new(tokenizer), compact_json(&json)))
         });
         let tokenizer = outcome.as_ref().ok().map(|(tokenizer, _)| tokenizer.clone());
         let _ = send.send(outcome);
