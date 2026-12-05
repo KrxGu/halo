@@ -276,6 +276,12 @@ def test_encoder_built_from_the_tokenizer_file_is_used_only_while_it_describes_t
     assert changed._halo_fused.encoder._native is None  # built the usual way, from the loaded tokenizer
 
 
+def test_the_backend_pickle_state_is_the_bytes_of_to_str(tokenizer_dir):
+    """The encoder check compares the loaded tokenizer's pickle state with the file; it proves what ``to_str()`` would."""
+    backend = load_tokenizer(_config(tokenizer_dir)).backend_tokenizer
+    assert backend.__getstate__() == backend.to_str().encode()
+
+
 def test_nfc_follows_tokenizers_unicode_tables_and_a_decoder_change_keeps_the_encoder(tmp_path, monkeypatch):
     """``tokenizers`` normalizes with Unicode 9.0 tables, so a mark added since (U+0D3B, U+0C3C) is not reordered behind
     a mark that precedes it; the native NFC matches. A decoder or ``trim_offsets`` edit, which a tokenizer class makes on
