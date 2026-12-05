@@ -195,7 +195,6 @@ class _GigatokenIdsEncoder:
         self._tokenizer = tokenizer
         self._native = native
         self._encoder = None if native else gigatoken.Tokenizer(tokenizer)
-        self.probes: list[str] | None = None  # the probe texts it was verified on, set by ``_find_gigatoken_encoder``
 
     def _batch(self, texts, flat: bool):
         """gigatoken's batch encode; the stand-in ``awkward`` module spares its 0.75 s import and returns ``(ids, counts)``."""
@@ -250,7 +249,7 @@ class _GigatokenIdsEncoder:
 def _rebuild_ids_encoder(tokenizer: PreTrainedTokenizer) -> _GigatokenIdsEncoder:
     """Unpickle hook: the encoder with its Rust side dropped (rebuilt lazily)."""
     encoder = _GigatokenIdsEncoder.__new__(_GigatokenIdsEncoder)
-    encoder._tokenizer, encoder._encoder, encoder._native, encoder.probes = tokenizer, None, None, None
+    encoder._tokenizer, encoder._encoder, encoder._native = tokenizer, None, None
     return encoder
 
 
@@ -276,7 +275,6 @@ def _find_gigatoken_encoder(tokenizer: PreTrainedTokenizer, native: Any = None) 
     if actual != expected:
         logger.warning("gigatoken's ids differ from the HF backend's on a probe text: encoding with the HF backend.")
         return None
-    encoder.probes = probes
     logger.info("Encoding text with gigatoken (ids verified against the HF backend on %d probe texts).", len(probes))
     return encoder
 
@@ -295,9 +293,8 @@ def resolve_text_ids_encoder(
 
 
 def verify_document_encoding(tokenizer: PreTrainedTokenizer, encoder: _GigatokenIdsEncoder) -> bool:
-    """True when the buffer path returns the per-text path's ids on the probe texts, row by row: the ones ``encoder`` was
-    verified on, which are not rendered again (the chat template ran for them already)."""
-    probes = encoder.probes or _batch_probes(tokenizer)
+    """True when the buffer path returns the per-text path's ids on the probe texts, row by row."""
+    probes = _batch_probes(tokenizer)
     if any("\0" in text for text in probes):
         return False
     try:
