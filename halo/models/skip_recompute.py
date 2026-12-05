@@ -60,8 +60,12 @@ class SkipRecompute:
 
     def run(self, step: Callable, tokens: int, zero_grad: Callable):
         """``step()`` under the current policy; ``zero_grad`` clears a half-finished step's gradients."""
+        if not self._wrapped:  # the trainer has enabled checkpointing by now, on the layers that use it
+            self.layers = [layer for layer in self.layers if layer.gradient_checkpointing]
+            self.disabled = not self.layers
         if self.disabled or not skip_recompute_enabled() or not torch.cuda.is_available():
-            self._set(set())
+            if self._wrapped:
+                self._set(set())
             return step()
         self._wrap()
         if tokens > self.measured_tokens:

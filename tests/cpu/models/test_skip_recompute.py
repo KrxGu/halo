@@ -70,6 +70,15 @@ def test_the_automatic_choice_is_on_for_one_cuda_process_unless_turned_off_or_re
     assert step_speedups_auto() is expected
 
 
+@pytest.mark.parametrize("cuda", [True, False])
+def test_a_model_without_checkpointing_is_left_alone(monkeypatch, cuda):
+    _cuda(monkeypatch, cuda)
+    policy = _policy({})
+    policy._wrapped, policy.measured_tokens = False, 0
+    assert policy.run(lambda: "loss", 8, None) == "loss"
+    assert not any(layer.gradient_checkpointing for layer in policy.layers)
+
+
 def _step_that_runs_out_of_memory(times: int):
     calls = []
 
