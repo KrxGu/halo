@@ -277,7 +277,7 @@ def _bake_labels(
 
 
 @contextmanager
-def _loaded_objects_frozen():
+def loaded_objects_frozen():
     """Full garbage collections skip what is already alive (the libraries, the tokenizer): walking it takes 0.2 s."""
     gc.freeze()
     try:
@@ -286,7 +286,7 @@ def _loaded_objects_frozen():
         gc.unfreeze()
 
 
-@_loaded_objects_frozen()
+@loaded_objects_frozen()
 def tokenize_dataset(
     dataset: Dataset,
     tokenizer: PreTrainedTokenizer,
