@@ -28,6 +28,26 @@ if [ ! -f $GT/Cargo.toml ]; then
     if buf.as_bytes() == seg {\
         return seg;\
     }' $GT/src/bpe/tiktoken.rs
+  # The merge list of a ByteLevel BPE is turned into token-id triples one merge at a time (two decodes, a concatenation and three
+  # lookups each, about 0.15 s for 200k merges): the same filter-and-map on rayon, collected in the same order (the lookups only
+  # read the vocabulary built before them), so the merge table and every id are the same.
+  sed -i '/let mut entries: Vec<(TokenId, TokenId, TokenId)> = Vec::with_capacity(tj.model.merges.len());/,/^    }$/c\
+    let entries: Vec<(TokenId, TokenId, TokenId)> = {\
+        use rayon::prelude::*;\
+        tj.model.merges\
+            .par_iter()\
+            .filter_map(|[str_a, str_b]| {\
+                let bytes_a = unicode_to_bytes(str_a, \&u2b);\
+                let bytes_b = unicode_to_bytes(str_b, \&u2b);\
+                let id_a = *vocab_inv.get(bytes_a.as_slice())?;\
+                let id_b = *vocab_inv.get(bytes_b.as_slice())?;\
+                let mut merged_bytes = bytes_a;\
+                merged_bytes.extend_from_slice(\&bytes_b);\
+                let id_merged = *vocab_inv.get(merged_bytes.as_slice())?;\
+                Some((id_a, id_b, id_merged))\
+            })\
+            .collect()\
+    };' $GT/src/load_tokenizer/hf.rs
   sed -i 's/^#\[pymodule\]$//' $GT/src/lib.rs  # no Python module of its own: the linker then drops its bindings
   find $GT/src -name '*.rs' | xargs sed -i 's/pub(crate) \(mod\|fn\|enum\|struct\)/pub \1/'  # the batch encode its Python bindings call
 fi
