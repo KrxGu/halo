@@ -15,6 +15,7 @@ from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.liger.cross_entropy import fused_head_ce_sum
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.head_transform import resolve_head_transform
+from halo.models.padded_head import install_padded_head
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
 
 _HEAD_FORWARD_PARAMETERS = (
@@ -41,6 +42,7 @@ def _fused_head_loss_forward(upstream, output_class):
 
     @functools.wraps(upstream)
     def forward(self, *args, labels=None, logits_to_keep=0, **kwargs):
+        install_padded_head(self.lm_head)
         if not env_flag("HALO_FUSED_HEAD_LOSS") or labels is None or logits_to_keep or not torch.is_grad_enabled():
             return upstream(self, *args, labels=labels, logits_to_keep=logits_to_keep, **kwargs)
         outputs = self.model(*args, **kwargs)
