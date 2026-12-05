@@ -198,6 +198,7 @@ class DistributedTrainerMixin(
     and ``_configure_distributed_modes()`` after it. No trainer refuses EP, ETP or TP; CP and PP run only where
     declared below. ``cp_config`` is set only under CP, ``_ep_config`` whenever the model carries EP layers."""
 
+    _skip_recompute: SkipRecompute | None = None
     # CP and PP are declare-to-enable: both fail silently on a loss nobody verified under them.
     SUPPORTS_CP: ClassVar[bool] = False
     SUPPORTS_HYBRID_CP: ClassVar[bool] = False
@@ -309,7 +310,6 @@ class DistributedTrainerMixin(
         self._window_end_armed = True
         self._warned_empty_labels = False
         self._memory_margin_checked = False
-        self._skip_recompute = None
 
         type(self).reject_undeclared_axes(cp_size=parallelism_config.cp_size, pp_size=parallelism_config.pp_size)
         reject_pp_named_optimizer(training_args, parallelism_config)
@@ -638,7 +638,7 @@ class DistributedTrainerMixin(
         self._set_window_end(self.accelerator.sync_gradients)
         try:
             step = functools.partial(super().training_step, model, inputs, num_items_in_batch)
-            if self._skip_recompute is None:
+            if self._skip_recompute is None or "input_ids" not in inputs:
                 loss = step()
             else:
                 loss = self._skip_recompute.run(step, inputs["input_ids"].numel(), self.model.zero_grad)
