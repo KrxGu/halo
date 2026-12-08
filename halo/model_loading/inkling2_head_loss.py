@@ -10,9 +10,10 @@ import torch
 import torch.nn.functional as F
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
-from halo.env import env_flag
+from halo.env import env_flag, env_non_negative_int
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.liger.cross_entropy import fused_head_ce_sum
+from halo.models.graded_head import head_loss
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.head_transform import resolve_head_transform
 from halo.models.padded_head import install_padded_head
@@ -43,21 +44,44 @@ def _fused_head_loss_forward(upstream, output_class):
     @functools.wraps(upstream)
     def forward(self, *args, labels=None, logits_to_keep=0, **kwargs):
         install_padded_head(self.lm_head)
-        if not env_flag("HALO_FUSED_HEAD_LOSS") or labels is None or logits_to_keep or not torch.is_grad_enabled():
+        fused = env_flag("HALO_FUSED_HEAD_LOSS")
+        graded_only = env_flag("HALO_GRADED_HEAD")
+        chunk_rows = env_non_negative_int("HALO_HEAD_CHUNK_ROWS", 0)
+        if fused and (graded_only or chunk_rows):
+            raise ValueError(
+                "HALO_FUSED_HEAD_LOSS replaces HALO_GRADED_HEAD and HALO_HEAD_CHUNK_ROWS: set one of them."
+            )
+        if chunk_rows and any(parameter.requires_grad for parameter in self.lm_head.parameters()):
+            raise ValueError("HALO_HEAD_CHUNK_ROWS needs a frozen output head: its chunks give no weight gradient.")
+        scored_here = graded_only or chunk_rows
+        if not (fused or scored_here) or labels is None or logits_to_keep or not torch.is_grad_enabled():
             return upstream(self, *args, labels=labels, logits_to_keep=logits_to_keep, **kwargs)
         outputs = self.model(*args, **kwargs)
         shift_labels = F.pad(labels, (0, 1), value=LABEL_IGNORE_INDEX)[..., 1:].reshape(-1).to(labels.device)
         hidden = outputs.last_hidden_state.reshape(-1, outputs.last_hidden_state.shape[-1])
         head = self.lm_head
-        total, predicted = fused_head_ce_sum(
-            head, resolve_head_transform(self), hidden, shift_labels, frozen_head=not head.weight.requires_grad
-        )
         supervised = shift_labels != LABEL_IGNORE_INDEX
         denominator = kwargs.get("num_items_in_batch")
         if denominator is None:
             denominator = supervised.sum().clamp_min(1)
+        if scored_here:
+            loss, correct = head_loss(
+                lambda rows: self.logit_softcap(head(rows).float()),
+                hidden,
+                shift_labels,
+                denominator,
+                graded_only=graded_only,
+                chunk_rows=chunk_rows,
+            )
+            accuracy = correct / supervised.sum().clamp_min(1)
+        else:
+            total, predicted = fused_head_ce_sum(
+                head, resolve_head_transform(self), hidden, shift_labels, frozen_head=not head.weight.requires_grad
+            )
+            loss = total / denominator
+            accuracy = ((predicted == shift_labels) & supervised).sum() / supervised.sum().clamp_min(1)
         output = output_class(
-            loss=total / denominator,
+            loss=loss,
             logits=None,
             cache=outputs.cache,
             hidden_states=outputs.hidden_states,
@@ -66,7 +90,7 @@ def _fused_head_loss_forward(upstream, output_class):
             video_outputs=outputs.video_outputs,
             router_logits=outputs.router_logits,
         )
-        output.token_accuracy = ((predicted == shift_labels) & supervised).sum() / supervised.sum().clamp_min(1)
+        output.token_accuracy = accuracy
         return output
 
     forward._fused_head_loss = True
