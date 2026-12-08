@@ -2,7 +2,11 @@
 elsewhere, and a ``0`` or ``1`` overrides either way. Read at each call. Given the tensors a kernel would take, it is also
 off where Triton cannot run them, so the upstream code runs there: no Triton installed, a CPU tensor outside the Triton
 interpreter (``TRITON_INTERPRET=1``, which the CPU tests set), a dtype the kernels do not take, tensors on two devices,
-or a width the kernel's block cannot hold (``power_of_two`` widths must be one, and no wider than ``max_width``)."""
+or a width the kernel's block cannot hold (``power_of_two`` widths must be one, and no wider than ``max_width``).
+
+``HALO_INKLING2_LEAN_COPIES`` (off by default) is the switch of the kernels' strided reads and the producer layouts that
+spare the copies in front of them; :func:`uses_lean_copies` reads it. ``HALO_INKLING2_LEAN_VALUE_NORM`` (off) is the
+same for the value norm alone, read by :func:`uses_lean_value_norm`."""
 
 import importlib.util
 import os
@@ -26,3 +30,11 @@ def fused_flag(*tensors: torch.Tensor, power_of_two: tuple[int, ...] = (), max_w
         and all(t.dtype in _DTYPES and t.device == first.device for t in tensors)
         and all(0 < n <= max_width and n & (n - 1) == 0 for n in power_of_two)
     )
+
+
+def uses_lean_copies() -> bool:
+    return env_flag("HALO_INKLING2_LEAN_COPIES")
+
+
+def uses_lean_value_norm() -> bool:
+    return env_flag("HALO_INKLING2_LEAN_VALUE_NORM")
