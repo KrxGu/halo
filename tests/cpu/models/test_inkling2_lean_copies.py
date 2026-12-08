@@ -96,6 +96,46 @@ def gate_findings(dtype_name: str) -> list[str]:
     return found
 
 
+def _run_clip(switch: str, call, inputs, module):
+    os.environ[SWITCH] = switch
+    os.environ[FUSED] = "1"
+    inputs = [t.detach().clone().requires_grad_() for t in inputs]
+    module.zero_grad(set_to_none=True)
+    out = call(*inputs)
+    heads_first = out.transpose(1, 2)  # as attention takes it; its gradient reaches the clip transposed, so strided
+    weights = torch.linspace(-1, 1, out.numel()).reshape(heads_first.shape)
+    (heads_first.float() * weights).sum().backward()
+    return out.detach(), [t.grad for t in (*inputs, *module.parameters())], heads_first.is_contiguous()
+
+
+def clip_findings(dtype_name: str) -> list[str]:
+    """The L2 clips (plain, scaled, log-scaled) on a gradient that arrives transposed: equal outputs and gradients with
+    the switch on, whose output viewed as ``[B, H, L, D]`` is contiguous, which off it is not."""
+    dtype, found = getattr(torch, dtype_name), []
+    family.apply_inkling2_patches()
+    config = tiny_inkling2_loop_config().text_config
+    torch.manual_seed(0)
+    x = (torch.randn(2, 5, 3, 8) * torch.tensor([0.1, 1.0, 10.0]).view(1, 1, 3, 1)).to(dtype)
+    positions = torch.arange(5).view(1, 5) * 300
+    scaled = loop_modeling.Inkling2LoopScaledL2Clip(3, 8, 4.0)
+    log_scaled = loop_modeling.Inkling2LoopLogScaledL2Clip(config, 3, 8, 4.0)
+    for module in (scaled, log_scaled):
+        for parameter in module.parameters():
+            parameter.data.normal_(1.0, 0.5)
+    cases = {
+        "clip": (loop_modeling.Inkling2LoopL2Clip(4.0), lambda t: family._l2_clip(t, 4.0)),
+        "scaled": (scaled, lambda t: scaled(t)),
+        "log_scaled": (log_scaled, lambda t: log_scaled(t, positions)),
+    }
+    for name, (module, call) in cases.items():
+        *off, off_contiguous = _run_clip("0", call, [x], module)
+        *on, on_contiguous = _run_clip("1", call, [x], module)
+        found += _same(f"{name} {dtype_name}", off, on)
+        if off_contiguous or not on_contiguous:
+            found.append(f"{name}: heads-first view contiguous {off_contiguous} off, {on_contiguous} on")
+    return found
+
+
 def _findings(check: str, arg: str) -> list[str]:
     return probe_findings(_PROBE.format(check=check, args=repr(arg)), _MARKER)
 
@@ -103,6 +143,24 @@ def _findings(check: str, arg: str) -> list[str]:
 @pytest.mark.parametrize("dtype_name", ["float32", "bfloat16"])
 def test_the_gate_with_the_switch_on_equals_it_off_exactly(dtype_name):
     assert _findings("gate_findings", dtype_name) == []
+
+
+@pytest.mark.parametrize("dtype_name", ["float32", "bfloat16"])
+def test_the_clips_with_the_switch_on_equal_it_off_exactly_and_spare_attention_a_copy(dtype_name):
+    assert _findings("clip_findings", dtype_name) == []
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the norm kernel runs on CUDA; off CUDA it is torch ops")
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_the_value_norm_with_the_switch_on_equals_it_off_exactly(dtype):
+    from halo.kernels.unweighted_rms_norm import unweighted_rms_norm  # noqa: PLC0415 - Triton may be missing
+
+    torch.manual_seed(0)
+    x = torch.randn(2, 5, 3, 128, device="cuda").to(dtype)
+    module = torch.nn.Identity()
+    runs = [_run_clip(switch, lambda t: unweighted_rms_norm(t, 1e-6, t.dtype), [x], module) for switch in ("0", "1")]
+    assert _same("value_norm", runs[0][:2], runs[1][:2]) == []
+    assert not runs[0][2] and runs[1][2]
 
 
 if __name__ == "__main__":
