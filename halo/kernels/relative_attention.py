@@ -693,7 +693,7 @@ class RelativeAttention(torch.autograd.Function):
         # logits' gradient that kernel wrote, the same bits where storing it in the logits' dtype rounds as the cast to
         # the keys' dtype does.
         from_ds = (
-            env_flag("HALO_ATTN_DQ_FROM_DS", False)
+            env_flag("HALO_ATTN_DQ_FROM_DS", True)
             and ctx.needs_input_grad[0]
             and ctx.needs_input_grad[3]
             and skewed.dtype in (torch.float32, k.dtype)
