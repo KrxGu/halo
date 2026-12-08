@@ -227,10 +227,10 @@ def _relative_distance_forward(upstream):
 def _makes_skewed_logits(states: torch.Tensor, proj: torch.Tensor) -> bool:
     """The relative logits straight in the Triton attention's skewed layout, for a plain (not sharded) fixed ``proj`` and
     states of its dtype."""
-    from halo.kernels.relative_attention import skewed_logits_fit  # noqa: PLC0415 - Triton may be missing
+    from halo.kernels.relative_attention import skewed_logits_fit, skewed_logits_pay  # noqa: PLC0415 - Triton may be missing
 
     plain = type(states.detach()) is torch.Tensor and type(proj.detach()) is torch.Tensor
-    return plain and fused_flag(states, proj) and skewed_logits_fit(states, proj)
+    return plain and fused_flag(states, proj) and skewed_logits_fit(states, proj) and skewed_logits_pay(states, proj)
 
 
 def _relative_position_bias_forward(upstream):
@@ -278,7 +278,6 @@ def _decoder_layer_forward(upstream):
         head_dim = attention.head_dim
         attention.relative_position_bias.emits_skewed_logits = (
             compact
-            and env_flag("HALO_ATTN_SKEWED_LOGITS", False)
             and 16 <= head_dim <= 256
             and head_dim & (head_dim - 1) == 0
             and attention.num_heads % attention.num_key_value_heads == 0

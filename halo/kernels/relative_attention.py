@@ -451,6 +451,25 @@ def _skewed_logits(states: torch.Tensor, proj: torch.Tensor, table: torch.Tensor
     return out
 
 
+@functools.cache
+def _l2_bytes(index: int | None) -> int:
+    return getattr(torch.cuda.get_device_properties(index), "L2_cache_size", 0)
+
+
+def skewed_logits_pay(states: torch.Tensor, proj: torch.Tensor) -> bool:
+    """Whether making the logits skewed is worth it at this size. ``HALO_ATTN_SKEWED_LOGITS`` 0 never, 1 always, 2 (the
+    default) when the skewed logits of the call, ``[B, H, L, ring]``, outgrow the card's L2 cache: the old path's copies
+    then go to memory, and the kernel saves them (measured on a B300: 1.03 to 1.10x from 4k tokens, 0.87 to 0.95x at 1k,
+    where both copies sit in L2). An unknown L2 size keeps the old path."""
+    mode = env_int("HALO_ATTN_SKEWED_LOGITS", 2)
+    if mode != 2:
+        return mode == 1
+    if not states.is_cuda:
+        return False
+    batch, length, heads, _ = states.shape
+    return batch * heads * length * _ring_size(proj.shape[1]) * states.element_size() > _l2_bytes(states.device.index)
+
+
 class _SkewedLogits(torch.autograd.Function):
     @staticmethod
     def forward(ctx, states, proj):

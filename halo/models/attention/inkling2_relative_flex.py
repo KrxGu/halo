@@ -246,7 +246,7 @@ def inkling2_relative_flex_attention(
     if skewed_extent is not None and not fuses:
         raise ValueError(
             f"{INKLING2_RELATIVE_FLEX} got relative logits made in the Triton kernel's skewed layout for a call the "
-            "kernel does not take; unset HALO_ATTN_SKEWED_LOGITS."
+            "kernel does not take; set HALO_ATTN_SKEWED_LOGITS=0."
         )
     if fuses:
         from halo.kernels.relative_attention import RelativeAttention  # noqa: PLC0415 - Triton may be missing
