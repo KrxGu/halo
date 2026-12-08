@@ -9,7 +9,12 @@ measuring step keeps every recompute's whole set and peaks above a real step (23
 a B300), so the room a real step leaves is spent on more layers, smallest first, until a step adds none. Only
 ``HALO_SKIP_REAL_PEAK_FILL`` of that room (0.95 by default) under a slack of its own, ``HALO_SKIP_REAL_PEAK_SLACK_GIB``
 (8 GiB by default, against the first plan's 16), is filled; a re-planned step that still runs out of memory is redone fully checkpointed and the plan rolls back to the last one
-a step ran under, rather than turning the policy off."""
+a step ran under, rather than turning the policy off.
+
+``HALO_SKIP_RECOMPUTE_PER_PASS`` (off by default) plans a looped layer per pass: each of its calls in a forward is a
+unit of its own, sized by that call's recompute, so the room too small for a whole looped layer's sets still takes some
+of its passes. A forward hook on each looped layer sets its checkpoint flag for its next pass, so a pass left unchecked
+takes the unchecked layer's path; a layer with every pass unchecked is unchecked whole."""
 
 from __future__ import annotations
 
@@ -26,6 +31,9 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 from halo.env import env_flag, env_float, env_str, parse_flag
 from halo.models.gradient_checkpointing import in_backward_pass, sizing_kept_sets
 from halo.models.gradient_checkpointing_plan import plan_layers
+from halo.models.introspection.loops import layer_passes
+from halo.models.introspection.module_tree import layer_module_index
+from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.layer_cuda_graphs import count_layer_graphs, release_layer_cuda_graphs
 from halo.models.layer_graph_switches import auto_graphs, full_graphs, full_layer_graphs_requested
 from halo.runtime.ranks import get_global_world_size
@@ -89,6 +97,21 @@ def real_peak_budget(total: int) -> int:
     return max(int(total - slack * _GIB), skip_budget(total))
 
 
+def per_pass_enabled() -> bool:
+    return env_flag("HALO_SKIP_RECOMPUTE_PER_PASS")
+
+
+def _layer_passes(model: torch.nn.Module, layers: list) -> dict[int, int]:
+    """``id(layer)`` -> the layer's calls per forward (its loop passes), 1 where the config declares none."""
+    config = getattr(base_transformers_model(model), "config", None)
+    counts = layer_passes(config) if config is not None else ()
+    by_id = {}
+    for position, layer in enumerate(layers):
+        index = layer_module_index(layer, position)
+        by_id[id(layer)] = counts[index] if 0 <= index < len(counts) else 1
+    return by_id
+
+
 def skip_recompute_enabled() -> bool:
     return env_flag("HALO_SKIP_RECOMPUTE") or step_speedups_auto()
 
@@ -98,6 +121,16 @@ class SkipRecompute:
         self.layers: list[GradientCheckpointingLayer] = plan_layers(model)
         self.unchecked: set[int] = set()
         self.saved: dict[int, int] = {}
+        # Per pass (``HALO_SKIP_RECOMPUTE_PER_PASS``): (layer, pass) -> that call's saved set, the passes left unchecked
+        # of layers still checked, and the plan to roll back to alongside ``last_good``.
+        self.saved_calls: dict[tuple[int, int], int] = {}
+        self.unchecked_calls: set[tuple[int, int]] = set()
+        self.last_good_calls: set[tuple[int, int]] = set()
+        self.passes: dict[int, int] = {}  # layer -> passes per forward, set at the wrap
+        self._passes_by_id = _layer_passes(model, self.layers) if self.layers else {}
+        self._live_calls: frozenset[tuple[int, int]] = frozenset()  # the passes the running step leaves unchecked
+        self._calls: dict[int, int] = {}  # looped layer -> its training forward calls since the step began
+        self._hooked: set[int] = set()  # the looped layers whose calls are counted (per pass on at the wrap)
         self.measured_tokens = 0
         self.free = 0
         self.plans: dict[int, dict] = {}
@@ -121,7 +154,7 @@ class SkipRecompute:
         if tokens > self.measured_tokens:
             self._graphs(False)  # pools held now would distort the measured peak and crowd the larger step
             self._set(set())
-            self.saved, self.measuring = {}, True
+            self.saved, self.saved_calls, self.measuring = {}, {}, True
             torch.cuda.reset_peak_memory_stats()
             sizing_kept_sets[0] = True
             try:
@@ -135,7 +168,7 @@ class SkipRecompute:
                 logger.warning("HALO_SKIP_RECOMPUTE measured no recompute: nothing is skipped.")
             self._decide(torch.cuda.max_memory_allocated(), torch.cuda.get_device_properties(0).total_memory)
             self.refining = real_peak_enabled() and bool(self.saved)
-            self.last_good = None
+            self.last_good, self.last_good_calls = None, set()
             return loss
         if step_speedups_auto():
             return self._auto(step, tokens, zero_grad)
@@ -144,7 +177,7 @@ class SkipRecompute:
     def _skip_step(self, step: Callable, zero_grad: Callable, tokens: int = 0):
         # Under the automatic choice a skip step is the eager arm; an explicit switch asks for graphs on what it unchecks.
         self._graphs(False, full=full_layer_graphs_requested() and not step_speedups_auto())
-        self._set(self.unchecked)
+        self._set(self.unchecked, self.unchecked_calls)
         # Only a step of the measured size: a smaller one peaks lower and would over-fill the largest.
         refining = self.refining and tokens == self.measured_tokens
         if refining:
@@ -158,12 +191,17 @@ class SkipRecompute:
                 self._refine(torch.cuda.max_memory_allocated(), torch.cuda.get_device_properties(0).total_memory)
             return loss
         # Outside the handler: the exception's traceback holds the failed step's activations.
-        if self.last_good is not None and self.last_good != self.unchecked:
+        if self.last_good is not None and (self.last_good, self.last_good_calls) != (
+            self.unchecked,
+            self.unchecked_calls,
+        ):
             logger.warning(
-                f"Out of memory with {len(self.unchecked)} layers unchecked after a re-plan: redoing the step fully "
-                f"checkpointed and rolling back to the last plan a step ran under ({len(self.last_good)} unchecked)."
+                f"Out of memory with {len(self.unchecked)} layers unchecked{self._calls_note()} after a re-plan: "
+                f"redoing the step fully checkpointed and rolling back to the last plan a step ran under "
+                f"({len(self.last_good)} unchecked{self._calls_note(self.last_good_calls)})."
             )
             self.unchecked, self.refining = set(self.last_good), False
+            self.unchecked_calls = set(self.last_good_calls)
         else:
             logger.warning("Out of memory with layers unchecked: redoing the step fully checkpointed, policy off.")
             self.disabled = True
@@ -234,13 +272,62 @@ class SkipRecompute:
 
     def _decide(self, peak: int, total: int) -> None:
         budget = self.free = skip_budget(total) - peak
-        self.unchecked = set()
-        for index in sorted(self.saved, key=self.saved.get):
-            if self.saved[index] > budget:
+        self.unchecked, self.unchecked_calls = set(), set()
+        if per_pass_enabled():
+            self._fill(budget)
+        else:
+            for index in sorted(self.saved, key=self.saved.get):
+                if self.saved[index] > budget:
+                    break
+                budget -= self.saved[index]
+                self.unchecked.add(index)
+        logger.info(
+            f"Skipping the recompute of {len(self.unchecked)} of {len(self.layers)} layers{self._calls_note()} "
+            f"(peak {peak} B)"
+        )
+
+    def _units(self) -> dict[tuple[int, int | None], int]:
+        """What a plan unchecks, with its saved set: a looped layer's passes one by one where each was measured, any
+        other layer whole (pass ``None``)."""
+        units: dict[tuple[int, int | None], int] = {}
+        for index, size in self.saved.items():
+            passes = self.passes.get(index, 1)
+            calls = [(index, call) for call in range(passes)]
+            if passes > 1 and all(unit in self.saved_calls for unit in calls):
+                units.update((unit, self.saved_calls[unit]) for unit in calls)
+            else:
+                units[(index, None)] = size
+        return units
+
+    def _fill(self, room: int) -> int:
+        """Per pass: the units still checked whose sets fit ``room``, smallest first, until one does not; a layer
+        with every pass unchecked becomes unchecked whole. Returns the units added."""
+        units = self._units()
+        free = [
+            unit
+            for unit in units
+            if unit[0] not in self.unchecked and (unit[1] is None or unit not in self.unchecked_calls)
+        ]
+        added = 0
+        for unit in sorted(free, key=lambda unit: (units[unit], unit[0], -1 if unit[1] is None else unit[1])):
+            if units[unit] > room:
                 break
-            budget -= self.saved[index]
-            self.unchecked.add(index)
-        logger.info(f"Skipping the recompute of {len(self.unchecked)} of {len(self.layers)} layers (peak {peak} B)")
+            room -= units[unit]
+            added += 1
+            if unit[1] is None:
+                self.unchecked.add(unit[0])
+            else:
+                self.unchecked_calls.add(unit)
+        for index in {index for index, _ in self.unchecked_calls}:
+            calls = {(index, call) for call in range(self.passes.get(index, 1))}
+            if calls <= self.unchecked_calls:
+                self.unchecked.add(index)
+                self.unchecked_calls -= calls
+        return added
+
+    def _calls_note(self, calls: set[tuple[int, int]] | None = None) -> str:
+        calls = self.unchecked_calls if calls is None else calls
+        return f" and {len(calls)} passes of looped layers" if calls else ""
 
     def _refine(self, peak: int, total: int) -> None:
         """A real step's ``peak`` holds the unchecked layers' sets already; one more set adds at most its size, so the
@@ -248,6 +335,17 @@ class SkipRecompute:
         smallest first. The plan this step ran under is kept: a step that then runs out of memory is redone
         checkpointed and rolls back to it."""
         room = int(max(real_peak_budget(total) - peak, 0) * real_peak_fill())
+        if per_pass_enabled():
+            before = set(self.unchecked), set(self.unchecked_calls)
+            added = self._fill(room)
+            if added:
+                self.last_good, self.last_good_calls = before
+            self.refining = bool(added)
+            logger.info(
+                f"Skipping the recompute of {len(self.unchecked)} of {len(self.layers)} layers{self._calls_note()} "
+                f"(peak {peak} B, real step; {added} more)"
+            )
+            return
         added = set()
         for index in sorted(set(self.saved) - self.unchecked, key=self.saved.get):
             if self.saved[index] > room:
@@ -263,9 +361,22 @@ class SkipRecompute:
             f"(peak {peak} B, real step; {len(added)} more)"
         )
 
-    def _set(self, unchecked: set[int]) -> None:
+    def _set(self, unchecked: set[int], calls: set[tuple[int, int]] = frozenset()) -> None:
+        """Before each step: the layers left unchecked whole, and the passes left unchecked of layers still checked
+        (only the eager skip step leaves any), each layer set for its first pass. Restarts every layer's pass count."""
+        calls = {unit for unit in calls if unit[0] in self._hooked}  # a pass is told apart only on a counted layer
         for index, layer in enumerate(self.layers):
-            layer.gradient_checkpointing = index not in unchecked
+            layer.gradient_checkpointing = index not in unchecked and (index, 0) not in calls
+        self._live_calls = frozenset(calls)
+        self._calls = {}
+
+    def _next_pass(self, index: int, layer: GradientCheckpointingLayer) -> None:
+        """After a training forward call of a looped layer: count it, and set the layer's flag for its next pass."""
+        if not (layer.training and torch.is_grad_enabled()) or in_backward_pass():
+            return
+        count = self._calls[index] = self._calls.get(index, 0) + 1
+        if any(unit[0] == index for unit in self._live_calls):
+            layer.gradient_checkpointing = (index, count % self.passes[index]) not in self._live_calls
 
     def _wrap(self) -> None:
         """Once, when checkpointing is enabled: each layer's checkpoint function sums what its recomputes leave
@@ -274,18 +385,32 @@ class SkipRecompute:
             return
         self._wrapped = True
         for index, layer in enumerate(self.layers):
+            self.passes[index] = self._passes_by_id.get(id(layer), 1)
+            if self.passes[index] > 1 and per_pass_enabled():
+                self._hooked.add(index)
+                layer.register_forward_hook(functools.partial(self._counting_hook, index))
             checkpoint = layer._gradient_checkpointing_func
             layer._gradient_checkpointing_func = self._measuring(index, checkpoint)
+
+    def _counting_hook(self, index: int, layer: GradientCheckpointingLayer, args, output) -> None:
+        self._next_pass(index, layer)
 
     def _measuring(self, index: int, checkpoint: Callable) -> Callable:
         @functools.wraps(checkpoint)
         def measuring(function: Callable, *args, **kwargs):
+            # Which pass of the layer this forward call is (the hook counts it after the call); a recompute calls
+            # ``counted`` again, not this.
+            unit = (index, self._calls.get(index, 0) % self.passes.get(index, 1))
+
             def counted(*call_args, **call_kwargs):
                 if not (self.measuring and in_backward_pass()):
                     return function(*call_args, **call_kwargs)
                 before = torch.cuda.memory_allocated()
                 output = function(*call_args, **call_kwargs)
-                self.saved[index] = self.saved.get(index, 0) + torch.cuda.memory_allocated() - before
+                size = torch.cuda.memory_allocated() - before
+                self.saved[index] = self.saved.get(index, 0) + size
+                if index in self._hooked:
+                    self.saved_calls[unit] = self.saved_calls.get(unit, 0) + size
                 return output
 
             return checkpoint(counted, *args, **kwargs)

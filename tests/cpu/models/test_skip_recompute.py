@@ -15,6 +15,8 @@ def _policy(saved: dict[int, int]) -> SkipRecompute:
     policy.saved = saved
     policy.unchecked, policy.plans, policy.disabled, policy.refining = set(), {}, False, False
     policy.last_good = None
+    policy.saved_calls, policy.unchecked_calls, policy.last_good_calls = {}, set(), set()
+    policy.passes, policy._live_calls, policy._calls, policy._hooked = {}, frozenset(), {}, set()
     return policy
 
 
@@ -424,6 +426,147 @@ def test_a_new_measurement_forgets_the_plan_to_roll_back_to(monkeypatch):
     assert policy.last_good == {1, 2}
     policy.run(step, 8192, lambda: None)  # larger: measured afresh
     assert policy.last_good is None and policy.unchecked == {1, 2}
+
+
+# Per pass (HALO_SKIP_RECOMPUTE_PER_PASS): layers 0 and 1 run once; 2 and 3 are looped, 3 passes each, 6 GiB a pass.
+_PER_PASS_SAVED = {0: 4 * _GIB, 1: 5 * _GIB, 2: 18 * _GIB, 3: 18 * _GIB}
+_PER_PASS_CALLS = {(index, call): 6 * _GIB for index in (2, 3) for call in range(3)}
+
+
+def _per_pass_policy(monkeypatch, on=True):
+    monkeypatch.setenv("HALO_SKIP_SLACK_GIB", "16")
+    monkeypatch.setenv("HALO_SKIP_REAL_PEAK_SLACK_GIB", "8")
+    monkeypatch.setenv("HALO_SKIP_REAL_PEAK_FILL", "1")
+    if on:
+        monkeypatch.setenv("HALO_SKIP_RECOMPUTE_PER_PASS", "1")
+    else:
+        monkeypatch.delenv("HALO_SKIP_RECOMPUTE_PER_PASS", raising=False)
+    policy = _policy(dict(_PER_PASS_SAVED))
+    policy.saved_calls = dict(_PER_PASS_CALLS)
+    policy.passes = {0: 1, 1: 1, 2: 3, 3: 3}
+    return policy
+
+
+@pytest.mark.parametrize("on", [False, True])
+def test_per_pass_takes_the_passes_of_a_looped_layer_too_big_to_take_whole(monkeypatch, on):
+    """15 GiB of room: the two plain layers (9), then no 18 GiB looped layer; per pass, one 6 GiB pass of one."""
+    policy = _per_pass_policy(monkeypatch, on)
+    policy._decide(peak=(268 - 16 - 15) * _GIB, total=268 * _GIB)
+    assert policy.unchecked == {0, 1}
+    assert policy.unchecked_calls == ({(2, 0)} if on else set())
+
+
+def test_per_pass_re_plan_adds_passes_and_unchecks_a_layer_whole_once_all_its_passes_are(monkeypatch):
+    policy = _per_pass_policy(monkeypatch)
+    policy.unchecked, policy.refining = {0, 1}, True
+    policy._refine(peak=(268 - 8 - 13) * _GIB, total=268 * _GIB)  # 13 GiB: two passes, not the whole 18 GiB layer
+    assert policy.unchecked == {0, 1} and policy.unchecked_calls == {(2, 0), (2, 1)} and policy.refining
+    assert policy.last_good == {0, 1} and policy.last_good_calls == set()
+    policy._refine(peak=(268 - 8 - 7) * _GIB, total=268 * _GIB)  # 7 GiB: the layer's last pass
+    assert policy.unchecked == {0, 1, 2} and policy.unchecked_calls == set() and policy.refining
+    assert policy.last_good == {0, 1} and policy.last_good_calls == {(2, 0), (2, 1)}
+    policy._refine(peak=(268 - 8 - 5) * _GIB, total=268 * _GIB)  # 5 GiB: no pass fits
+    assert policy.unchecked == {0, 1, 2} and not policy.refining
+
+
+def test_per_pass_needs_every_pass_measured_else_plans_the_layer_whole(monkeypatch):
+    policy = _per_pass_policy(monkeypatch)
+    del policy.saved_calls[(2, 2)]
+    policy._decide(peak=(268 - 16 - 15) * _GIB, total=268 * _GIB)
+    assert policy.unchecked == {0, 1} and policy.unchecked_calls == {(3, 0)}
+
+
+def _looped_layers(policy):
+    """Each layer's checkpoint function records that it ran; ``forward`` calls every layer ``passes`` times, as the
+    looped model does, each call followed by the layer's forward hooks."""
+    ran = []
+
+    def checkpoint(function, *args, **kwargs):
+        ran.append(1)
+        return function(*args, **kwargs)
+
+    for index, layer in enumerate(policy.layers):
+        layer.gradient_checkpointing = True
+        layer._gradient_checkpointing_func = checkpoint
+    policy._wrapped, policy.measuring, policy._hooked = False, False, set()
+    policy._passes_by_id = {id(layer): policy.passes[index] for index, layer in enumerate(policy.layers)}
+    policy._wrap()
+
+    def call(index, layer):
+        state = "unchecked"
+        if layer.gradient_checkpointing:
+            ran.clear()
+            layer._gradient_checkpointing_func(lambda: None)
+            state = "checked" if ran else "lost"
+        for hook in layer._forward_hooks.values():
+            hook(layer, (), None)
+        return state
+
+    def forward():
+        return [
+            (index, call(index, layer))
+            for index, layer in enumerate(policy.layers)
+            for _ in range(policy.passes[index])
+        ]
+
+    return forward, call
+
+
+def test_a_pass_left_unchecked_runs_outside_the_checkpoint_and_the_count_restarts_each_step(monkeypatch):
+    policy = _per_pass_policy(monkeypatch)
+    forward, call = _looped_layers(policy)
+    assert policy._hooked == {2, 3}
+    policy._set({0}, {(2, 1), (3, 0), (3, 2)})
+    expected = [
+        (0, "unchecked"),
+        (1, "checked"),
+        (2, "checked"),
+        (2, "unchecked"),
+        (2, "checked"),
+        (3, "unchecked"),
+        (3, "checked"),
+        (3, "unchecked"),
+    ]
+    assert forward() == expected
+    assert forward() == expected  # a second micro-batch: the passes count on modulo the loop
+    call(3, policy.layers[3])  # a step that ran out of memory part-way
+    policy._set({0}, {(2, 1), (3, 0), (3, 2)})
+    assert forward() == expected
+    policy._set(set())  # a fully checkpointed step (measuring, redo, graphs) bypasses nothing
+    assert all(state == "checked" for _, state in forward())
+
+
+def test_a_per_pass_re_plan_that_runs_out_of_memory_rolls_back_its_passes(monkeypatch, caplog):
+    """The re-plan added passes only, no whole layer: the roll-back still finds a plan to return to."""
+    policy, step, _ = _explicit_run(monkeypatch, "1", [236 * _GIB, (268 - 8 - 7) * _GIB])
+    monkeypatch.setenv("HALO_SKIP_RECOMPUTE_PER_PASS", "1")
+    monkeypatch.setenv("HALO_SKIP_REAL_PEAK_FILL", "1")
+    policy.passes, policy._hooked = {0: 1, 1: 1, 2: 3, 3: 3}, {2, 3}
+    sizes = {0: 4 * _GIB, 1: 5 * _GIB, 2: 18 * _GIB, 3: 18 * _GIB}
+
+    def measured():
+        if policy.measuring:
+            policy.saved.update(sizes)
+            policy.saved_calls.update(_PER_PASS_CALLS)
+        return "loss"
+
+    policy.run(measured, 4096, lambda: None)  # 16 GiB of room: the plain layers and one pass
+    assert policy.unchecked == {0, 1} and policy.unchecked_calls == {(2, 0)}
+    policy.run(measured, 4096, lambda: None)  # 7 GiB more: one more pass, no more whole layers
+    assert policy.unchecked == {0, 1} and policy.unchecked_calls == {(2, 0), (2, 1)}
+    assert policy.last_good == {0, 1} and policy.last_good_calls == {(2, 0)}
+    failing, calls = _step_that_runs_out_of_memory(1)
+    lives = []
+
+    def recording():
+        lives.append(set(policy._live_calls))
+        return failing()
+
+    with caplog.at_level("WARNING", logger=skip_recompute.__name__):
+        assert policy.run(recording, 4096, lambda: None) == "loss"
+    assert len(calls) == 2 and not policy.disabled and "rolling back" in caplog.text
+    assert lives == [{(2, 0), (2, 1)}, set()]  # the redo is fully checkpointed
+    assert policy.unchecked == {0, 1} and policy.unchecked_calls == {(2, 0)} and not policy.refining
 
 
 if __name__ == "__main__":
