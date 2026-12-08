@@ -10,6 +10,8 @@ import torch
 import triton
 import triton.language as tl
 
+from halo.env import env_int
+
 _LOG2E = tl.constexpr(1.4426950408889634)
 _LN2 = tl.constexpr(0.6931471805599453)
 # (query tile, key tile, warps, stages) of the forward, query-gradient and key-gradient kernels, sized for a card that
@@ -36,6 +38,47 @@ def _skew_kernel(src_ptr, dst_ptr, length, heads, n_src, n_dst, ring, src_b, src
         at = (rows[:, None] - cols) & (ring - 1)
         live = (rows[:, None] < length) & (cols < n_dst)
         tl.store(dst_ptr + cols, tl.load(src_ptr + at, mask=live & (at < n_src), other=0.0), mask=live)
+
+
+@triton.jit(do_not_specialize=["length"])
+def _logits_kernel(states_ptr, table_ptr, out_ptr, length, heads, ring, R: tl.constexpr, HEADS: tl.constexpr,
+                   COLS: tl.constexpr, PRECISION: tl.constexpr):  # fmt: skip
+    """One program a token: ``out[b, h, i, c] = sum_r states[b, i, h, r] * proj[r, (i - c) % ring]`` (0 where that is
+    past the extent), the logits by distance already in the skewed layout. ``table[r, t]`` is ``proj[r, -t % ring]``
+    twice over, so a token's columns are one run of it from ``ring - i % ring``."""
+    token = tl.program_id(0)
+    batch, i = token // length, token % length
+    hs, rs = tl.arange(0, HEADS), tl.arange(0, R)
+    live = (hs < heads)[:, None]
+    states = tl.load(states_ptr + (token.to(tl.int64) * heads + hs[:, None]) * R + rs[None, :], mask=live, other=0.0)
+    shift = ring - (i & (ring - 1))
+    out_row = out_ptr + (batch * heads + hs[:, None]).to(tl.int64) * length * ring + i.to(tl.int64) * ring
+    for c0 in range(0, ring, COLS):
+        cols = c0 + tl.arange(0, COLS)[None, :]
+        table = tl.load(table_ptr + rs[:, None] * (2 * ring) + cols + shift)
+        logits = tl.dot(states, table, input_precision=PRECISION)
+        tl.store(out_row + cols, logits.to(out_ptr.dtype.element_ty), mask=live)
+
+
+@triton.jit(do_not_specialize=["length"])
+def _logits_grad_kernel(grad_ptr, table_ptr, out_ptr, length, heads, ring, R: tl.constexpr, HEADS: tl.constexpr,
+                        COLS: tl.constexpr, PRECISION: tl.constexpr):  # fmt: skip
+    """The gradient of :func:`_logits_kernel` by its states, ``out[b, i, h, r] = sum_c grad[b, h, i, c] * proj[r,
+    (i - c) % ring]``, from the skewed gradient the key-gradient kernel writes: no unskew copy, no matmul."""
+    token = tl.program_id(0)
+    batch, i = token // length, token % length
+    hs, rs = tl.arange(0, HEADS), tl.arange(0, R)
+    live = (hs < heads)[:, None]
+    shift = ring - (i & (ring - 1))
+    grad_row = grad_ptr + (batch * heads + hs[:, None]).to(tl.int64) * length * ring + i.to(tl.int64) * ring
+    acc = tl.zeros([HEADS, R], tl.float32)
+    for c0 in range(0, ring, COLS):
+        cols = c0 + tl.arange(0, COLS)[None, :]
+        grad = tl.load(grad_row + cols, mask=live, other=0.0)
+        table = tl.load(table_ptr + rs[:, None] * (2 * ring) + cols + shift)
+        acc = tl.dot(grad, tl.trans(table), acc, input_precision=PRECISION)
+    out_at = (token.to(tl.int64) * heads + hs[:, None]) * R + rs[None, :]
+    tl.store(out_ptr + out_at, acc.to(out_ptr.dtype.element_ty), mask=live)
 
 
 @triton.jit
@@ -195,9 +238,12 @@ def _dq_kernel(
 def _dkv_tiles(lo, hi, dk, dv, k, v, kv_idx, kv0, q_ptr, do_ptr, lse_ptr, delta_ptr, q_row, heads, first_ptr, valid_ptr,
                bias_bh, dbias_bh, stride_bias_l, length, extent, qk_scale,
                BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr, PRECISION: tl.constexpr,
-               DBIAS: tl.constexpr, MASKED: tl.constexpr):  # fmt: skip
+               DBIAS: tl.constexpr, MASKED: tl.constexpr, SPLIT: tl.constexpr):  # fmt: skip
     dims = tl.arange(0, D)
-    for q0 in range(lo, hi, BLOCK_M):
+    first = lo
+    if SPLIT > 1:  # this program takes every SPLIT-th query tile
+        first = lo + tl.program_id(2) * BLOCK_M
+    for q0 in range(first, hi, BLOCK_M * SPLIT):
         rows = q0 + tl.arange(0, BLOCK_M)
         row_ok = rows < length
         q_at = (q_row + rows[:, None]) * D + dims[None, :]
@@ -227,6 +273,7 @@ def _dkv_kernel(
     q_ptr, k_ptr, v_ptr, bias_ptr, first_ptr, last_ptr, valid_ptr, do_ptr, lse_ptr, delta_ptr, dk_ptr, dv_ptr, dbias_ptr,
     length, extent, scale, heads, group, stride_bias_b, stride_bias_h, stride_bias_l,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr, PRECISION: tl.constexpr, DBIAS: tl.constexpr,
+    SPLIT: tl.constexpr,
 ):  # fmt: skip
     pid_n, bkv = tl.program_id(0), tl.program_id(1)
     kv_heads = heads // group
@@ -256,11 +303,32 @@ def _dkv_kernel(
                 delta_ptr + batch.to(tl.int64) * length * heads + head, q_row, heads, first_ptr + batch * length,
                 valid_ptr + batch * length, bias_bh, dbias_bh, stride_bias_l, length, extent,
                 scale * _LOG2E)  # fmt: skip
-        dk, dv = _dkv_tiles(start, a, dk, dv, *args, BLOCK_M, BLOCK_N, D, PRECISION, DBIAS, True)
-        dk, dv = _dkv_tiles(a, clean_end, dk, dv, *args, BLOCK_M, BLOCK_N, D, PRECISION, DBIAS, False)
-        dk, dv = _dkv_tiles(b, stop, dk, dv, *args, BLOCK_M, BLOCK_N, D, PRECISION, DBIAS, True)
-    tl.store(dk_ptr + kv_at, (dk * scale).to(dk_ptr.dtype.element_ty), mask=kv_ok[:, None])
-    tl.store(dv_ptr + kv_at, dv.to(dv_ptr.dtype.element_ty), mask=kv_ok[:, None])
+        dk, dv = _dkv_tiles(start, a, dk, dv, *args, BLOCK_M, BLOCK_N, D, PRECISION, DBIAS, True, SPLIT)
+        dk, dv = _dkv_tiles(a, clean_end, dk, dv, *args, BLOCK_M, BLOCK_N, D, PRECISION, DBIAS, False, SPLIT)
+        dk, dv = _dkv_tiles(b, stop, dk, dv, *args, BLOCK_M, BLOCK_N, D, PRECISION, DBIAS, True, SPLIT)
+    if SPLIT == 1:
+        tl.store(dk_ptr + kv_at, (dk * scale).to(dk_ptr.dtype.element_ty), mask=kv_ok[:, None])
+        tl.store(dv_ptr + kv_at, dv.to(dv_ptr.dtype.element_ty), mask=kv_ok[:, None])
+    else:  # fp32 partials, [dk, dv] x SPLIT x the size of dk, which _dkv_sum_kernel sums in split order
+        size = tl.num_programs(1).to(tl.int64) * length * D
+        tl.store(dk_ptr + tl.program_id(2) * size + kv_at, dk, mask=kv_ok[:, None])
+        tl.store(dk_ptr + (SPLIT + tl.program_id(2)) * size + kv_at, dv, mask=kv_ok[:, None])
+
+
+@triton.jit
+def _dkv_sum_kernel(part_ptr, dk_ptr, dv_ptr, total, scale, SPLIT: tl.constexpr, BLOCK: tl.constexpr):
+    """``dk = scale * sum(partial dk)`` and ``dv = sum(partial dv)`` over the ``SPLIT`` partials, summed in fp32 in
+    split order, so the result is the same every run."""
+    at = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    live = at < total
+    size = total.to(tl.int64)
+    dk = tl.zeros([BLOCK], tl.float32)
+    dv = tl.zeros([BLOCK], tl.float32)
+    for split in tl.static_range(SPLIT):
+        dk += tl.load(part_ptr + split * size + at, mask=live, other=0.0)
+        dv += tl.load(part_ptr + (SPLIT + split) * size + at, mask=live, other=0.0)
+    tl.store(dk_ptr + at, (dk * scale).to(dk_ptr.dtype.element_ty), mask=live)
+    tl.store(dv_ptr + at, dv.to(dv_ptr.dtype.element_ty), mask=live)
 
 
 @triton.jit
@@ -297,24 +365,162 @@ def _shared_memory(index: int | None) -> int:
     return torch.cuda.get_device_properties(index).shared_memory_per_block_optin
 
 
+@functools.cache
+def _multiprocessors(index: int | None) -> int:
+    return torch.cuda.get_device_properties(index).multi_processor_count
+
+
+# Fewest query tiles, on average, a program of a split key-gradient kernel keeps: below it the per-program start-up
+# and the partial sums cost more than the shorter loop saves (measured: 1k tokens lost with 8 or 2 tiles each, 4k won
+# with 16 or more).
+_MIN_TILES_PER_SPLIT = 16
+
+
+def _dkv_split(device: torch.device, programs: int, query_tiles: int) -> int:
+    """How many programs share each key tile's query range in the key-gradient kernel. ``HALO_ATTN_DKV_SPLIT`` 0 (the
+    default) picks it: the smallest of 2, 4 and 8 that gives the card two programs per multiprocessor, and none that
+    leaves a program under :data:`_MIN_TILES_PER_SPLIT` query tiles on average (a key tile sees half the query tiles of
+    the row); 1 never splits, and 2 or more fixes it, never past a query tile each."""
+    wanted = env_int("HALO_ATTN_DKV_SPLIT", 0)
+    if wanted == 0:
+        wanted = 1
+        while (
+            wanted < 8
+            and device.type == "cuda"
+            and programs * wanted < 2 * _multiprocessors(device.index)
+            and query_tiles // 2 >= 2 * wanted * _MIN_TILES_PER_SPLIT
+        ):
+            wanted *= 2
+    return max(1, min(wanted, query_tiles))
+
+
 def _ring_size(extent: int) -> int:
     """A power of two over ``extent``, and over the widest key tile."""
     return max(128, 1 << (extent - 1).bit_length())
 
 
+_logits_tables: dict[tuple, torch.Tensor] = {}
+
+
+def _logits_table(proj: torch.Tensor, extent: int, ring: int, dtype: torch.dtype) -> torch.Tensor:
+    """``[d_rel, 2 * ring]``, ``proj[:, -t % ring]`` for ``t`` in ``[0, ring)`` (0 past ``extent``) twice over. Kept per
+    ``proj`` and its version (a fixed weight): rebuilding it is six small launches, which at 1k tokens cost more than
+    the logits kernel."""
+    key = (proj.data_ptr(), proj._version, tuple(proj.shape), dtype, proj.device)
+    table = _logits_tables.get(key)
+    if table is None:
+        if len(_logits_tables) >= 256:
+            _logits_tables.clear()
+        table = _logits_tables[key] = _build_logits_table(proj, extent, ring, dtype)
+    return table
+
+
+def _build_logits_table(proj: torch.Tensor, extent: int, ring: int, dtype: torch.dtype) -> torch.Tensor:
+    distance = (-torch.arange(ring, device=proj.device)) % ring
+    table = torch.nn.functional.pad(proj.detach().to(dtype), (0, ring - extent))[:, distance]
+    return torch.cat([table, table], dim=1).contiguous()
+
+
+def _logits_launch(kernel, source, table, out, tokens, length, heads, ring):
+    kernel[(tokens,)](
+        source, table, out, length, heads, ring, R=table.shape[0], HEADS=max(16, triton.next_power_of_2(heads)),
+        COLS=128, PRECISION=_precision(source.dtype), num_warps=4,
+    )  # fmt: skip
+
+
+def skewed_logits_fit(states: torch.Tensor, proj: torch.Tensor) -> bool:
+    """Whether :func:`skewed_relative_logits` takes these: the states and a ``proj`` that takes no gradient of one dtype,
+    and ``d_rel`` a power of two of at least 16."""
+    d_rel = proj.shape[0]
+    return (
+        not proj.requires_grad
+        and states.dtype == proj.dtype
+        and d_rel >= 16
+        and d_rel & (d_rel - 1) == 0
+        and states.shape[-1] == d_rel
+    )
+
+
+def _skewed_logits(states: torch.Tensor, proj: torch.Tensor, table: torch.Tensor | None = None) -> torch.Tensor:
+    batch, length, heads, _ = states.shape
+    ring = _ring_size(proj.shape[1])
+    if table is None:
+        table = _logits_table(proj, proj.shape[1], ring, states.dtype)
+    out = states.new_empty(batch, heads, length, ring)
+    _logits_launch(_logits_kernel, states.contiguous(), table, out, batch * length, length, heads, ring)
+    return out
+
+
+@functools.cache
+def _l2_bytes(index: int | None) -> int:
+    return getattr(torch.cuda.get_device_properties(index), "L2_cache_size", 0)
+
+
+def skewed_logits_pay(states: torch.Tensor, proj: torch.Tensor) -> bool:
+    """Whether making the logits skewed is worth it at this size. ``HALO_ATTN_SKEWED_LOGITS`` 0 never, 1 always, 2 (the
+    default) when the skewed logits of the call, ``[B, H, L, ring]``, outgrow the card's L2 cache: the old path's copies
+    then go to memory, and the kernel saves them (measured on a B300: 1.03 to 1.10x from 4k tokens, 0.87 to 0.95x at 1k,
+    where both copies sit in L2). An unknown L2 size keeps the old path."""
+    mode = env_int("HALO_ATTN_SKEWED_LOGITS", 2)
+    if mode != 2:
+        return mode == 1
+    if not states.is_cuda:
+        return False
+    batch, length, heads, _ = states.shape
+    return batch * heads * length * _ring_size(proj.shape[1]) * states.element_size() > _l2_bytes(states.device.index)
+
+
+class _SkewedLogits(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, states, proj):
+        ring = _ring_size(proj.shape[1])
+        table = _logits_table(proj, proj.shape[1], ring, states.dtype)
+        ctx.save_for_backward(table)
+        ctx.states_shape = states.shape
+        return _skewed_logits(states, proj, table)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (table,) = ctx.saved_tensors
+        batch, length, heads, d_rel = ctx.states_shape
+        grad = grad.contiguous()
+        d_states = grad.new_empty(batch, length, heads, d_rel)
+        _logits_launch(_logits_grad_kernel, grad, table, d_states, batch * length, length, heads, grad.shape[-1])
+        return d_states, None
+
+
+def skewed_relative_logits(states: torch.Tensor, proj: torch.Tensor) -> torch.Tensor:
+    """``states`` ``[B, L, H, d_rel]`` times ``proj`` ``[d_rel, extent]``, the compact relative logits, made straight in
+    the skewed layout :class:`RelativeAttention` reads, ``[B, H, L, ring]`` (the logits of row ``i`` by key ``j`` at column
+    ``j % ring``), with its ``skewed_extent`` set. Its gradient comes back skewed, and its backward is one kernel from the
+    skewed gradient to the states' gradient. The states' gradient differs from the matmul's in the order of the
+    ``ring`` terms of each sum. ``proj`` takes no gradient."""
+    out = _SkewedLogits.apply(states, proj)
+    out.skewed_extent = proj.shape[1]
+    return out
+
+
 class RelativeAttention(torch.autograd.Function):
     """``q`` ``[B, H, L, D]``, ``k``/``v`` ``[B, KV, L, D]`` contiguous, ``bias`` ``[B, H, L, E]`` with a contiguous last
     axis, ``sinks`` ``[B, H, L, 1]``, ``first``/``last``/``valid`` int32 ``[B, L]``. Returns the output ``[B, L, H, D]``,
-    each softmax taken over its keys and its sink."""
+    each softmax taken over its keys and its sink. A ``bias`` from :func:`skewed_relative_logits` arrives with its
+    ``skewed_extent`` and is read as it is, and its gradient returns skewed."""
 
     @staticmethod
-    def forward(ctx, q, k, v, bias, sinks, first, last, valid, scale, rebuild=None):
+    def forward(ctx, q, k, v, bias, sinks, first, last, valid, scale, rebuild=None, skewed_extent=None):
         batch, heads, length, dim = q.shape
         bm, bn, warps, stages = _tiles(q.device)["fwd"]
         out = q.new_empty(batch, length, heads, dim)
         lse = torch.empty(batch, heads, length, device=q.device, dtype=torch.float32)
-        extent, ring = bias.shape[-1], _ring_size(bias.shape[-1])
-        skewed = _skew(bias, bias.new_empty(batch, heads, length, ring), extent, ring, ring)
+        if skewed_extent is None:
+            extent, ring = bias.shape[-1], _ring_size(bias.shape[-1])
+            skewed = _skew(bias, bias.new_empty(batch, heads, length, ring), extent, ring, ring)
+        else:  # made skewed by :func:`skewed_relative_logits`
+            if bias.shape[-1] != _ring_size(skewed_extent) or not bias.is_contiguous():
+                raise ValueError(
+                    f"skewed relative logits of extent {skewed_extent} are not [B, H, L, ring]: {bias.shape}"
+                )
+            extent, skewed = skewed_extent, bias
         sinks = sinks.reshape(batch, heads, length).contiguous()
         _forward_kernel[(triton.cdiv(length, bm), batch * heads)](
             q, k, v, skewed, first, valid, sinks, out, lse,
@@ -327,6 +533,7 @@ class RelativeAttention(torch.autograd.Function):
         ctx.rebuilds = rebuild is not None
         ctx.save_for_backward(q, k, v, None if ctx.rebuilds else skewed, sinks, first, last, valid, out, lse, *(rebuild or ()))
         ctx.scale, ctx.bias_layout = scale, (bias.shape, bias.stride(), bias.dtype)
+        ctx.extent, ctx.skewed = extent, skewed_extent is not None
         return out
 
     @staticmethod
@@ -335,11 +542,14 @@ class RelativeAttention(torch.autograd.Function):
         batch, heads, length, dim = q.shape
         if ctx.rebuilds:
             states, proj = rebuild
-            dtype = ctx.bias_layout[2]
-            logits = torch.matmul(states.to(dtype), proj.to(dtype)).transpose(1, 2)
-            extent = logits.shape[-1]
-            ring = _ring_size(extent)
-            skewed = _skew(logits, logits.new_empty(batch, heads, length, ring), extent, ring, ring)
+            if ctx.skewed:
+                skewed = _skewed_logits(states, proj)
+            else:
+                dtype = ctx.bias_layout[2]
+                logits = torch.matmul(states.to(dtype), proj.to(dtype)).transpose(1, 2)
+                extent = logits.shape[-1]
+                ring = _ring_size(extent)
+                skewed = _skew(logits, logits.new_empty(batch, heads, length, ring), extent, ring, ring)
         group = heads // k.shape[1]
         d_out = d_out.contiguous()
         delta = torch.empty(batch, length, heads, device=q.device, dtype=torch.float32)
@@ -353,7 +563,7 @@ class RelativeAttention(torch.autograd.Function):
                     "num_warps": warps, "num_stages": stages}  # fmt: skip
 
         shape, strides, dtype = ctx.bias_layout
-        extent, ring, bias_strides = shape[-1], skewed.shape[-1], skewed.stride()[:3]
+        extent, ring, bias_strides = ctx.extent, skewed.shape[-1], skewed.stride()[:3]
         dq = dk = dv = dbias = dsinks = None
         if ctx.needs_input_grad[0]:
             dq = torch.empty_like(q)
@@ -365,13 +575,23 @@ class RelativeAttention(torch.autograd.Function):
             dk, dv = torch.empty_like(k), torch.empty_like(v)
             wants_bias = ctx.needs_input_grad[3]
             skewed_grad = torch.zeros_like(skewed) if wants_bias else skewed
-            _dkv_kernel[(triton.cdiv(length, tiles["dkv"][1]), batch * k.shape[1])](
-                q, k, v, skewed, first, last, valid, d_out, lse, delta, dk, dv, skewed_grad,
-                length, extent, ctx.scale, heads, group, *bias_strides, **config("dkv"), DBIAS=wants_bias,
+            key_tiles = triton.cdiv(length, tiles["dkv"][1])
+            split = _dkv_split(q.device, key_tiles * batch * k.shape[1], triton.cdiv(length, tiles["dkv"][0]))
+            partials = torch.empty(2, split, dk.numel(), device=q.device, dtype=torch.float32) if split > 1 else None
+            _dkv_kernel[(key_tiles, batch * k.shape[1], split)](
+                q, k, v, skewed, first, last, valid, d_out, lse, delta, dk if partials is None else partials,
+                dv if partials is None else partials, skewed_grad,
+                length, extent, ctx.scale, heads, group, *bias_strides, **config("dkv"), DBIAS=wants_bias, SPLIT=split,
             )  # fmt: skip
-            if wants_bias:
+            if partials is not None:
+                _dkv_sum_kernel[(triton.cdiv(dk.numel(), 1024),)](
+                    partials, dk, dv, dk.numel(), ctx.scale, SPLIT=split, BLOCK=1024
+                )
+            if wants_bias and ctx.skewed:
+                dbias = skewed_grad
+            elif wants_bias:
                 dbias = torch.empty_strided(shape, strides, dtype=dtype, device=q.device)
                 _skew(skewed_grad, dbias, ring, extent, ring)
         if ctx.needs_input_grad[4]:  # the sink's share of each row is exp(sink - lse), and its logit carries no value
             dsinks = (-torch.exp(sinks.float() - lse) * delta.transpose(1, 2)).to(sinks.dtype).unsqueeze(-1)
-        return dq, dk, dv, dbias, dsinks, None, None, None, None, None
+        return dq, dk, dv, dbias, dsinks, None, None, None, None, None, None

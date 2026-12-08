@@ -16,7 +16,15 @@ print({_MARKER!r} + "|".join({{check}}()))
 """
 
 
-@pytest.mark.parametrize("check", ["interpreted_attention_findings", "interpreted_model_findings"])
+@pytest.mark.parametrize(
+    "check",
+    [
+        "interpreted_attention_findings",
+        "interpreted_split_findings",
+        "interpreted_skewed_logits_findings",
+        "interpreted_model_findings",
+    ],
+)
 def test_the_kernels_match_eager_attention(check):
     assert probe_findings(_PROBE.format(check=check), _MARKER) == []
 

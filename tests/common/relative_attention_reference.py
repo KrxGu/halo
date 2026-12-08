@@ -55,44 +55,94 @@ def _dense(q, k, v, bias, sinks, position_ids, padding, window, scale):
     return (weights @ values).transpose(1, 2)
 
 
+def _attention_case(case, skewed=None):
+    """``(got, want)``, each ``(out, dq, dk, dv, dbias, dsinks)``: the kernels' and the dense computation's. With
+    ``skewed`` ``"kept"`` or ``"rebuilt"`` the logits are the product of states and a fixed ``proj``, made in the
+    skewed layout (the kernel keeping them for backward, or making them again), and ``dbias`` is the states' gradient."""
+    batch, heads, kv_heads, length, dim, extent, window, documents, left_pad = case
+    generator = torch.Generator().manual_seed(7)
+
+    def draw(*shape):
+        return torch.randn(shape, generator=generator, dtype=torch.float32).requires_grad_()
+
+    q, k, v = draw(batch, heads, length, dim), draw(batch, kv_heads, length, dim), draw(batch, kv_heads, length, dim)
+    sinks = draw(batch, heads, length, 1)
+    if skewed is None:
+        bias = draw(batch, heads, length, extent)
+    else:
+        bias = draw(batch, length, heads, 16)  # the states
+        proj = torch.randn(16, extent, generator=generator)
+    position_ids = torch.cat([torch.arange(n) for n in documents]).unsqueeze(0)
+    padding = None
+    if left_pad:
+        padding = torch.ones(batch, length, dtype=torch.long)
+        padding[-1, :left_pad] = 0
+    cotangent = torch.randn(batch, length, heads, dim, generator=generator)
+    scale = dim**-0.5
+    os.environ["HALO_INKLING2_FUSED"] = "1"
+    position_bias = bias
+    if skewed is not None:
+        position_bias = relative_attention.skewed_relative_logits(bias, proj)
+        position_bias.relative_logits_source = (bias.detach(), proj) if skewed == "rebuilt" else None
+    out, _ = inkling2_relative_flex_attention(
+        None, q, k, v, padding, scale, sliding_window=window, position_bias=position_bias, sinks=sinks,
+        position_ids=position_ids,
+    )  # fmt: skip
+    got = (out, *torch.autograd.grad((out * cotangent).sum(), (q, k, v, bias, sinks)))
+    dense_bias = bias if skewed is None else (bias @ proj).transpose(1, 2)
+    expected_out = _dense(q, k, v, dense_bias, sinks, position_ids, padding, window, scale)
+    want = (expected_out, *torch.autograd.grad((expected_out * cotangent).sum(), (q, k, v, bias, sinks)))
+    return got, want
+
+
+_GRADIENTS = ("out", "dq", "dk", "dv", "dbias", "dsinks")
+
+
+def _gaps(got, want, limit, label) -> list[str]:
+    findings = []
+    for name, a, b in zip(_GRADIENTS, got, want, strict=True):
+        gap = ((a - b).abs().max() / b.abs().max().clamp_min(1e-6)).item()
+        if gap > limit:
+            findings.append(f"{name} off by {gap:.2e} {label}")
+    return findings
+
+
 def interpreted_attention_findings() -> list[str]:
     findings = []
     for tiles in _TILES:
         relative_attention.DEFAULT_TILES = tiles
         for case in _CASES:
-            batch, heads, kv_heads, length, dim, extent, window, documents, left_pad = case
-            generator = torch.Generator().manual_seed(7)
+            got, want = _attention_case(case)
+            findings += _gaps(got, want, 2e-4, f"at {case}, tiles {tiles}")
+    return findings
 
-            def draw(*shape):
-                return torch.randn(shape, generator=generator, dtype=torch.float32).requires_grad_()
 
-            q, k, v = (
-                draw(batch, heads, length, dim),
-                draw(batch, kv_heads, length, dim),
-                draw(batch, kv_heads, length, dim),
-            )
-            bias, sinks = draw(batch, heads, length, extent), draw(batch, heads, length, 1)
-            position_ids = torch.cat([torch.arange(n) for n in documents]).unsqueeze(0)
-            padding = None
-            if left_pad:
-                padding = torch.ones(batch, length, dtype=torch.long)
-                padding[-1, :left_pad] = 0
-            cotangent = torch.randn(batch, length, heads, dim, generator=generator)
-            scale = dim**-0.5
-            os.environ["HALO_INKLING2_FUSED"] = "1"
-            out, _ = inkling2_relative_flex_attention(
-                None, q, k, v, padding, scale, sliding_window=window, position_bias=bias, sinks=sinks,
-                position_ids=position_ids,
-            )  # fmt: skip
-            got = torch.autograd.grad((out * cotangent).sum(), (q, k, v, bias, sinks))
-            expected_out = _dense(q, k, v, bias, sinks, position_ids, padding, window, scale)
-            want = torch.autograd.grad((expected_out * cotangent).sum(), (q, k, v, bias, sinks))
-            for name, a, b in zip(
-                ("out", "dq", "dk", "dv", "dbias", "dsinks"), (out, *got), (expected_out, *want), strict=True
-            ):
-                gap = ((a - b).abs().max() / b.abs().max().clamp_min(1e-6)).item()
-                if gap > 2e-4:
-                    findings.append(f"{name} off by {gap:.2e} at {case}, tiles {tiles}")
+def interpreted_skewed_logits_findings() -> list[str]:
+    """The relative logits made in the skewed layout (kept for backward, or made again there) against the matmul and
+    the dense computation, in the outputs and every gradient, the states' included; extents under and at the ring."""
+    findings = []
+    relative_attention.DEFAULT_TILES = _TILES[2]
+    for case in (*_CASES, (1, 2, 2, 40, 16, 128, None, (40,), 0)):
+        for skewed in ("kept", "rebuilt"):
+            got, want = _attention_case(case, skewed)
+            findings += _gaps(got, want, 2e-4, f"at {case}, skewed logits {skewed}")
+    return findings
+
+
+def interpreted_split_findings() -> list[str]:
+    """The key-gradient kernel with each key tile's query range split over 2, 3 and 8 programs (8 is capped at the query
+    tiles a row has) against the dense computation, and against the unsplit kernel, whose partial sums only differ in order."""
+    findings = []
+    relative_attention.DEFAULT_TILES = _TILES[2]
+    for case in _CASES:
+        os.environ["HALO_ATTN_DKV_SPLIT"] = "1"
+        whole, want = _attention_case(case)
+        for split in (2, 3, 8):
+            os.environ["HALO_ATTN_DKV_SPLIT"] = str(split)
+            got, _ = _attention_case(case)
+            findings += _gaps(got, want, 2e-4, f"at {case}, split {split}")
+            findings += _gaps(got, whole, 1e-5, f"against the unsplit kernel at {case}, split {split}")
+    os.environ.pop("HALO_ATTN_DKV_SPLIT", None)
     return findings
 
 
