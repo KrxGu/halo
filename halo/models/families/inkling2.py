@@ -509,4 +509,5 @@ def apply_inkling2_patches() -> None:
     # FSDP2 wrap's forward-input cast would round them to the run dtype at every looped layer, so it is left off.
     for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):
         setattr(getattr(inkling2_loop_modeling, f"Inkling2Loop{name}"), FP32_INTERLAYER_RESIDUAL_ATTR, True)
-    apply_inkling2_block_chunks()
+    if env_flag("HALO_BLOCK_CHUNKS"):
+        apply_inkling2_block_chunks()

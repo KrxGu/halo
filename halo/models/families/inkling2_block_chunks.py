@@ -115,7 +115,7 @@ def _clearing_forward(upstream):
 
 
 def apply_inkling2_block_chunks() -> None:
-    """Idempotent. The switch is read per layer call, so patching costs nothing while it is off."""
+    """Idempotent. Called at load only when ``HALO_BLOCK_CHUNKS`` is set, so a run without it patches nothing here."""
     for name in _LAYER_CLASS_NAMES:
         layer_class = getattr(inkling2_loop_modeling, name)
         if getattr(layer_class, _PATCHED_ATTR, False):
