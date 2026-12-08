@@ -6,7 +6,7 @@ import torch
 from transformers.modeling_layers import GradientCheckpointingLayer
 
 import halo.models.skip_recompute as skip_recompute
-from halo.models.skip_recompute import BUDGET_FRACTION, SkipRecompute, step_speedups_auto
+from halo.models.skip_recompute import BUDGET_FRACTION, SkipRecompute, skip_budget, step_speedups_auto
 
 
 def _policy(saved: dict[int, int]) -> SkipRecompute:
@@ -38,6 +38,34 @@ def test_unchecks_nothing_when_the_peak_fills_the_budget():
     policy = _policy({0: 1, 1: 1, 2: 1, 3: 1})
     policy._decide(peak=int(10 * BUDGET_FRACTION), total=10)
     assert policy.unchecked == set()
+
+
+_GIB = 1 << 30
+
+
+def test_the_budget_is_the_fixed_share_unless_a_slack_is_set(monkeypatch):
+    monkeypatch.delenv("HALO_SKIP_SLACK_GIB", raising=False)
+    assert skip_budget(100 * _GIB) == int(100 * _GIB * BUDGET_FRACTION)
+    monkeypatch.setenv("HALO_SKIP_SLACK_GIB", "12")
+    assert skip_budget(100 * _GIB) == 88 * _GIB
+    for off in ("0", "-3"):
+        monkeypatch.setenv("HALO_SKIP_SLACK_GIB", off)
+        assert skip_budget(100 * _GIB) == int(100 * _GIB * BUDGET_FRACTION)
+
+
+def test_a_fixed_slack_unchecks_layers_the_fixed_share_leaves_checked(monkeypatch):
+    """The B300 case: a 267.7 GiB card, a 236 GiB measuring peak and 16 GiB of layers' sets."""
+    total, peak = int(267.7 * _GIB), 236 * _GIB
+    saved = {index: 5 * _GIB for index in range(4)}
+    monkeypatch.delenv("HALO_SKIP_SLACK_GIB", raising=False)
+    fixed_share = _policy(dict(saved))
+    fixed_share._decide(peak=peak, total=total)
+    monkeypatch.setenv("HALO_SKIP_SLACK_GIB", "12")
+    slack = _policy(dict(saved))
+    slack._decide(peak=peak, total=total)
+    assert fixed_share.unchecked == set()
+    assert slack.unchecked == {0, 1, 2}  # 267.7 - 12 - 236 = 19.7 GiB holds three 5 GiB sets, not four
+    assert slack.free == int(total - 12 * _GIB) - peak
 
 
 def test_graphs_fit_when_their_scaled_saved_sets_fit_the_free_memory():
