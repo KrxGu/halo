@@ -1,6 +1,9 @@
 """Opt-in CUDA graphs over a decoder layer's forward and backward, one graph pair per call signature (tree structure,
 tensor shapes, dtypes and grad flags, other leaves' values). A backward graph reads its forward graph's latest replay, so
-a graph runs with grad only inside a checkpoint's recompute, or without grad; any other call runs eagerly."""
+a signature's graph runs with grad only inside a checkpoint's recompute, or without grad; any other call runs eagerly.
+With full graphs on, a layer left unchecked instead takes one graph pair per call of a step (a looped layer's passes
+each get their own, so no replay overwrites what an earlier pass's backward still reads), keeping its forward's
+saved set in that pair's pool."""
 
 from __future__ import annotations
 
@@ -11,11 +14,12 @@ from collections.abc import Callable
 
 import torch
 import torch.nn as nn
-from torch.utils._pytree import TreeSpec, tree_flatten, tree_unflatten
+from torch.utils._pytree import TreeSpec, tree_flatten, tree_map_only, tree_unflatten
 from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.env import env_flag
 from halo.models.gradient_checkpointing import declares_non_reentrant, in_backward_pass, patch_layer_forward
+from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.runtime.ranks import get_global_world_size
 
 logger = logging.getLogger(__name__)
@@ -25,6 +29,9 @@ logger = logging.getLogger(__name__)
 CAPTURE_AFTER_CALLS = 1
 _CAPTURE_WARMUP_ITERS = 3
 _HASHABLE_LEAVES = (bool, int, float, str)
+# Calls of one layer in one step that get their own graph pair; a layer called more often (or forwards that never meet
+# a backward) runs the rest eagerly instead of capturing without end.
+MAX_FULL_CALLS_PER_LAYER = 16
 
 # Class -> its forward before this module patched it.
 _original_forwards: dict[type, Callable] = {}
@@ -33,10 +40,30 @@ _warned_non_reentrant: list[bool] = []
 
 # Set per step by SkipRecompute under HALO_STEP_SPEEDUPS=auto, which decides where graphs pay off.
 auto_graphs = [False]
+# Whether layers left unchecked take per-call graphs. Set by SkipRecompute for a graphed trial or by the trainer under
+# ``HALO_FULL_LAYER_GRAPHS``.
+full_graphs = [False]
+# Backward passes begun so far; a layer's call counter restarts when it changes, i.e. at the first forward after one.
+_backward_epoch = [0]
 
 
 def layer_cuda_graphs_enabled() -> bool:
     return env_flag("HALO_LAYER_CUDA_GRAPHS") or auto_graphs[0]
+
+
+def full_layer_graphs_requested() -> bool:
+    return env_flag("HALO_FULL_LAYER_GRAPHS")
+
+
+def count_layer_graphs(layers) -> tuple[int, int]:
+    """(graphed, eager) signatures over ``layers``: the eager ones failed their capture."""
+    graphed = eager = 0
+    for layer in layers:
+        graphs = getattr(layer, "_cuda_graphs", None)
+        if graphs is not None:
+            graphed += sum(1 for value in graphs.graphed.values() if value is not None)
+            eager += sum(1 for value in graphs.graphed.values() if value is None)
+    return graphed, eager
 
 
 def release_layer_cuda_graphs(layers) -> None:
@@ -59,6 +86,52 @@ class _CloneGradient(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad: torch.Tensor) -> torch.Tensor:
         return grad.clone()
+
+
+class _ReplayGuard(torch.autograd.Function):
+    """Identity on a per-call graph's output. Its backward refuses to run when the graph has replayed since this
+    forward, as the saved set the backward graph reads is then another call's, and counts a backward pass begun."""
+
+    @staticmethod
+    def forward(ctx, tensor: torch.Tensor, call: _CallGraph, ticket: int) -> torch.Tensor:
+        ctx.call, ctx.ticket = call, ticket
+        return tensor.view_as(tensor)
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor):
+        if ctx.call.replays != ctx.ticket:
+            raise RuntimeError(
+                "A layer's CUDA graph replayed again before the backward of its earlier forward ran, so its saved "
+                "activations are overwritten. Unset HALO_FULL_LAYER_GRAPHS, or checkpoint the layer."
+            )
+        _backward_epoch[0] += 1
+        return grad, None, None
+
+
+class _BackwardMark(torch.autograd.Function):
+    """Identity on an eagerly run full-graph call's output, so a step's backward is counted whether or not the call was
+    replayed."""
+
+    @staticmethod
+    def forward(ctx, tensor: torch.Tensor) -> torch.Tensor:
+        return tensor.view_as(tensor)
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor) -> torch.Tensor:
+        _backward_epoch[0] += 1
+        return grad
+
+
+def _count_backward(tensor: torch.Tensor) -> torch.Tensor:
+    return _BackwardMark.apply(tensor) if tensor.requires_grad else tensor
+
+
+class _CallGraph:
+    """A graphed callable of one layer call, and how often its forward has replayed."""
+
+    def __init__(self, graphed: Callable):
+        self.graphed = graphed
+        self.replays = 0
 
 
 class _GraphedCall(nn.Module):
@@ -97,6 +170,10 @@ class _Signature:
         )
 
     @property
+    def has_cuda_tensor(self) -> bool:
+        return any(t.is_cuda for t in self.tensors)
+
+    @property
     def is_keyable(self) -> bool:
         return all(isinstance(value, (*_HASHABLE_LEAVES, type(None))) for value in self.constants)
 
@@ -108,21 +185,73 @@ class LayerCudaGraphs:
         self.layer = layer
         self.graphed: dict[tuple, Callable | None] = {}
         self.calls: dict[tuple, int] = {}
+        self._epoch = -1
+        self._call = 0
+        self._counts_expert_load: bool | None = None
 
     def run(self, forward: Callable, args: tuple, kwargs: dict):
         leaves, spec = tree_flatten((args, kwargs))
         signature = _Signature(leaves, spec)
-        if not (signature.is_keyable and self._is_graphable(signature)):
+        if not signature.is_keyable:
             return forward(self.layer, *args, **kwargs)
-        graphed = self.graphed.get(signature.key, False)
-        if graphed is False:
-            self.calls[signature.key] = self.calls.get(signature.key, 0) + 1
-            if self.calls[signature.key] <= CAPTURE_AFTER_CALLS:
-                return forward(self.layer, *args, **kwargs)
-            graphed = self.graphed[signature.key] = self._capture(forward, signature)
+        if self._is_full_call(signature):
+            call = self._next_call()
+            graphed = None
+            if call <= MAX_FULL_CALLS_PER_LAYER:
+                graphed = self._graphed_for((call, signature.key), forward, signature, per_call=True)
+            if graphed is None:
+                return tree_map_only(torch.Tensor, _count_backward, forward(self.layer, *args, **kwargs))
+            return self._replay_full(graphed, signature)
+        if not (layer_cuda_graphs_enabled() and self._is_graphable(signature)):
+            return forward(self.layer, *args, **kwargs)
+        graphed = self._graphed_for(signature.key, forward, signature)
         if graphed is None:
             return forward(self.layer, *args, **kwargs)
         return self._replay(graphed, signature)
+
+    def _graphed_for(
+        self, key: tuple, forward: Callable, signature: _Signature, per_call: bool = False
+    ) -> Callable | _CallGraph | None:
+        """The graphed callable under ``key``, captured on its call after the first; ``None`` runs the call eagerly."""
+        graphed = self.graphed.get(key, False)
+        if graphed is False:
+            self.calls[key] = self.calls.get(key, 0) + 1
+            if self.calls[key] <= CAPTURE_AFTER_CALLS:
+                return None
+            graphed = self._capture(forward, signature)
+            if graphed is not None and per_call:
+                graphed = _CallGraph(graphed)
+            self.graphed[key] = graphed
+        return graphed
+
+    def _next_call(self) -> int:
+        """This call's 1-based position among the layer's full-graph calls since the last backward began."""
+        if self._epoch != _backward_epoch[0]:
+            self._epoch, self._call = _backward_epoch[0], 0
+        self._call += 1
+        return self._call
+
+    def _is_full_call(self, signature: _Signature) -> bool:
+        """A grad-enabled forward of a layer left unchecked, outside backward. A layer with an expert-load counter stays
+        eager: the counter's update is Python state a capture would freeze."""
+        return (
+            full_graphs[0]
+            and self.layer.training
+            and torch.is_grad_enabled()
+            and not in_backward_pass()
+            and not getattr(self.layer, "gradient_checkpointing", False)
+            and signature.has_cuda_tensor
+            and not torch.compiler.is_compiling()
+            and not torch.cuda.is_current_stream_capturing()
+            and not self._has_expert_load_counter()
+        )
+
+    def _has_expert_load_counter(self) -> bool:
+        if self._counts_expert_load is None:
+            self._counts_expert_load = any(
+                getattr(module, BALANCING_BIASES_ATTR, None) is not None for module in self.layer.modules()
+            )
+        return self._counts_expert_load
 
     def _is_graphable(self, signature: _Signature) -> bool:
         checkpoint = getattr(self.layer, "_gradient_checkpointing_func", None)
@@ -135,7 +264,7 @@ class LayerCudaGraphs:
         return (
             self.layer.training
             and (not torch.is_grad_enabled() or in_backward_pass())
-            and any(t.is_cuda for t in signature.tensors)
+            and signature.has_cuda_tensor
             and not torch.compiler.is_compiling()
             and not torch.cuda.is_current_stream_capturing()
         )
@@ -161,12 +290,27 @@ class LayerCudaGraphs:
         return graphed
 
     @staticmethod
+    def _replay_full(call: _CallGraph, signature: _Signature):
+        """A per-call replay with grad: the forward keeps its saved set in the graph's pool for the backward graph."""
+        inputs = [_CloneGradient.apply(t) if t.requires_grad else t for t in signature.tensors]
+        call.replays += 1
+        output = call.graphed(*inputs)
+        ticket = call.replays
+        if isinstance(output, tuple):
+            return tuple(_guarded(t.clone(), call, ticket) for t in output)
+        return _guarded(output.clone(), call, ticket)
+
+    @staticmethod
     def _replay(graphed: Callable, signature: _Signature):
         inputs = [_CloneGradient.apply(t) if t.requires_grad else t for t in signature.tensors]
         output = graphed(*inputs)
         if isinstance(output, tuple):
             return tuple(t.clone() for t in output)
         return output.clone()
+
+
+def _guarded(tensor: torch.Tensor, call: _CallGraph, ticket: int) -> torch.Tensor:
+    return _ReplayGuard.apply(tensor, call, ticket) if tensor.requires_grad else tensor
 
 
 def _graphed_forward(original: Callable) -> Callable:
@@ -176,7 +320,7 @@ def _graphed_forward(original: Callable) -> Callable:
     @functools.wraps(original)
     def forward(self, *args, **kwargs):
         graphs = getattr(self, "_cuda_graphs", None)
-        if graphs is None or not layer_cuda_graphs_enabled():
+        if graphs is None or not (layer_cuda_graphs_enabled() or full_graphs[0]):
             return original(self, *args, **kwargs)
         return graphs.run(original, args, kwargs)
 
