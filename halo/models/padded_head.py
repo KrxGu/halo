@@ -3,6 +3,7 @@ Blackwell kernels for widths it can load in 16-byte vectors; Inkling-2-Mini's 20
 
 from __future__ import annotations
 
+import os
 import types
 
 import torch
@@ -178,13 +179,15 @@ def _fused_chunk_loss(
 
 
 def fused_head_chunk_loss(head: nn.Module, softcap: nn.Module):
-    """Under ``HALO_HEAD_FUSED_LOSS`` (which needs ``HALO_HEAD_FUSED_SOFTCAP``, on by default), a function ``(hidden, targets,
+    """Under ``HALO_HEAD_FUSED_LOSS`` (on by default; ``0`` turns it off; set explicitly it needs ``HALO_HEAD_FUSED_SOFTCAP``, on by default), a function ``(hidden, targets,
     denominator) -> (loss, grad_hidden, predicted)`` scoring one chunk as :func:`_fused_chunk_loss` does, bit for bit
     the chunk's cross-entropy over :func:`softcapped_head_logits`, its autograd gradient and its argmax; it returns
     ``None`` for rows the padded head does not take. ``None`` when the switch is off or the head is not padded."""
-    if not env_flag("HALO_HEAD_FUSED_LOSS"):
+    if not env_flag("HALO_HEAD_FUSED_LOSS", True):
         return None
     if not env_flag("HALO_HEAD_FUSED_SOFTCAP", True):
+        if "HALO_HEAD_FUSED_LOSS" not in os.environ:
+            return None
         raise ValueError("HALO_HEAD_FUSED_LOSS fuses the loss onto HALO_HEAD_FUSED_SOFTCAP's kernels: set it too.")
     if getattr(head.forward, "__func__", None) is not _padded_forward:
         return None
