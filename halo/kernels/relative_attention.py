@@ -438,9 +438,9 @@ def _dkv_tile(
     ``length``. ``HALO_ATTN_DKV_SMALL_TILE`` 1 (the default) halves the card's key tile, to 32 at least and at 4 warps,
     until the kernel has a program per multiprocessor, on rows up to :data:`_DKV_SMALL_TILE_TOKENS` (1k tokens of
     Inkling-2-Mini run 64 programs on a B300's 148 otherwise); 0 keeps the card's tile, and 16 or more fixes the key
-    tile at any length. The results are the same bit for bit: a key's gradient still sums the same query tiles in the
-    same order, the query tiles before a narrower key tile adding exact zeros, and each logit's gradient is written
-    once."""
+    tile at any length; a kernel the card's tile splits (:func:`_dkv_split`) keeps it. The results are the same bit for
+    bit: a key's gradient still sums the same query tiles in the same order, the query tiles before a narrower key tile
+    adding exact zeros, and each logit's gradient is written once."""
     bm, bn, warps, stages = tile
     wanted = env_int("HALO_ATTN_DKV_SMALL_TILE", 1)
     if wanted >= 16:
@@ -635,8 +635,7 @@ class RelativeAttention(torch.autograd.Function):
         delta = torch.empty(batch, length, heads, device=q.device, dtype=torch.float32)
         _delta_kernel[(triton.cdiv(delta.numel(), 64),)](out, d_out, delta, delta.numel(), D=dim, ROWS=64)
 
-        tiles = dict(_tiles(q.device))
-        tiles["dkv"] = _dkv_tile(q.device, tiles["dkv"], length, batch * k.shape[1])
+        tiles = _tiles(q.device)
 
         def config(kernel):
             bm, bn, warps, stages = tiles[kernel]
@@ -662,8 +661,12 @@ class RelativeAttention(torch.autograd.Function):
                 skewed_grad = torch.empty_like(skewed)
             else:
                 skewed_grad = torch.zeros_like(skewed)
+            rows = batch * k.shape[1]
             key_tiles = triton.cdiv(length, tiles["dkv"][1])
-            split = _dkv_split(q.device, key_tiles * batch * k.shape[1], triton.cdiv(length, tiles["dkv"][0]))
+            split = _dkv_split(q.device, key_tiles * rows, triton.cdiv(length, tiles["dkv"][0]))
+            if split == 1:  # a split program's query tiles count from its key tile's start, so only unsplit narrows
+                tiles = {**tiles, "dkv": _dkv_tile(q.device, tiles["dkv"], length, rows)}
+                key_tiles = triton.cdiv(length, tiles["dkv"][1])
             partials = torch.empty(2, split, dk.numel(), device=q.device, dtype=torch.float32) if split > 1 else None
             _dkv_kernel[(key_tiles, batch * k.shape[1], split)](
                 q, k, v, skewed, first, last, valid, d_out, lse, delta, dk if partials is None else partials,
