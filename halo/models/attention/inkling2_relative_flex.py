@@ -229,8 +229,11 @@ def inkling2_relative_flex_attention(
             f"{INKLING2_RELATIVE_FLEX} serves Inkling 2's text attention layers, which pass both a relative bias and "
             f"sinks; this call passes one of them."
         )
-    extent = position_bias.shape[-1]
-    if position_bias.shape != (batch, query.shape[1], length, extent):
+    skewed_extent = getattr(position_bias, "skewed_extent", None)
+    extent = position_bias.shape[-1] if skewed_extent is None else skewed_extent
+    if position_bias.shape[:3] != (batch, query.shape[1], length) or (
+        skewed_extent is None and position_bias.shape[-1] != extent
+    ):
         raise ValueError(
             f"{INKLING2_RELATIVE_FLEX} reads the compact [batch, heads, q_len, rel_extent] relative logits, got "
             f"{tuple(position_bias.shape)}: the relative-logits patch is not active on this layer."
@@ -239,7 +242,13 @@ def inkling2_relative_flex_attention(
         position_ids = torch.arange(length, device=query.device).unsqueeze(0)
     if attention_mask is not None and attention_mask.dim() != 2:
         raise ValueError(f"{INKLING2_RELATIVE_FLEX} takes a 2D padding mask, got shape {tuple(attention_mask.shape)}.")
-    if _fuses_attention(query, key, value, position_bias, sinks):
+    fuses = _fuses_attention(query, key, value, position_bias, sinks)
+    if skewed_extent is not None and not fuses:
+        raise ValueError(
+            f"{INKLING2_RELATIVE_FLEX} got relative logits made in the Triton kernel's skewed layout for a call the "
+            "kernel does not take; unset HALO_ATTN_SKEWED_LOGITS."
+        )
+    if fuses:
         from halo.kernels.relative_attention import RelativeAttention  # noqa: PLC0415 - Triton may be missing
 
         first, last, valid = _row_reach(position_ids, attention_mask, sliding_window, batch, length)
@@ -255,6 +264,7 @@ def inkling2_relative_flex_attention(
             valid,
             scaling,
             getattr(position_bias, "relative_logits_source", None),
+            skewed_extent,
         )
         return out, None
     block_masks = _row_block_masks(position_ids, attention_mask, sliding_window, batch, length)

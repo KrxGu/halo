@@ -40,6 +40,47 @@ def _skew_kernel(src_ptr, dst_ptr, length, heads, n_src, n_dst, ring, src_b, src
         tl.store(dst_ptr + cols, tl.load(src_ptr + at, mask=live & (at < n_src), other=0.0), mask=live)
 
 
+@triton.jit(do_not_specialize=["length"])
+def _logits_kernel(states_ptr, table_ptr, out_ptr, length, heads, ring, R: tl.constexpr, HEADS: tl.constexpr,
+                   COLS: tl.constexpr, PRECISION: tl.constexpr):  # fmt: skip
+    """One program a token: ``out[b, h, i, c] = sum_r states[b, i, h, r] * proj[r, (i - c) % ring]`` (0 where that is
+    past the extent), the logits by distance already in the skewed layout. ``table[r, t]`` is ``proj[r, -t % ring]``
+    twice over, so a token's columns are one run of it from ``ring - i % ring``."""
+    token = tl.program_id(0)
+    batch, i = token // length, token % length
+    hs, rs = tl.arange(0, HEADS), tl.arange(0, R)
+    live = (hs < heads)[:, None]
+    states = tl.load(states_ptr + (token.to(tl.int64) * heads + hs[:, None]) * R + rs[None, :], mask=live, other=0.0)
+    shift = ring - (i & (ring - 1))
+    out_row = out_ptr + (batch * heads + hs[:, None]).to(tl.int64) * length * ring + i.to(tl.int64) * ring
+    for c0 in range(0, ring, COLS):
+        cols = c0 + tl.arange(0, COLS)[None, :]
+        table = tl.load(table_ptr + rs[:, None] * (2 * ring) + cols + shift)
+        logits = tl.dot(states, table, input_precision=PRECISION)
+        tl.store(out_row + cols, logits.to(out_ptr.dtype.element_ty), mask=live)
+
+
+@triton.jit(do_not_specialize=["length"])
+def _logits_grad_kernel(grad_ptr, table_ptr, out_ptr, length, heads, ring, R: tl.constexpr, HEADS: tl.constexpr,
+                        COLS: tl.constexpr, PRECISION: tl.constexpr):  # fmt: skip
+    """The gradient of :func:`_logits_kernel` by its states, ``out[b, i, h, r] = sum_c grad[b, h, i, c] * proj[r,
+    (i - c) % ring]``, from the skewed gradient the key-gradient kernel writes: no unskew copy, no matmul."""
+    token = tl.program_id(0)
+    batch, i = token // length, token % length
+    hs, rs = tl.arange(0, HEADS), tl.arange(0, R)
+    live = (hs < heads)[:, None]
+    shift = ring - (i & (ring - 1))
+    grad_row = grad_ptr + (batch * heads + hs[:, None]).to(tl.int64) * length * ring + i.to(tl.int64) * ring
+    acc = tl.zeros([HEADS, R], tl.float32)
+    for c0 in range(0, ring, COLS):
+        cols = c0 + tl.arange(0, COLS)[None, :]
+        grad = tl.load(grad_row + cols, mask=live, other=0.0)
+        table = tl.load(table_ptr + rs[:, None] * (2 * ring) + cols + shift)
+        acc = tl.dot(grad, tl.trans(table), acc, input_precision=PRECISION)
+    out_at = (token.to(tl.int64) * heads + hs[:, None]) * R + rs[None, :]
+    tl.store(out_ptr + out_at, acc.to(out_ptr.dtype.element_ty), mask=live)
+
+
 @triton.jit
 def _ring_at(bias_bh, rows, kv0, stride_bias_l, BLOCK_N: tl.constexpr):
     """Where a key tile's logits sit in the skewed copy: row ``i``, columns ``kv0 % ring`` on, side by side."""
@@ -346,19 +387,93 @@ def _ring_size(extent: int) -> int:
     return max(128, 1 << (extent - 1).bit_length())
 
 
+def _logits_table(proj: torch.Tensor, extent: int, ring: int, dtype: torch.dtype) -> torch.Tensor:
+    """``[d_rel, 2 * ring]``, ``proj[:, -t % ring]`` for ``t`` in ``[0, ring)`` (0 past ``extent``) twice over."""
+    distance = (-torch.arange(ring, device=proj.device)) % ring
+    table = torch.nn.functional.pad(proj.detach().to(dtype), (0, ring - extent))[:, distance]
+    return torch.cat([table, table], dim=1).contiguous()
+
+
+def _logits_launch(kernel, source, table, out, tokens, length, heads, ring):
+    kernel[(tokens,)](
+        source, table, out, length, heads, ring, R=table.shape[0], HEADS=max(16, triton.next_power_of_2(heads)),
+        COLS=128, PRECISION=_precision(source.dtype), num_warps=4,
+    )  # fmt: skip
+
+
+def skewed_logits_fit(states: torch.Tensor, proj: torch.Tensor) -> bool:
+    """Whether :func:`skewed_relative_logits` takes these: the states and the fixed ``proj`` of one dtype, ``d_rel`` a
+    power of two of at least 16, and the extent within the ring."""
+    d_rel = proj.shape[0]
+    return (
+        not proj.requires_grad
+        and states.dtype == proj.dtype
+        and d_rel >= 16
+        and d_rel & (d_rel - 1) == 0
+        and states.shape[-1] == d_rel
+    )
+
+
+def _skewed_logits(states: torch.Tensor, proj: torch.Tensor, table: torch.Tensor | None = None) -> torch.Tensor:
+    batch, length, heads, _ = states.shape
+    ring = _ring_size(proj.shape[1])
+    if table is None:
+        table = _logits_table(proj, proj.shape[1], ring, states.dtype)
+    out = states.new_empty(batch, heads, length, ring)
+    _logits_launch(_logits_kernel, states.contiguous(), table, out, batch * length, length, heads, ring)
+    return out
+
+
+class _SkewedLogits(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, states, proj):
+        ring = _ring_size(proj.shape[1])
+        table = _logits_table(proj, proj.shape[1], ring, states.dtype)
+        ctx.save_for_backward(table)
+        ctx.states_shape = states.shape
+        return _skewed_logits(states, proj, table)
+
+    @staticmethod
+    def backward(ctx, grad):
+        (table,) = ctx.saved_tensors
+        batch, length, heads, d_rel = ctx.states_shape
+        grad = grad.contiguous()
+        d_states = grad.new_empty(batch, length, heads, d_rel)
+        _logits_launch(_logits_grad_kernel, grad, table, d_states, batch * length, length, heads, grad.shape[-1])
+        return d_states, None
+
+
+def skewed_relative_logits(states: torch.Tensor, proj: torch.Tensor) -> torch.Tensor:
+    """``states`` ``[B, L, H, d_rel]`` times ``proj`` ``[d_rel, extent]``, the compact relative logits, made straight in
+    the skewed layout :class:`RelativeAttention` reads, ``[B, H, L, ring]`` (the logits of row ``i`` by key ``j`` at column
+    ``j % ring``), with its ``skewed_extent`` set. Its gradient comes back skewed, and its backward is one kernel from the
+    skewed gradient to the states' gradient. The states' gradient differs from the matmul's in the order of the
+    ``ring`` terms of each sum. ``proj`` takes no gradient."""
+    out = _SkewedLogits.apply(states, proj)
+    out.skewed_extent = proj.shape[1]
+    return out
+
+
 class RelativeAttention(torch.autograd.Function):
     """``q`` ``[B, H, L, D]``, ``k``/``v`` ``[B, KV, L, D]`` contiguous, ``bias`` ``[B, H, L, E]`` with a contiguous last
     axis, ``sinks`` ``[B, H, L, 1]``, ``first``/``last``/``valid`` int32 ``[B, L]``. Returns the output ``[B, L, H, D]``,
     each softmax taken over its keys and its sink."""
 
     @staticmethod
-    def forward(ctx, q, k, v, bias, sinks, first, last, valid, scale, rebuild=None):
+    def forward(ctx, q, k, v, bias, sinks, first, last, valid, scale, rebuild=None, skewed_extent=None):
         batch, heads, length, dim = q.shape
         bm, bn, warps, stages = _tiles(q.device)["fwd"]
         out = q.new_empty(batch, length, heads, dim)
         lse = torch.empty(batch, heads, length, device=q.device, dtype=torch.float32)
-        extent, ring = bias.shape[-1], _ring_size(bias.shape[-1])
-        skewed = _skew(bias, bias.new_empty(batch, heads, length, ring), extent, ring, ring)
+        if skewed_extent is None:
+            extent, ring = bias.shape[-1], _ring_size(bias.shape[-1])
+            skewed = _skew(bias, bias.new_empty(batch, heads, length, ring), extent, ring, ring)
+        else:  # made skewed by :func:`skewed_relative_logits`
+            if bias.shape[-1] != _ring_size(skewed_extent) or not bias.is_contiguous():
+                raise ValueError(
+                    f"skewed relative logits of extent {skewed_extent} are not [B, H, L, ring]: {bias.shape}"
+                )
+            extent, skewed = skewed_extent, bias
         sinks = sinks.reshape(batch, heads, length).contiguous()
         _forward_kernel[(triton.cdiv(length, bm), batch * heads)](
             q, k, v, skewed, first, valid, sinks, out, lse,
@@ -371,6 +486,7 @@ class RelativeAttention(torch.autograd.Function):
         ctx.rebuilds = rebuild is not None
         ctx.save_for_backward(q, k, v, None if ctx.rebuilds else skewed, sinks, first, last, valid, out, lse, *(rebuild or ()))
         ctx.scale, ctx.bias_layout = scale, (bias.shape, bias.stride(), bias.dtype)
+        ctx.extent, ctx.skewed = extent, skewed_extent is not None
         return out
 
     @staticmethod
@@ -379,11 +495,14 @@ class RelativeAttention(torch.autograd.Function):
         batch, heads, length, dim = q.shape
         if ctx.rebuilds:
             states, proj = rebuild
-            dtype = ctx.bias_layout[2]
-            logits = torch.matmul(states.to(dtype), proj.to(dtype)).transpose(1, 2)
-            extent = logits.shape[-1]
-            ring = _ring_size(extent)
-            skewed = _skew(logits, logits.new_empty(batch, heads, length, ring), extent, ring, ring)
+            if ctx.skewed:
+                skewed = _skewed_logits(states, proj)
+            else:
+                dtype = ctx.bias_layout[2]
+                logits = torch.matmul(states.to(dtype), proj.to(dtype)).transpose(1, 2)
+                extent = logits.shape[-1]
+                ring = _ring_size(extent)
+                skewed = _skew(logits, logits.new_empty(batch, heads, length, ring), extent, ring, ring)
         group = heads // k.shape[1]
         d_out = d_out.contiguous()
         delta = torch.empty(batch, length, heads, device=q.device, dtype=torch.float32)
@@ -397,7 +516,7 @@ class RelativeAttention(torch.autograd.Function):
                     "num_warps": warps, "num_stages": stages}  # fmt: skip
 
         shape, strides, dtype = ctx.bias_layout
-        extent, ring, bias_strides = shape[-1], skewed.shape[-1], skewed.stride()[:3]
+        extent, ring, bias_strides = ctx.extent, skewed.shape[-1], skewed.stride()[:3]
         dq = dk = dv = dbias = dsinks = None
         if ctx.needs_input_grad[0]:
             dq = torch.empty_like(q)
@@ -421,9 +540,11 @@ class RelativeAttention(torch.autograd.Function):
                 _dkv_sum_kernel[(triton.cdiv(dk.numel(), 1024),)](
                     partials, dk, dv, dk.numel(), ctx.scale, SPLIT=split, BLOCK=1024
                 )
-            if wants_bias:
+            if wants_bias and ctx.skewed:
+                dbias = skewed_grad
+            elif wants_bias:
                 dbias = torch.empty_strided(shape, strides, dtype=dtype, device=q.device)
                 _skew(skewed_grad, dbias, ring, extent, ring)
         if ctx.needs_input_grad[4]:  # the sink's share of each row is exp(sink - lse), and its logit carries no value
             dsinks = (-torch.exp(sinks.float() - lse) * delta.transpose(1, 2)).to(sinks.dtype).unsqueeze(-1)
-        return dq, dk, dv, dbias, dsinks, None, None, None, None, None
+        return dq, dk, dv, dbias, dsinks, None, None, None, None, None, None

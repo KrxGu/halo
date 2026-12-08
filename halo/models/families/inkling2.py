@@ -224,6 +224,15 @@ def _relative_distance_forward(upstream):
     return get_relative_distance
 
 
+def _makes_skewed_logits(states: torch.Tensor, proj: torch.Tensor) -> bool:
+    """The relative logits straight in the Triton attention's skewed layout, for a plain (not sharded) fixed ``proj`` and
+    states of its dtype."""
+    from halo.kernels.relative_attention import skewed_logits_fit  # noqa: PLC0415 - Triton may be missing
+
+    plain = type(states.detach()) is torch.Tensor and type(proj.detach()) is torch.Tensor
+    return plain and fused_flag(states, proj) and skewed_logits_fit(states, proj)
+
+
 def _relative_position_bias_forward(upstream):
     """Under ``inkling2_relative_flex``, the ``[batch, heads, q_len, rel_extent]`` logits in place of the dense
     ``[batch, heads, q_len, kv_len]`` bias the eager path adds."""
@@ -238,8 +247,13 @@ def _relative_position_bias_forward(upstream):
             return upstream(self, hidden_states, relative_distance, position_ids)
         relative_states = self.linear(hidden_states).view(*hidden_states.shape[:-1], self.num_heads, -1)
         relative_states = self.norm(relative_states, position_ids)
-        # relative_states: [batch, q_len, num_heads, d_rel] -> [batch, num_heads, q_len, rel_extent]
-        logits = (relative_states @ self.proj).transpose(1, 2)
+        if getattr(self, "emits_skewed_logits", False) and _makes_skewed_logits(relative_states, self.proj):
+            from halo.kernels.relative_attention import skewed_relative_logits  # noqa: PLC0415 - Triton may be missing
+
+            logits = skewed_relative_logits(relative_states, self.proj)
+        else:
+            # relative_states: [batch, q_len, num_heads, d_rel] -> [batch, num_heads, q_len, rel_extent]
+            logits = (relative_states @ self.proj).transpose(1, 2)
         # What the logits are the product of, for a kernel that rebuilds them in backward instead of keeping them: a
         # layer left unchecked holds its set from forward to backward, where a checkpoint recompute uses it at once.
         keeps = torch.is_grad_enabled() and (sizing_kept_sets[0] or not in_backward_pass())
@@ -258,8 +272,16 @@ def _decoder_layer_forward(upstream):
     @functools.wraps(upstream)
     def forward(self, *args, **kwargs):
         attention = self.self_attn
-        attention.relative_position_bias.emits_compact_logits = (
-            attention.config._attn_implementation == INKLING2_RELATIVE_FLEX
+        compact = attention.config._attn_implementation == INKLING2_RELATIVE_FLEX
+        attention.relative_position_bias.emits_compact_logits = compact
+        # The Triton attention takes a head width that is a power of two from 16 to 256 and whole groups of KV heads.
+        head_dim = attention.head_dim
+        attention.relative_position_bias.emits_skewed_logits = (
+            compact
+            and env_flag("HALO_ATTN_SKEWED_LOGITS", False)
+            and 16 <= head_dim <= 256
+            and head_dim & (head_dim - 1) == 0
+            and attention.num_heads % attention.num_key_value_heads == 0
         )
         positions = kwargs.get("position_ids") if kwargs.get("cache") is None else None
         convolutions = (
