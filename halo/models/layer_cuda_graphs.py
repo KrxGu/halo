@@ -3,7 +3,14 @@ tensor shapes, dtypes and grad flags, other leaves' values). A backward graph re
 a signature's graph runs with grad only inside a checkpoint's recompute, or without grad; any other call runs eagerly.
 With full graphs on, a layer left unchecked instead takes one graph pair per call of a step (a looped layer's passes
 each get their own, so no replay overwrites what an earlier pass's backward still reads), keeping its forward's
-saved set in that pair's pool."""
+saved set in that pair's pool.
+
+A graph's backward hands back its static gradient buffers, and autograd adopts a step's first gradient of a parameter as
+its ``.grad`` without a copy, so a later backward replay of the same graph would overwrite ``.grad`` before adding to it
+(``HALO_GRAPH_GRAD_COPY``, on by default, guards both paths). On the checkpointed path one signature's graph replays
+several times in one backward (a looped layer's passes), so a per-parameter hook copies the first gradient. On the
+full-graph path each call has its own graph, which replays once per backward, so only a later micro-batch can overwrite:
+the layer's first call of each forward pass copies a ``.grad`` still present, and no hook runs on that path."""
 
 from __future__ import annotations
 
@@ -52,6 +59,10 @@ def layer_cuda_graphs_enabled() -> bool:
     return env_flag("HALO_LAYER_CUDA_GRAPHS") or auto_graphs[0]
 
 
+def grad_copy_enabled() -> bool:
+    return env_flag("HALO_GRAPH_GRAD_COPY", default=True)
+
+
 def full_layer_graphs_requested() -> bool:
     return env_flag("HALO_FULL_LAYER_GRAPHS")
 
@@ -71,6 +82,8 @@ def release_layer_cuda_graphs(layers) -> None:
     """Drop the layers' graphs and their private memory pools."""
     for layer in layers:
         if hasattr(layer, "_cuda_graphs"):
+            for handle in layer._cuda_graphs.grad_hooks:
+                handle.remove()
             layer._cuda_graphs = LayerCudaGraphs(layer)
     gc.collect()
     torch.cuda.empty_cache()
@@ -190,6 +203,8 @@ class LayerCudaGraphs:
         self._call = 0
         self._counts_expert_load: bool | None = None
         self._full_capture_failed = False
+        self._params: list[nn.Parameter] | None = None
+        self.grad_hooks: list = []
 
     def run(self, forward: Callable, args: tuple, kwargs: dict):
         leaves, spec = tree_flatten((args, kwargs))
@@ -198,6 +213,8 @@ class LayerCudaGraphs:
             return forward(self.layer, *args, **kwargs)
         if self._is_full_call(signature):
             call = self._next_call()
+            if call == 1:
+                self._detach_adopted_gradients()
             graphed = None
             if call <= MAX_FULL_CALLS_PER_LAYER:
                 graphed = self._graphed_for((call, signature.key), forward, signature, per_call=True)
@@ -209,7 +226,38 @@ class LayerCudaGraphs:
         graphed = self._graphed_for(signature.key, forward, signature)
         if graphed is None:
             return forward(self.layer, *args, **kwargs)
+        if not self.grad_hooks and grad_copy_enabled():
+            self._hook_first_gradients()
         return self._replay(graphed, signature)
+
+    def _trainable_params(self) -> list[nn.Parameter]:
+        if self._params is None:
+            self._params = [param for param in self.layer.parameters() if param.requires_grad]
+        return self._params
+
+    def _hook_first_gradients(self) -> None:
+        """Hook each trainable parameter so a gradient reaching an empty ``.grad`` is a copy, not the graph's static
+        buffer, which the signature's next backward replay (a looped layer's next pass, the next micro-batch) would
+        overwrite before adding to it. A ``.grad`` already present is added to in place, so the hook leaves it alone."""
+        self.grad_hooks = [
+            param.register_hook(functools.partial(_copy_if_first, weakref.ref(param)))
+            for param in self._trainable_params()
+        ]
+
+    def _detach_adopted_gradients(self) -> None:
+        """Before a forward pass of the full-graph path: drop the checkpointed path's hooks (each costs a Python call per
+        parameter per backward) and copy any ``.grad`` still present, which may be a per-call graph's static buffer
+        adopted by an earlier micro-batch's backward that this pass's replay would overwrite. After ``zero_grad`` every
+        ``.grad`` is ``None`` and nothing is copied."""
+        if self.grad_hooks:
+            for handle in self.grad_hooks:
+                handle.remove()
+            self.grad_hooks = []
+        if not grad_copy_enabled():
+            return
+        for param in self._trainable_params():
+            if param.grad is not None:
+                param.grad = param.grad.clone()
 
     def _graphed_for(
         self, key: tuple, forward: Callable, signature: _Signature, per_call: bool = False
@@ -291,7 +339,6 @@ class LayerCudaGraphs:
                 exc_info=True,
             )
             return None
-        _copy_first_gradients(self.layer)
         return graphed
 
     @staticmethod
@@ -312,18 +359,6 @@ class LayerCudaGraphs:
         if isinstance(output, tuple):
             return tuple(t.clone() for t in output)
         return output.clone()
-
-
-def _copy_first_gradients(layer: nn.Module) -> None:
-    """Hook each of ``layer``'s trainable parameters, once, so a gradient reaching an empty ``.grad`` is a copy. A graph's
-    backward hands back its static gradient buffers, and autograd adopts the first gradient of a step as ``.grad``
-    without copying it, so the graph's next backward replay (a looped layer's passes sharing a signature, the next
-    micro-batch) would overwrite ``.grad`` before adding to it. A ``.grad`` already present is added to in place, so the
-    hook leaves it alone, and it costs one copy per parameter per step."""
-    for param in layer.parameters():
-        if param.requires_grad and not getattr(param, "_cuda_graph_grad_hook", False):
-            param.register_hook(functools.partial(_copy_if_first, weakref.ref(param)))
-            param._cuda_graph_grad_hook = True
 
 
 def _copy_if_first(param_ref: weakref.ref, grad: torch.Tensor) -> torch.Tensor:

@@ -253,43 +253,132 @@ class _StaticBufferCapture:
         return lambda *tensors: _Graphed.apply(*tensors, *params)
 
 
-@pytest.mark.parametrize("accumulate", [1, 2])
-def test_checkpointed_graph_replays_sum_parameter_gradients(monkeypatch, accumulate):
-    """One signature's backward replaying more than once before the optimizer (a looped layer's passes, micro-batches)
-    sums its parameter gradients instead of letting a replay overwrite the gradient adopted from the static buffer."""
-    monkeypatch.setenv("HALO_LAYER_CUDA_GRAPHS", "1")
+def _static_buffer_graphs(monkeypatch):
     monkeypatch.setattr(torch.cuda, "make_graphed_callables", _StaticBufferCapture())
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(layer_cuda_graphs._Signature, "has_cuda_tensor", property(lambda self: True))
+    monkeypatch.setattr(layer_cuda_graphs, "_backward_epoch", [0])
 
-    def steps(model):
+
+def _accumulating_steps(model, accumulate, passes=3, checkpointed=True, steps=3):
+    """``steps`` optimizer steps of ``accumulate`` micro-batches through ``passes`` calls of the layer; per step the last
+    output, the last input's gradient and the parameter gradients."""
+    if checkpointed:
         model.layer.gradient_checkpointing = True
         model.layer._gradient_checkpointing_func = functools.partial(checkpoint, use_reentrant=True)
-        results = []
-        for step in range(3):
-            model.zero_grad()
-            for micro in range(accumulate):
-                generator = torch.Generator().manual_seed(step * 10 + micro)
-                hidden = torch.randn(2, 4, generator=generator, requires_grad=True)
-                out = hidden
-                for _ in range(3):
-                    out = model.layer(out, scale=0.5)
-                (out * torch.linspace(-1, 1, 4)).sum().backward()
-            results.append((out.detach().clone(), hidden.grad.clone(), [p.grad.clone() for p in model.parameters()]))
-        return results
+    results = []
+    for step in range(steps):
+        model.zero_grad()
+        for micro in range(accumulate):
+            generator = torch.Generator().manual_seed(step * 10 + micro)
+            hidden = torch.randn(2, 4, generator=generator, requires_grad=True)
+            out = hidden
+            for _ in range(passes):
+                out = model.layer(out, scale=0.5)
+            (out * torch.linspace(-1, 1, 4)).sum().backward()
+        results.append((out.detach().clone(), hidden.grad.clone(), [p.grad.clone() for p in model.parameters()]))
+    return results
 
-    torch.manual_seed(0)
-    eager, graphed = _Model(), _Model()
-    graphed.load_state_dict(eager.state_dict())
-    expected = steps(eager)
-    install_layer_cuda_graphs(graphed)
-    actual = steps(graphed)
-    assert layer_cuda_graphs.count_layer_graphs([graphed.layer]) == (1, 0)
+
+def _assert_same_steps(actual, expected):
     for (out, hidden_grad, grads), (want_out, want_hidden_grad, want_grads) in zip(actual, expected, strict=True):
         assert torch.equal(out, want_out)
         assert torch.equal(hidden_grad, want_hidden_grad)
         for grad, want in zip(grads, want_grads, strict=True):
             torch.testing.assert_close(grad, want, rtol=1e-6, atol=1e-6)
+
+
+def _twin_models():
+    torch.manual_seed(0)
+    eager, graphed = _Model(), _Model()
+    graphed.load_state_dict(eager.state_dict())
+    return eager, graphed
+
+
+def _hooked(model) -> list[bool]:
+    return [bool(p._backward_hooks) for p in model.parameters()]
+
+
+@pytest.mark.parametrize("accumulate", [1, 2])
+def test_checkpointed_graph_replays_sum_parameter_gradients(monkeypatch, accumulate):
+    """One signature's backward replaying more than once before the optimizer (a looped layer's passes, micro-batches)
+    sums its parameter gradients instead of letting a replay overwrite the gradient adopted from the static buffer."""
+    monkeypatch.setenv("HALO_LAYER_CUDA_GRAPHS", "1")
+    _static_buffer_graphs(monkeypatch)
+    eager, graphed = _twin_models()
+    expected = _accumulating_steps(eager, accumulate)
+    install_layer_cuda_graphs(graphed)
+    actual = _accumulating_steps(graphed, accumulate)
+    assert layer_cuda_graphs.count_layer_graphs([graphed.layer]) == (1, 0)
+    assert _hooked(graphed) == [True, True]
+    _assert_same_steps(actual, expected)
+
+
+@pytest.mark.parametrize("passes", [1, 3])
+@pytest.mark.parametrize("accumulate", [1, 2])
+def test_full_graph_path_sums_parameter_gradients_without_hooks(monkeypatch, accumulate, passes):
+    """Per-call graphs hand back static buffers too, and a later micro-batch replays the same call's graph (with one pass
+    the step's only graph, whose buffer the first micro-batch's ``.grad`` adopted). The path stays exact with no
+    per-parameter hook: the layer's first call of a forward pass copies a ``.grad`` still present."""
+    _static_buffer_graphs(monkeypatch)
+    monkeypatch.setattr(layer_cuda_graphs, "full_graphs", [True])
+    eager, graphed = _twin_models()
+    expected = _accumulating_steps(eager, accumulate, passes, checkpointed=False)
+    install_layer_cuda_graphs(graphed)
+    actual = _accumulating_steps(graphed, accumulate, passes, checkpointed=False)
+    assert layer_cuda_graphs.count_layer_graphs([graphed.layer]) == (passes, 0)
+    assert graphed.layer._cuda_graphs.grad_hooks == []
+    assert _hooked(graphed) == [False, False]
+    _assert_same_steps(actual, expected)
+
+
+def test_full_graph_path_drops_the_checkpointed_paths_hooks(monkeypatch):
+    """A layer graphed on the checkpointed path and later left unchecked (a re-plan) loses its hooks at its next
+    full-graph forward, and its gradients stay exact."""
+    monkeypatch.setenv("HALO_LAYER_CUDA_GRAPHS", "1")
+    _static_buffer_graphs(monkeypatch)
+    eager, graphed = _twin_models()
+    install_layer_cuda_graphs(graphed)
+    _accumulating_steps(eager, 2)
+    _accumulating_steps(graphed, 2)
+    assert _hooked(graphed) == [True, True]
+    monkeypatch.setattr(layer_cuda_graphs, "full_graphs", [True])
+    for model in (eager, graphed):
+        model.layer.gradient_checkpointing = False
+    expected = _accumulating_steps(eager, 2, checkpointed=False)
+    actual = _accumulating_steps(graphed, 2, checkpointed=False)
+    assert graphed.layer._cuda_graphs.grad_hooks == []
+    assert _hooked(graphed) == [False, False]
+    _assert_same_steps(actual, expected)
+
+
+def test_release_drops_the_hooks(monkeypatch):
+    monkeypatch.setenv("HALO_LAYER_CUDA_GRAPHS", "1")
+    _static_buffer_graphs(monkeypatch)
+    monkeypatch.setattr(torch.cuda, "empty_cache", lambda: None)
+    _, graphed = _twin_models()
+    install_layer_cuda_graphs(graphed)
+    _accumulating_steps(graphed, 1)
+    assert _hooked(graphed) == [True, True]
+    layer_cuda_graphs.release_layer_cuda_graphs([graphed.layer])
+    assert _hooked(graphed) == [False, False]
+
+
+@pytest.mark.parametrize("full", [False, True])
+def test_grad_copy_switch_off_installs_no_hook_and_copies_nothing(monkeypatch, full):
+    """``HALO_GRAPH_GRAD_COPY=0`` (an A/B timing switch) removes both mechanisms: no hook, and on the full-graph path the
+    adopted static buffer is overwritten again, which is the bug the default guards against."""
+    monkeypatch.setenv("HALO_GRAPH_GRAD_COPY", "0")
+    monkeypatch.setenv("HALO_LAYER_CUDA_GRAPHS", "1")
+    _static_buffer_graphs(monkeypatch)
+    monkeypatch.setattr(layer_cuda_graphs, "full_graphs", [full])
+    eager, graphed = _twin_models()
+    passes = 1 if full else 3
+    expected = _accumulating_steps(eager, 2, passes, checkpointed=not full)
+    install_layer_cuda_graphs(graphed)
+    actual = _accumulating_steps(graphed, 2, passes, checkpointed=not full)
+    assert _hooked(graphed) == [False, False]
+    assert not torch.equal(actual[-1][2][0], expected[-1][2][0])
 
 
 if __name__ == "__main__":
