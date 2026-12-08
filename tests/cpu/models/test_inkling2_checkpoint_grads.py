@@ -78,6 +78,24 @@ def test_a_non_reentrant_checkpoint_is_left_alone(monkeypatch):
     assert not calls and x.grad is not None
 
 
+def _round_to_nearest_bf16() -> None:
+    """This Triton interpreter truncates an fp32 value cast to bf16 where the compiled kernels round to nearest even, as
+    torch's own bf16 add does; the interpreter's casts take torch's rounding so the in-kernel sum meets autograd's."""
+    import numpy as np  # noqa: PLC0415 - interpreter only
+    import triton.language as tl  # noqa: PLC0415 - interpreter only
+    from triton.runtime.interpreter import InterpreterBuilder, TensorHandle  # noqa: PLC0415 - interpreter only
+
+    cast = InterpreterBuilder.cast_impl
+
+    def rounded(self, src, dst_type):
+        if src.dtype.scalar == tl.float32 and dst_type.scalar == tl.bfloat16:
+            data = torch.from_numpy(np.ascontiguousarray(src.data)).to(torch.bfloat16).view(torch.int16).numpy()
+            return TensorHandle(data.view(np.uint16), tl.bfloat16)
+        return cast(self, src, dst_type)
+
+    InterpreterBuilder.cast_impl = rounded
+
+
 def model_findings(unchecked: tuple[int, ...]) -> list[str]:
     """In the interpreter: a tiny bf16 Inkling-2-Mini under Halo's scoped reentrant checkpointing, each switch and both
     on against both off: loss and every parameter gradient ``torch.equal``; with the read switch on, some recomputed
@@ -93,6 +111,7 @@ def model_findings(unchecked: tuple[int, ...]) -> list[str]:
     apply_inkling2_patches()
     apply_inkling2_block_chunks()
     _bool_masks()
+    _round_to_nearest_bf16()
     pairs = []
     pair_init = read_module.BlockGradPair.__init__
 
