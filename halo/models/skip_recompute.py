@@ -1,7 +1,7 @@
 """Leave decoder layers unchecked where measured free memory holds their saved activations, a looped layer's on every
 pass, so their forward is not run again in backward (``HALO_SKIP_RECOMPUTE``, or ``HALO_STEP_SPEEDUPS``, on by default
 for one CUDA process). A step larger than any measured runs fully checkpointed first; one that runs out of memory
-unchecked is redone checkpointed, policy off. With ``HALO_FULL_LAYER_GRAPHS``, the graphed trial leaves those layers
+unchecked is redone checkpointed, policy off. Under the automatic choice (``HALO_FULL_LAYER_GRAPHS=0`` opts out), the graphed trial leaves those layers
 unchecked and replays them as per-call graphs, so no layer's forward runs twice or launches kernel by kernel."""
 
 from __future__ import annotations
@@ -36,6 +36,8 @@ BUDGET_FRACTION = 0.8
 
 # A graphed step may be at most this factor slower than the best skip step and still be kept: it needs less CPU.
 GRAPH_SLACK = 1.1
+# Per-call graphs need no redo and less CPU, so they must not lose to the eager skip steps at all.
+FULL_GRAPH_SLACK = 1.0
 
 
 def step_speedups_auto() -> bool:
@@ -121,9 +123,10 @@ class SkipRecompute:
                 mode = "skip"
             elif len(plan["graphs"]) < 3 and self._graphs_fit(tokens):
                 mode = "graphs"
-                plan["full"] = full_layer_graphs_requested() and bool(self.unchecked)
+                plan["full"] = env_flag("HALO_FULL_LAYER_GRAPHS", True) and bool(self.unchecked)
             else:
-                won = plan["graphs"] and min(plan["graphs"][-2:]) <= GRAPH_SLACK * min(plan["skip"])
+                slack = FULL_GRAPH_SLACK if plan.get("full") else GRAPH_SLACK
+                won = plan["graphs"] and min(plan["graphs"][-2:]) <= slack * min(plan["skip"])
                 mode = plan["pick"] = "graphs" if won else "skip"
         graphed = mode == "graphs"
         if graphed:

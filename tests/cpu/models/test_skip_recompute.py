@@ -131,14 +131,17 @@ def _auto_trials(policy, tokens, steps):
     return seen
 
 
-@pytest.mark.parametrize("requested", [False, True])
-def test_the_graphed_trial_graphs_the_unchecked_layers_only_when_full_graphs_are_requested(monkeypatch, requested):
+@pytest.mark.parametrize(("value", "requested"), [(None, True), ("1", True), ("0", False)])
+def test_the_graphed_trial_graphs_the_unchecked_layers_unless_full_graphs_are_turned_off(
+    monkeypatch, value, requested
+):
     _cuda(monkeypatch)
     monkeypatch.setattr(skip_recompute, "full_graphs", [False])
     monkeypatch.setattr(skip_recompute, "auto_graphs", [False])
     monkeypatch.setattr(skip_recompute, "release_layer_cuda_graphs", lambda layers: None)
-    if requested:
-        monkeypatch.setenv("HALO_FULL_LAYER_GRAPHS", "1")
+    monkeypatch.delenv("HALO_FULL_LAYER_GRAPHS", raising=False)
+    if value is not None:
+        monkeypatch.setenv("HALO_FULL_LAYER_GRAPHS", value)
     policy = _policy({0: 1, 1: 1})
     policy.unchecked, policy.free, policy.measured_tokens = {1}, 10, 4096
     seen = _auto_trials(policy, 4096, 5)
@@ -146,6 +149,25 @@ def test_the_graphed_trial_graphs_the_unchecked_layers_only_when_full_graphs_are
     assert [graphs for _, graphs, _ in seen[2:]] == [True, True, True]
     assert [full for full, _, _ in seen[2:]] == [requested] * 3
     assert [unchecked for _, _, unchecked in seen[2:]] == [{1} if requested else set()] * 3
+
+
+def test_full_graphs_must_not_lose_to_the_skip_steps_but_plain_graphs_get_slack(monkeypatch):
+    _cuda(monkeypatch)
+    monkeypatch.setattr(skip_recompute, "full_graphs", [False])
+    monkeypatch.setattr(skip_recompute, "auto_graphs", [False])
+    monkeypatch.setattr(skip_recompute, "release_layer_cuda_graphs", lambda layers: None)
+    for value, expected in (("1", "skip"), ("0", "graphs")):
+        monkeypatch.setenv("HALO_FULL_LAYER_GRAPHS", value)
+        policy = _policy({0: 1, 1: 1})
+        policy.unchecked, policy.free, policy.measured_tokens = {1}, 10, 4096
+        policy.plans[4096] = {"skip": [1.0, 1.0], "graphs": [1.05] * 3, "pick": None, "full": value == "1"}
+        _auto_trials(policy, 4096, 1)
+        assert policy.plans[4096]["pick"] == expected
+
+
+def test_an_explicit_skip_run_leaves_full_graphs_off_unless_asked(monkeypatch):
+    monkeypatch.delenv("HALO_FULL_LAYER_GRAPHS", raising=False)
+    assert not skip_recompute.full_layer_graphs_requested()
 
 
 def test_full_graphs_need_an_unchecked_layer(monkeypatch):
