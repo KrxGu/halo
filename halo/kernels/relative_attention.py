@@ -10,7 +10,7 @@ import torch
 import triton
 import triton.language as tl
 
-from halo.env import env_int
+from halo.env import env_flag, env_int
 
 _LOG2E = tl.constexpr(1.4426950408889634)
 _LN2 = tl.constexpr(0.6931471805599453)
@@ -61,10 +61,11 @@ def _logits_kernel(states_ptr, table_ptr, out_ptr, length, heads, ring, R: tl.co
 
 
 @triton.jit(do_not_specialize=["length"])
-def _logits_grad_kernel(grad_ptr, table_ptr, out_ptr, length, heads, ring, R: tl.constexpr, HEADS: tl.constexpr,
-                        COLS: tl.constexpr, PRECISION: tl.constexpr):  # fmt: skip
+def _logits_grad_kernel(grad_ptr, table_ptr, out_ptr, length, heads, ring, extent, R: tl.constexpr,
+                        HEADS: tl.constexpr, COLS: tl.constexpr, PRECISION: tl.constexpr):  # fmt: skip
     """The gradient of :func:`_logits_kernel` by its states, ``out[b, i, h, r] = sum_c grad[b, h, i, c] * proj[r,
-    (i - c) % ring]``, from the skewed gradient the key-gradient kernel writes: no unskew copy, no matmul."""
+    (i - c) % ring]``, from the skewed gradient the key-gradient kernel writes: no unskew copy, no matmul. Columns at a
+    distance past ``extent`` (where ``proj`` is 0) are read as 0, so the gradient need not hold anything there."""
     token = tl.program_id(0)
     batch, i = token // length, token % length
     hs, rs = tl.arange(0, HEADS), tl.arange(0, R)
@@ -74,7 +75,8 @@ def _logits_grad_kernel(grad_ptr, table_ptr, out_ptr, length, heads, ring, R: tl
     acc = tl.zeros([HEADS, R], tl.float32)
     for c0 in range(0, ring, COLS):
         cols = c0 + tl.arange(0, COLS)[None, :]
-        grad = tl.load(grad_row + cols, mask=live, other=0.0)
+        near = ((i - cols) & (ring - 1)) < extent
+        grad = tl.load(grad_row + cols, mask=live & near, other=0.0)
         table = tl.load(table_ptr + rs[:, None] * (2 * ring) + cols + shift)
         acc = tl.dot(grad, tl.trans(table), acc, input_precision=PRECISION)
     out_at = (token.to(tl.int64) * heads + hs[:, None]) * R + rs[None, :]
@@ -238,7 +240,7 @@ def _dq_kernel(
 def _dkv_tiles(lo, hi, dk, dv, k, v, kv_idx, kv0, q_ptr, do_ptr, lse_ptr, delta_ptr, q_row, heads, first_ptr, valid_ptr,
                bias_bh, dbias_bh, stride_bias_l, length, extent, qk_scale,
                BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr, PRECISION: tl.constexpr,
-               DBIAS: tl.constexpr, MASKED: tl.constexpr, SPLIT: tl.constexpr):  # fmt: skip
+               DBIAS: tl.constexpr, MASKED: tl.constexpr, SPLIT: tl.constexpr, ZEROS: tl.constexpr):  # fmt: skip
     dims = tl.arange(0, D)
     first = lo
     if SPLIT > 1:  # this program takes every SPLIT-th query tile
@@ -261,11 +263,32 @@ def _dkv_tiles(lo, hi, dk, dv, k, v, kv_idx, kv0, q_ptr, do_ptr, lse_ptr, delta_
         dk += tl.dot(tl.trans(ds).to(q.dtype), q, input_precision=PRECISION)
         if DBIAS and q0 - kv0 - BLOCK_N + 1 < extent:
             at = _ring_at(dbias_bh, rows, kv0, stride_bias_l, BLOCK_N)
-            if MASKED or q0 + BLOCK_M - 1 - kv0 >= extent:
+            if MASKED and ZEROS:  # a query that cannot reach a key within the extent gets the 0 a filled copy has
+                distance = rows[:, None] - kv_idx[None, :]
+                near = (distance >= 0) & (distance < extent) & row_ok[:, None]
+                tl.store(at, tl.where(bias_mask, ds, 0.0).to(dbias_bh.dtype.element_ty), mask=near)
+            elif MASKED or q0 + BLOCK_M - 1 - kv0 >= extent:
                 tl.store(at, ds.to(dbias_bh.dtype.element_ty), mask=bias_mask)
             else:
                 tl.store(at, ds.to(dbias_bh.dtype.element_ty))
     return dk, dv
+
+
+@triton.jit
+def _dbias_zero_tiles(lo, hi, kv0, dbias_bh, stride_bias_l, length, extent, BLOCK_M: tl.constexpr,
+                      BLOCK_N: tl.constexpr, SPLIT: tl.constexpr):  # fmt: skip
+    """Zeros where the key tile at ``kv0`` (negative for the keys before the row) sits within ``extent`` of the queries
+    ``[lo, hi)``, none of which reaches it."""
+    kv_idx = kv0 + tl.arange(0, BLOCK_N)
+    first = lo
+    if SPLIT > 1:
+        first = lo + tl.program_id(2) * BLOCK_M
+    for q0 in range(first, hi, BLOCK_M * SPLIT):
+        rows = q0 + tl.arange(0, BLOCK_M)
+        distance = rows[:, None] - kv_idx[None, :]
+        near = (distance >= 0) & (distance < extent) & (rows < hi)[:, None]
+        at = _ring_at(dbias_bh, rows, kv0, stride_bias_l, BLOCK_N)
+        tl.store(at, tl.zeros([BLOCK_M, BLOCK_N], dbias_bh.dtype.element_ty), mask=near)
 
 
 @triton.jit(do_not_specialize=_NO_SPECIALIZE)
@@ -273,7 +296,7 @@ def _dkv_kernel(
     q_ptr, k_ptr, v_ptr, bias_ptr, first_ptr, last_ptr, valid_ptr, do_ptr, lse_ptr, delta_ptr, dk_ptr, dv_ptr, dbias_ptr,
     length, extent, scale, heads, group, stride_bias_b, stride_bias_h, stride_bias_l,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr, PRECISION: tl.constexpr, DBIAS: tl.constexpr,
-    SPLIT: tl.constexpr,
+    SPLIT: tl.constexpr, ZEROS: tl.constexpr,
 ):  # fmt: skip
     pid_n, bkv = tl.program_id(0), tl.program_id(1)
     kv_heads = heads // group
@@ -303,9 +326,19 @@ def _dkv_kernel(
                 delta_ptr + batch.to(tl.int64) * length * heads + head, q_row, heads, first_ptr + batch * length,
                 valid_ptr + batch * length, bias_bh, dbias_bh, stride_bias_l, length, extent,
                 scale * _LOG2E)  # fmt: skip
-        dk, dv = _dkv_tiles(start, a, dk, dv, *args, BLOCK_M, BLOCK_N, D, PRECISION, DBIAS, True, SPLIT)
-        dk, dv = _dkv_tiles(a, clean_end, dk, dv, *args, BLOCK_M, BLOCK_N, D, PRECISION, DBIAS, False, SPLIT)
-        dk, dv = _dkv_tiles(b, stop, dk, dv, *args, BLOCK_M, BLOCK_N, D, PRECISION, DBIAS, True, SPLIT)
+        dk, dv = _dkv_tiles(start, a, dk, dv, *args, BLOCK_M, BLOCK_N, D, PRECISION, DBIAS, True, SPLIT, ZEROS)
+        dk, dv = _dkv_tiles(a, clean_end, dk, dv, *args, BLOCK_M, BLOCK_N, D, PRECISION, DBIAS, False, SPLIT, ZEROS)
+        dk, dv = _dkv_tiles(b, stop, dk, dv, *args, BLOCK_M, BLOCK_N, D, PRECISION, DBIAS, True, SPLIT, ZEROS)
+        if DBIAS and ZEROS:
+            # The gradient of the logits is left unfilled: the queries past the last tile above (later documents, or
+            # past the window) and the keys before the row get their zeros here, within the extent.
+            reach_end = tl.minimum(kv0 + BLOCK_N - 1 + extent, length)
+            _dbias_zero_tiles((stop + BLOCK_M - 1) // BLOCK_M * BLOCK_M, reach_end, kv0, dbias_bh, stride_bias_l,
+                              length, extent, BLOCK_M, BLOCK_N, SPLIT)  # fmt: skip
+            for m in range(pid_n + 1, (extent + BLOCK_N - 1) // BLOCK_N + 1, tl.num_programs(0)):
+                kv0_before = -m * BLOCK_N
+                _dbias_zero_tiles(0, tl.minimum(kv0_before + BLOCK_N - 1 + extent, length), kv0_before, dbias_bh,
+                                  stride_bias_l, length, extent, BLOCK_M, BLOCK_N, SPLIT)  # fmt: skip
     if SPLIT == 1:
         tl.store(dk_ptr + kv_at, (dk * scale).to(dk_ptr.dtype.element_ty), mask=kv_ok[:, None])
         tl.store(dv_ptr + kv_at, dv.to(dv_ptr.dtype.element_ty), mask=kv_ok[:, None])
@@ -421,10 +454,10 @@ def _build_logits_table(proj: torch.Tensor, extent: int, ring: int, dtype: torch
     return torch.cat([table, table], dim=1).contiguous()
 
 
-def _logits_launch(kernel, source, table, out, tokens, length, heads, ring):
+def _logits_launch(kernel, source, table, out, tokens, length, heads, ring, *extent):
     kernel[(tokens,)](
-        source, table, out, length, heads, ring, R=table.shape[0], HEADS=max(16, triton.next_power_of_2(heads)),
-        COLS=128, PRECISION=_precision(source.dtype), num_warps=4,
+        source, table, out, length, heads, ring, *extent, R=table.shape[0],
+        HEADS=max(16, triton.next_power_of_2(heads)), COLS=128, PRECISION=_precision(source.dtype), num_warps=4,
     )  # fmt: skip
 
 
@@ -476,7 +509,7 @@ class _SkewedLogits(torch.autograd.Function):
         ring = _ring_size(proj.shape[1])
         table = _logits_table(proj, proj.shape[1], ring, states.dtype)
         ctx.save_for_backward(table)
-        ctx.states_shape = states.shape
+        ctx.states_shape, ctx.extent = states.shape, proj.shape[1]
         return _skewed_logits(states, proj, table)
 
     @staticmethod
@@ -485,7 +518,8 @@ class _SkewedLogits(torch.autograd.Function):
         batch, length, heads, d_rel = ctx.states_shape
         grad = grad.contiguous()
         d_states = grad.new_empty(batch, length, heads, d_rel)
-        _logits_launch(_logits_grad_kernel, grad, table, d_states, batch * length, length, heads, grad.shape[-1])
+        _logits_launch(_logits_grad_kernel, grad, table, d_states, batch * length, length, heads, grad.shape[-1],
+                       ctx.extent)  # fmt: skip
         return d_states, None
 
 
@@ -574,7 +608,13 @@ class RelativeAttention(torch.autograd.Function):
         if any(ctx.needs_input_grad[1:4]):
             dk, dv = torch.empty_like(k), torch.empty_like(v)
             wants_bias = ctx.needs_input_grad[3]
-            skewed_grad = torch.zeros_like(skewed) if wants_bias else skewed
+            zeros = wants_bias and env_flag("HALO_ATTN_NO_DKV_ZERO", True)
+            if not wants_bias:
+                skewed_grad = skewed
+            elif zeros:  # the key-gradient kernel writes every entry within the extent, the zeros included
+                skewed_grad = torch.empty_like(skewed)
+            else:
+                skewed_grad = torch.zeros_like(skewed)
             key_tiles = triton.cdiv(length, tiles["dkv"][1])
             split = _dkv_split(q.device, key_tiles * batch * k.shape[1], triton.cdiv(length, tiles["dkv"][0]))
             partials = torch.empty(2, split, dk.numel(), device=q.device, dtype=torch.float32) if split > 1 else None
@@ -582,6 +622,7 @@ class RelativeAttention(torch.autograd.Function):
                 q, k, v, skewed, first, last, valid, d_out, lse, delta, dk if partials is None else partials,
                 dv if partials is None else partials, skewed_grad,
                 length, extent, ctx.scale, heads, group, *bias_strides, **config("dkv"), DBIAS=wants_bias, SPLIT=split,
+                ZEROS=zeros,
             )  # fmt: skip
             if partials is not None:
                 _dkv_sum_kernel[(triton.cdiv(dk.numel(), 1024),)](

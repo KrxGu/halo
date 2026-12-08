@@ -1,0 +1,165 @@
+"""Inkling-2-Mini's four decoder-layer forwards with their residual sums in one pass each (``HALO_LEAN_RESIDUAL``, on
+by default): the inner-layer sum reads the block residual and the attention branch at the run dtype instead of
+writing fp32 copies of both, and the layer's output is rounded as it is summed. The sums stay fp32 and every output and
+gradient equals upstream's bit for bit; anywhere the fused kernels do not run, the upstream expressions do."""
+
+from __future__ import annotations
+
+import torch
+import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
+
+from halo.env import env_flag
+from halo.kernels.fused_flag import fused_flag
+
+
+def uses_lean_residual() -> bool:
+    return env_flag("HALO_LEAN_RESIDUAL", True)
+
+
+def _sum(a: torch.Tensor, b: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+    """``(a.float() + b.float()).to(dtype)``."""
+    if fused_flag(a, b):
+        from halo.kernels.inkling2_residual_sum import residual_sum  # noqa: PLC0415 - Triton may be missing
+
+        return residual_sum(a, b, dtype)
+    return (a.float() + b.float()).to(dtype)
+
+
+def _layer_tail(self, block_residual, block_states, hidden_states, dtype, mlp_message, conv_kwargs):
+    """Upstream's forward from the post-attention convolution on."""
+    hidden_states = self.post_attention_convolution(hidden_states, **conv_kwargs)
+    if self.is_block_boundary:
+        residual = hidden_states = hidden_states.float()
+        block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
+    else:
+        residual = hidden_states = _sum(block_residual, hidden_states, torch.float32)
+    hidden_states = self.mlp_input(block_states, hidden_states)[0]
+    if mlp_message is not None:
+        hidden_states = self.mlp_message_gate(hidden_states, mlp_message)
+    hidden_states = self.mlp(self.post_attention_layernorm(hidden_states).to(dtype))
+    hidden_states = self.post_mlp_convolution(hidden_states, **conv_kwargs)
+    return _sum(residual, hidden_states, dtype)
+
+
+def _sliding_forward(
+    self, hidden_states, block_states, attention_mask=None, relative_distance=None, conv_mask=None, cache=None, **kwargs
+):
+    dtype = hidden_states.dtype
+    block_residual = hidden_states
+    if self.attention_input is not None:
+        hidden_states = self.attention_input(block_states, hidden_states)[0]
+    hidden_states, _ = self.self_attn(
+        hidden_states=self.input_layernorm(hidden_states).to(dtype),
+        attention_mask=attention_mask,
+        relative_distance=relative_distance,
+        conv_mask=conv_mask,
+        cache=cache,
+        **kwargs,
+    )
+    conv_kwargs = {"cache": cache, "conv_mask": conv_mask, **kwargs}
+    return _layer_tail(self, block_residual, block_states, hidden_states, dtype, None, conv_kwargs)
+
+
+def _full_forward(
+    self, hidden_states, block_states, attention_mask=None, relative_distance=None, conv_mask=None, cache=None, **kwargs
+):
+    dtype = hidden_states.dtype
+    block_residual = hidden_states
+    if self.attention_input is None:
+        query_hidden_states = key_hidden_states = value_hidden_states = hidden_states
+    else:
+        query_hidden_states, key_hidden_states, value_hidden_states = self.attention_input(block_states, hidden_states)
+    hidden_states, _ = self.self_attn(
+        hidden_states=self.q_input_layernorm(query_hidden_states).to(dtype),
+        key_hidden_states=self.k_input_layernorm(key_hidden_states).to(dtype),
+        value_hidden_states=self.v_input_layernorm(value_hidden_states).to(dtype),
+        attention_mask=attention_mask,
+        relative_distance=relative_distance,
+        conv_mask=conv_mask,
+        cache=cache,
+        **kwargs,
+    )
+    conv_kwargs = {"cache": cache, "conv_mask": conv_mask, **kwargs}
+    return _layer_tail(self, block_residual, block_states, hidden_states, dtype, None, conv_kwargs)
+
+
+def _sliding_loop_forward(
+    self,
+    hidden_states,
+    block_states,
+    messages=None,
+    attention_mask=None,
+    relative_distance=None,
+    conv_mask=None,
+    cache=None,
+    cache_offset=0,
+    **kwargs,
+):
+    dtype = hidden_states.dtype
+    block_residual = hidden_states
+    hidden_states = self.attention_input(block_states, hidden_states)[0]
+    mlp_message = None
+    if messages is None:
+        query_hidden_states = key_hidden_states = value_hidden_states = self.input_layernorm(hidden_states)
+    else:
+        query_message, key_message, value_message, mlp_message = messages.unbind(-2)
+        query_hidden_states = self.input_layernorm(self.q_message_gate(hidden_states, query_message))
+        key_hidden_states = self.input_layernorm(self.k_message_gate(hidden_states, key_message))
+        value_hidden_states = self.input_layernorm(self.v_message_gate(hidden_states, value_message))
+    hidden_states, _ = self.self_attn(
+        hidden_states=query_hidden_states.to(dtype),
+        key_hidden_states=key_hidden_states.to(dtype),
+        value_hidden_states=value_hidden_states.to(dtype),
+        attention_mask=attention_mask,
+        relative_distance=relative_distance,
+        conv_mask=conv_mask,
+        cache=cache,
+        cache_offset=cache_offset,
+        **kwargs,
+    )
+    conv_kwargs = {"cache": cache, "conv_mask": conv_mask, "cache_offset": cache_offset, **kwargs}
+    return _layer_tail(self, block_residual, block_states, hidden_states, dtype, mlp_message, conv_kwargs)
+
+
+def _full_loop_forward(
+    self,
+    hidden_states,
+    block_states,
+    messages=None,
+    attention_mask=None,
+    relative_distance=None,
+    conv_mask=None,
+    cache=None,
+    cache_offset=0,
+    **kwargs,
+):
+    dtype = hidden_states.dtype
+    block_residual = hidden_states
+    query_hidden_states, key_hidden_states, value_hidden_states = self.attention_input(block_states, hidden_states)
+    mlp_message = None
+    if messages is not None:
+        query_message, key_message, value_message, mlp_message = messages.unbind(-2)
+        query_hidden_states = self.q_message_gate(query_hidden_states, query_message)
+        key_hidden_states = self.k_message_gate(key_hidden_states, key_message)
+        value_hidden_states = self.v_message_gate(value_hidden_states, value_message)
+    hidden_states, _ = self.self_attn(
+        hidden_states=self.q_input_layernorm(query_hidden_states).to(dtype),
+        key_hidden_states=self.k_input_layernorm(key_hidden_states).to(dtype),
+        value_hidden_states=self.v_input_layernorm(value_hidden_states).to(dtype),
+        attention_mask=attention_mask,
+        relative_distance=relative_distance,
+        conv_mask=conv_mask,
+        cache=cache,
+        cache_offset=cache_offset,
+        **kwargs,
+    )
+    conv_kwargs = {"cache": cache, "conv_mask": conv_mask, "cache_offset": cache_offset, **kwargs}
+    return _layer_tail(self, block_residual, block_states, hidden_states, dtype, mlp_message, conv_kwargs)
+
+
+LEAN_FORWARDS = {
+    inkling2_loop_modeling.Inkling2LoopSlidingDecoderLayer: _sliding_forward,
+    inkling2_loop_modeling.Inkling2LoopFullDecoderLayer: _full_forward,
+    inkling2_loop_modeling.Inkling2LoopSlidingLoopDecoderLayer: _sliding_loop_forward,
+    inkling2_loop_modeling.Inkling2LoopFullLoopDecoderLayer: _full_loop_forward,
+}

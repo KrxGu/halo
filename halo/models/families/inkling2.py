@@ -5,6 +5,7 @@ stop at the start of each packed document, and the block and message attention r
 from __future__ import annotations
 
 import functools
+import inspect
 import math
 
 import torch
@@ -18,6 +19,7 @@ from halo.kernels.fused_flag import fused_flag, uses_lean_copies
 from halo.kernels.unweighted_rms_norm import unweighted_rms_norm
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.families.inkling2_block_chunks import apply_inkling2_block_chunks, block_chunks_enabled
+from halo.models.families.inkling2_lean_residual import LEAN_FORWARDS, uses_lean_residual
 from halo.models.gradient_checkpointing import in_backward_pass, patch_layer_forward, sizing_kept_sets
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.segment_markers import positions_restart
@@ -268,10 +270,11 @@ def _relative_position_bias_forward(upstream):
     return forward
 
 
-def _decoder_layer_forward(upstream):
+def _decoder_layer_forward(upstream, lean=None):
     """Sets what the layer's patched modules read for this call: whether the relative logits stay compact, and on each
     short convolution the ``position_ids`` of a full-sequence forward (None under a KV cache). Set per layer call, so
-    a gradient-checkpoint recompute, which calls the layer again, sets it too, as does each pass of a looped layer."""
+    a gradient-checkpoint recompute, which calls the layer again, sets it too, as does each pass of a looped layer.
+    ``lean``, upstream's forward with its residual sums fused, runs in its place under ``HALO_LEAN_RESIDUAL``."""
 
     @takes_legacy_cache_names
     @functools.wraps(upstream)
@@ -297,7 +300,7 @@ def _decoder_layer_forward(upstream):
         for convolution in convolutions:
             convolution.document_positions = positions
         try:
-            return upstream(self, *args, **kwargs)
+            return (lean if lean is not None and uses_lean_residual() else upstream)(self, *args, **kwargs)
         finally:
             for convolution in convolutions:
                 convolution.document_positions = None
@@ -505,7 +508,10 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     )
     for name in decoder_layers:
         layer = cls(name)
-        patch_layer_forward(layer, _decoder_layer_forward(layer.forward))
+        lean = LEAN_FORWARDS.get(layer)
+        if lean is not None:
+            verify_upstream_parameters(layer.forward, tuple(inspect.signature(lean).parameters), lean.__name__)
+        patch_layer_forward(layer, _decoder_layer_forward(layer.forward, lean))
 
 
 def apply_inkling2_patches() -> None:
