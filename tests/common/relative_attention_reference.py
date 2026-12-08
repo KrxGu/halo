@@ -146,6 +146,35 @@ def interpreted_split_findings() -> list[str]:
     return findings
 
 
+def interpreted_unfilled_findings() -> list[str]:
+    """The key-gradient kernel writing the logits' gradient into an unfilled buffer (``HALO_ATTN_NO_DKV_ZERO``, every
+    fresh buffer here full of NaN) against a zero-filled one: the outputs and every gradient bit for bit, on packed,
+    windowed and left-padded rows, a window shorter than the extent, an extent past the row, split and unsplit, and the
+    logits plain or made skewed."""
+    findings, empty_like = [], torch.empty_like
+    cases = (*_CASES, (2, 4, 2, 45, 16, 40, 20, (17, 28), 5), (1, 2, 2, 40, 16, 128, 9, (25, 15), 0))
+    for tiles in _TILES[1:]:
+        relative_attention.DEFAULT_TILES = tiles
+        for case in cases:
+            for split in ("1", "2"):
+                os.environ["HALO_ATTN_DKV_SPLIT"] = split
+                for skewed in (None, "kept"):
+                    os.environ["HALO_ATTN_NO_DKV_ZERO"] = "0"
+                    filled, _ = _attention_case(case, skewed)
+                    os.environ["HALO_ATTN_NO_DKV_ZERO"] = "1"
+                    torch.empty_like = lambda *args, **kwargs: empty_like(*args, **kwargs).fill_(float("nan"))
+                    try:
+                        unfilled, _ = _attention_case(case, skewed)
+                    finally:
+                        torch.empty_like = empty_like
+                    for name, a, b in zip(_GRADIENTS, unfilled, filled, strict=True):
+                        if not torch.equal(a, b):
+                            findings.append(f"{name} differs unfilled at {case}, {tiles}, split {split}, {skewed}")
+    os.environ.pop("HALO_ATTN_DKV_SPLIT", None)
+    os.environ.pop("HALO_ATTN_NO_DKV_ZERO", None)
+    return findings
+
+
 KERNEL_MODULES = (
     "relative_attention",
     "softcapped_swiglu",
