@@ -1,7 +1,8 @@
 """Leave decoder layers unchecked where measured free memory holds their saved activations, a looped layer's on every
 pass, so their forward is not run again in backward (``HALO_SKIP_RECOMPUTE``, or ``HALO_STEP_SPEEDUPS``, on by default
 for one CUDA process). A step larger than any measured runs fully checkpointed first; one that runs out of memory
-unchecked is redone checkpointed, policy off."""
+unchecked is redone checkpointed, policy off. With ``HALO_FULL_LAYER_GRAPHS``, the graphed trial leaves those layers
+unchecked and replays them as per-call graphs, so no layer's forward runs twice or launches kernel by kernel."""
 
 from __future__ import annotations
 
@@ -18,7 +19,13 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 from halo.env import env_flag, env_str, parse_flag
 from halo.models.gradient_checkpointing import in_backward_pass, sizing_kept_sets
 from halo.models.gradient_checkpointing_plan import plan_layers
-from halo.models.layer_cuda_graphs import auto_graphs, release_layer_cuda_graphs
+from halo.models.layer_cuda_graphs import (
+    auto_graphs,
+    count_layer_graphs,
+    full_graphs,
+    full_layer_graphs_requested,
+    release_layer_cuda_graphs,
+)
 from halo.runtime.ranks import get_global_world_size
 
 logger = logging.getLogger(__name__)
@@ -66,6 +73,7 @@ class SkipRecompute:
         if self.disabled or not skip_recompute_enabled() or not torch.cuda.is_available():
             if self._wrapped:
                 self._set(set())
+            full_graphs[0] = full_layer_graphs_requested()
             return step()
         self._wrap()
         if tokens > self.measured_tokens:
@@ -88,7 +96,8 @@ class SkipRecompute:
         return self._auto(step, tokens, zero_grad) if step_speedups_auto() else self._skip_step(step, zero_grad)
 
     def _skip_step(self, step: Callable, zero_grad: Callable):
-        self._graphs(False)
+        # Under the automatic choice a skip step is the eager arm; an explicit switch asks for graphs on what it unchecks.
+        self._graphs(False, full=full_layer_graphs_requested() and not step_speedups_auto())
         self._set(self.unchecked)
         try:
             return step()
@@ -112,13 +121,15 @@ class SkipRecompute:
                 mode = "skip"
             elif len(plan["graphs"]) < 3 and self._graphs_fit(tokens):
                 mode = "graphs"
+                plan["full"] = full_layer_graphs_requested() and bool(self.unchecked)
             else:
                 won = plan["graphs"] and min(plan["graphs"][-2:]) <= GRAPH_SLACK * min(plan["skip"])
                 mode = plan["pick"] = "graphs" if won else "skip"
         graphed = mode == "graphs"
         if graphed:
-            self._graphs(True)
-            self._set(set())
+            full = plan.get("full", False)
+            self._graphs(True, full=full)
+            self._set(self.unchecked if full else set())
         go = step if graphed else functools.partial(self._skip_step, step, zero_grad)
         if plan["pick"]:
             return go()
@@ -142,10 +153,21 @@ class SkipRecompute:
         """A graphed step's pools hold about the layers' saved sets (scaled to this size) on top of the peak."""
         return sum(self.saved.values()) * tokens <= self.free * self.measured_tokens
 
-    def _graphs(self, on: bool) -> None:
-        if auto_graphs[0] and not on:
+    def _pick_message(self, tokens: int, plan: dict) -> str:
+        graphed, eager = count_layer_graphs(self.layers)
+        return (
+            f"Step speedups at {tokens} tokens: {plan['pick']}"
+            f"{' (per-call graphs on the unchecked layers)' if plan['pick'] == 'graphs' and plan.get('full') else ''}; "
+            f"skip {plan['skip']} s, graphs {plan['graphs']} s; {graphed} graphs captured, {eager} signatures eager"
+        )
+
+    def _graphs(self, on: bool, full: bool = False) -> None:
+        """Layer graphs on or off for the next step; ``full`` also graphs the unchecked layers per call. A change of
+        either frees every pool, as the old ones would sit unused beside the new."""
+        if (auto_graphs[0] and not on) or full_graphs[0] != full:
             release_layer_cuda_graphs(self.layers)
         auto_graphs[0] = on and step_speedups_auto()
+        full_graphs[0] = full
 
     def _decide(self, peak: int, total: int) -> None:
         budget = self.free = int(total * BUDGET_FRACTION) - peak

@@ -48,7 +48,12 @@ from halo.models.introspection.config_access import (
 )
 from halo.models.introspection.context_window import bounded_row_length
 from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
-from halo.models.layer_cuda_graphs import install_layer_cuda_graphs, layer_cuda_graphs_enabled
+from halo.models.layer_cuda_graphs import (
+    full_graphs,
+    full_layer_graphs_requested,
+    install_layer_cuda_graphs,
+    layer_cuda_graphs_enabled,
+)
 from halo.models.moe.config_fields import resolve_active_router_aux_loss_coef
 from halo.models.moe.router_logits import mark_router_logits_forced_off
 from halo.models.skip_recompute import SkipRecompute, step_speedups_auto
@@ -446,8 +451,10 @@ class DistributedTrainerMixin(
         if self.args.gradient_accumulation_steps == 1 and not self._pp_runner:
             self._skip_recompute = SkipRecompute(self._top_level_model())
         skipping = self._skip_recompute is not None and not self._skip_recompute.disabled
-        if layer_cuda_graphs_enabled() or (step_speedups_auto() and skipping):
+        if layer_cuda_graphs_enabled() or full_layer_graphs_requested() or (step_speedups_auto() and skipping):
             install_layer_cuda_graphs(self._top_level_model())
+        if self._skip_recompute is None:  # nothing decides per step, so a request holds for every step
+            full_graphs[0] = full_layer_graphs_requested()
 
         self._verify_save_disk_space()
         # Setup varies per rank (TP materialization, EP patching), so ranks re-align before the first step.

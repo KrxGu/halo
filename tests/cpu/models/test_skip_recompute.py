@@ -112,5 +112,69 @@ def test_a_graph_trial_that_runs_out_of_memory_is_redone_without_graphs(monkeypa
     assert not skip_recompute.auto_graphs[0] and not policy.disabled
 
 
+def _auto_trials(policy, tokens, steps):
+    """What each of ``steps`` automatic-choice steps ran under: (full graphs flag, graph flag, layers left unchecked)."""
+    seen = []
+
+    def step():
+        seen.append(
+            (
+                skip_recompute.full_graphs[0],
+                skip_recompute.auto_graphs[0],
+                {i for i, layer in enumerate(policy.layers) if not layer.gradient_checkpointing},
+            )
+        )
+        return "loss"
+
+    for _ in range(steps):
+        policy._auto(step, tokens, lambda: None)
+    return seen
+
+
+@pytest.mark.parametrize("requested", [False, True])
+def test_the_graphed_trial_graphs_the_unchecked_layers_only_when_full_graphs_are_requested(monkeypatch, requested):
+    _cuda(monkeypatch)
+    monkeypatch.setattr(skip_recompute, "full_graphs", [False])
+    monkeypatch.setattr(skip_recompute, "auto_graphs", [False])
+    monkeypatch.setattr(skip_recompute, "release_layer_cuda_graphs", lambda layers: None)
+    if requested:
+        monkeypatch.setenv("HALO_FULL_LAYER_GRAPHS", "1")
+    policy = _policy({0: 1, 1: 1})
+    policy.unchecked, policy.free, policy.measured_tokens = {1}, 10, 4096
+    seen = _auto_trials(policy, 4096, 5)
+    assert [full for full, _, _ in seen[:2]] == [False, False]  # two skip trials, eager
+    assert [graphs for _, graphs, _ in seen[2:]] == [True, True, True]
+    assert [full for full, _, _ in seen[2:]] == [requested] * 3
+    assert [unchecked for _, _, unchecked in seen[2:]] == [{1} if requested else set()] * 3
+
+
+def test_full_graphs_need_an_unchecked_layer(monkeypatch):
+    _cuda(monkeypatch)
+    monkeypatch.setattr(skip_recompute, "full_graphs", [False])
+    monkeypatch.setattr(skip_recompute, "auto_graphs", [False])
+    monkeypatch.setattr(skip_recompute, "release_layer_cuda_graphs", lambda layers: None)
+    monkeypatch.setenv("HALO_FULL_LAYER_GRAPHS", "1")
+    policy = _policy({0: 1})
+    policy.unchecked, policy.free, policy.measured_tokens = set(), 10, 4096
+    assert [full for full, _, _ in _auto_trials(policy, 4096, 5)] == [False] * 5
+
+
+def test_a_change_between_plain_and_full_graphs_frees_the_pools(monkeypatch):
+    _cuda(monkeypatch)
+    monkeypatch.setattr(skip_recompute, "full_graphs", [False])
+    monkeypatch.setattr(skip_recompute, "auto_graphs", [False])
+    released = []
+    monkeypatch.setattr(skip_recompute, "release_layer_cuda_graphs", lambda layers: released.append(1))
+    policy = _policy({})
+    policy._graphs(True)
+    policy._graphs(True)
+    assert not released
+    policy._graphs(True, full=True)
+    policy._graphs(True, full=True)
+    assert len(released) == 1
+    policy._graphs(False)
+    assert len(released) == 2 and not skip_recompute.full_graphs[0] and not skip_recompute.auto_graphs[0]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
