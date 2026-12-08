@@ -5,7 +5,8 @@ interpreter (``TRITON_INTERPRET=1``, which the CPU tests set), a dtype the kerne
 or a width the kernel's block cannot hold (``power_of_two`` widths must be one, and no wider than ``max_width``).
 
 ``HALO_INKLING2_LEAN_COPIES`` (off by default) is the switch of the kernels' strided reads and the producer layouts that
-spare the copies in front of them; :func:`uses_lean_copies` reads it."""
+spare the copies in front of them; :func:`uses_lean_copies` reads it. ``HALO_INKLING2_LEAN_VALUE_NORM`` (off) is the
+same for the value norm alone, read by :func:`uses_lean_value_norm`."""
 
 import importlib.util
 import os
@@ -33,3 +34,7 @@ def fused_flag(*tensors: torch.Tensor, power_of_two: tuple[int, ...] = (), max_w
 
 def uses_lean_copies() -> bool:
     return env_flag("HALO_INKLING2_LEAN_COPIES")
+
+
+def uses_lean_value_norm() -> bool:
+    return env_flag("HALO_INKLING2_LEAN_VALUE_NORM")

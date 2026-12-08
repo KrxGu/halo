@@ -41,7 +41,7 @@ def _run(switch: str, call, inputs, module=None):
     if module is not None:
         module.zero_grad(set_to_none=True)
     out = call(*inputs)
-    weights = torch.linspace(-1, 1, out.numel()).reshape(out.shape)
+    weights = torch.linspace(-1, 1, out.numel(), device=out.device).reshape(out.shape)
     (out.float() * weights).sum().backward()
     parameters = [] if module is None else list(module.parameters())
     return out.detach(), [t.grad for t in (*inputs, *parameters)]
@@ -97,13 +97,13 @@ def gate_findings(dtype_name: str) -> list[str]:
 
 
 def _run_clip(switch: str, call, inputs, module):
-    os.environ[SWITCH] = switch
+    os.environ[SWITCH] = os.environ["HALO_INKLING2_LEAN_VALUE_NORM"] = switch
     os.environ[FUSED] = "1"
     inputs = [t.detach().clone().requires_grad_() for t in inputs]
     module.zero_grad(set_to_none=True)
     out = call(*inputs)
     heads_first = out.transpose(1, 2)  # as attention takes it; its gradient reaches the clip transposed, so strided
-    weights = torch.linspace(-1, 1, out.numel()).reshape(heads_first.shape)
+    weights = torch.linspace(-1, 1, out.numel(), device=out.device).reshape(heads_first.shape)
     (heads_first.float() * weights).sum().backward()
     return out.detach(), [t.grad for t in (*inputs, *module.parameters())], heads_first.is_contiguous()
 

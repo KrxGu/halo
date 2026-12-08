@@ -11,7 +11,7 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-from halo.kernels.fused_flag import uses_lean_copies
+from halo.kernels.fused_flag import uses_lean_value_norm
 
 # One program holds a whole row, so a row wider than this runs the torch form.
 _MAX_ROW = 16384
@@ -28,9 +28,9 @@ def _warps(hidden: int) -> int:
 
 def _addressed(t: torch.Tensor) -> tuple[torch.Tensor, tuple[int, int, int, int]]:
     """``(t, (heads, length, batch, token, head strides))``: where row ``(batch, token, head)`` of ``t`` starts. Under the
-    lean-copies switch a 4-D ``[B, L, H, D]`` with unit last stride is read in place (a transposed ``[B, H, L, D]``
+    lean-value-norm switch a 4-D ``[B, L, H, D]`` with unit last stride is read in place (a transposed ``[B, H, L, D]``
     needs no copy); anything else is made contiguous, one head of rows ``D`` apart."""
-    if not (uses_lean_copies() and t.dim() == 4 and t.stride(-1) == 1):
+    if not (uses_lean_value_norm() and t.dim() == 4 and t.stride(-1) == 1):
         t = t.contiguous()
     if t.dim() == 4:
         return t, (t.shape[2], t.shape[1], *t.stride()[:3])
@@ -93,7 +93,7 @@ class _UnweightedRMSNorm(torch.autograd.Function):
         x, x_at = _addressed(x)
         hidden = x.shape[-1]
         if x.is_cuda and hidden <= _MAX_ROW:
-            if uses_lean_copies() and x.dim() == 4:
+            if uses_lean_value_norm() and x.dim() == 4:
                 # Heads first in memory: the caller's transpose to [B, H, L, D] is then contiguous.
                 out = torch.empty(x.shape[0], x.shape[2], x.shape[1], hidden, device=x.device, dtype=out_dtype)
                 out = out.transpose(1, 2)
