@@ -20,6 +20,7 @@ from halo.kernels.unweighted_rms_norm import unweighted_rms_norm
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.families.inkling2_block_chunks import apply_inkling2_block_chunks, block_chunks_enabled
 from halo.models.families.inkling2_lean_residual import LEAN_FORWARDS, uses_lean_residual
+from halo.models.families.inkling2_message_stacks import apply_inkling2_message_stacks, stacks_in_checkpoint_enabled
 from halo.models.gradient_checkpointing import in_backward_pass, patch_layer_forward, sizing_kept_sets
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.segment_markers import positions_restart
@@ -542,3 +543,5 @@ def apply_inkling2_patches() -> None:
         setattr(getattr(inkling2_loop_modeling, f"Inkling2Loop{name}"), FP32_INTERLAYER_RESIDUAL_ATTR, True)
     if block_chunks_enabled():
         apply_inkling2_block_chunks()
+    if stacks_in_checkpoint_enabled():
+        apply_inkling2_message_stacks()
