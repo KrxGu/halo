@@ -15,7 +15,10 @@ from torch.nn.attention.flex_attention import AuxRequest, BlockMask, create_bloc
 from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, eager_mask, flash_attention_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
+from halo.env import env_flag
 from halo.kernels.fused_flag import fused_flag
+from halo.models.gradient_checkpointing import active_recompute_scope
+from halo.models.layer_graph_switches import full_graphs, layer_cuda_graphs_enabled
 
 logger = logging.getLogger(__name__)
 
@@ -127,6 +130,27 @@ def _fuses_attention(query, key, value, position_bias, sinks) -> bool:
         and key.shape[-1] == dim
         and query.shape[1] % key.shape[1] == 0
     )
+
+
+def keeps_attention() -> bool:
+    """``HALO_KEEP_ATTN`` (off by default): a checkpointed layer keeps its attention output and softmax normalizer from
+    its first forward, ``[B, L, H, D]`` and fp32 ``[B, H, L]``, until its recompute, which then skips the attention
+    forward kernel. Off under layer CUDA graphs, whose replays run no Python to fill or read the slot."""
+    if not env_flag("HALO_KEEP_ATTN"):
+        return False
+    capturing = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+    return not (layer_cuda_graphs_enabled() or full_graphs[0] or capturing)
+
+
+def _kept_attention_slot(module: torch.nn.Module) -> dict | None:
+    """This call's slot in the active checkpoint's scope, under :func:`keeps_attention`, for a training forward (a
+    ``no_grad`` reference forward through a checkpointed layer has no recompute to serve)."""
+    if not keeps_attention():
+        return None
+    scope = active_recompute_scope()
+    if scope is None or not scope.grad_enabled:
+        return None
+    return scope.slot(module, "kept_attention")
 
 
 def _row_reach(
@@ -265,6 +289,7 @@ def inkling2_relative_flex_attention(
             scaling,
             getattr(position_bias, "relative_logits_source", None),
             skewed_extent,
+            _kept_attention_slot(module),
         )
         return out, None
     block_masks = _row_block_masks(position_ids, attention_mask, sliding_window, batch, length)

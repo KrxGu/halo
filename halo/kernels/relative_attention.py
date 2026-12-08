@@ -534,21 +534,33 @@ def skewed_relative_logits(states: torch.Tensor, proj: torch.Tensor) -> torch.Te
     return out
 
 
+# The key of a layer's kept attention output and normalizer in its checkpoint slot.
+_KEPT = "relative_attention"
+
+
 class RelativeAttention(torch.autograd.Function):
     """``q`` ``[B, H, L, D]``, ``k``/``v`` ``[B, KV, L, D]`` contiguous, ``bias`` ``[B, H, L, E]`` with a contiguous last
     axis, ``sinks`` ``[B, H, L, 1]``, ``first``/``last``/``valid`` int32 ``[B, L]``. Returns the output ``[B, L, H, D]``,
     each softmax taken over its keys and its sink. A ``bias`` from :func:`skewed_relative_logits` arrives with its
-    ``skewed_extent`` and is read as it is, and its gradient returns skewed."""
+    ``skewed_extent`` and is read as it is, and its gradient returns skewed.
+
+    ``keep``, a checkpoint scope's slot dict (``HALO_KEEP_ATTN``), carries the output and normalizer from a layer's
+    first forward to its recompute: the first call stores them, the recompute takes them instead of running the forward
+    kernel again. The kernel is deterministic, so the backward reads the same bits either way. An output changed in
+    place since (its version moved) is not taken; the kernel runs again."""
 
     @staticmethod
-    def forward(ctx, q, k, v, bias, sinks, first, last, valid, scale, rebuild=None, skewed_extent=None):
+    def forward(ctx, q, k, v, bias, sinks, first, last, valid, scale, rebuild=None, skewed_extent=None, keep=None):
         batch, heads, length, dim = q.shape
-        bm, bn, warps, stages = _tiles(q.device)["fwd"]
-        out = q.new_empty(batch, length, heads, dim)
-        lse = torch.empty(batch, heads, length, device=q.device, dtype=torch.float32)
+        kept = None if keep is None else keep.pop(_KEPT, None)
+        if kept is not None and (kept[0]._version != kept[2] or kept[0].shape != (batch, length, heads, dim)):
+            kept = None
         if skewed_extent is None:
             extent, ring = bias.shape[-1], _ring_size(bias.shape[-1])
-            skewed = _skew(bias, bias.new_empty(batch, heads, length, ring), extent, ring, ring)
+            # A kept output with logits rebuilt in backward reads no skewed copy now.
+            skewed = None if kept is not None and rebuild is not None else (
+                _skew(bias, bias.new_empty(batch, heads, length, ring), extent, ring, ring)
+            )
         else:  # made skewed by :func:`skewed_relative_logits`
             if bias.shape[-1] != _ring_size(skewed_extent) or not bias.is_contiguous():
                 raise ValueError(
@@ -556,12 +568,20 @@ class RelativeAttention(torch.autograd.Function):
                 )
             extent, skewed = skewed_extent, bias
         sinks = sinks.reshape(batch, heads, length).contiguous()
-        _forward_kernel[(triton.cdiv(length, bm), batch * heads)](
-            q, k, v, skewed, first, valid, sinks, out, lse,
-            length, extent, scale, heads, heads // k.shape[1], *skewed.stride()[:3],
-            BLOCK_M=bm, BLOCK_N=bn, D=dim, PRECISION=_precision(q.dtype), num_warps=warps,
-            num_stages=stages,
-        )  # fmt: skip
+        if kept is not None:
+            out, lse = kept[0].detach(), kept[1]
+        else:
+            bm, bn, warps, stages = _tiles(q.device)["fwd"]
+            out = q.new_empty(batch, length, heads, dim)
+            lse = torch.empty(batch, heads, length, device=q.device, dtype=torch.float32)
+            _forward_kernel[(triton.cdiv(length, bm), batch * heads)](
+                q, k, v, skewed, first, valid, sinks, out, lse,
+                length, extent, scale, heads, heads // k.shape[1], *skewed.stride()[:3],
+                BLOCK_M=bm, BLOCK_N=bn, D=dim, PRECISION=_precision(q.dtype), num_warps=warps,
+                num_stages=stages,
+            )  # fmt: skip
+            if keep is not None:
+                keep[_KEPT] = (out, lse, out._version)
         # The skewed copy stands for the logits, ``[B, H, L, ring]``: 48 KB a token at 24 heads. ``rebuild`` is the
         # ``(states, proj)`` whose product the logits are, 0.8 KB a token, so backward skews them again.
         ctx.rebuilds = rebuild is not None
@@ -635,4 +655,4 @@ class RelativeAttention(torch.autograd.Function):
                 _skew(skewed_grad, dbias, ring, extent, ring)
         if ctx.needs_input_grad[4]:  # the sink's share of each row is exp(sink - lse), and its logit carries no value
             dsinks = (-torch.exp(sinks.float() - lse) * delta.transpose(1, 2)).to(sinks.dtype).unsqueeze(-1)
-        return dq, dk, dv, dbias, dsinks, None, None, None, None, None, None
+        return dq, dk, dv, dbias, dsinks, None, None, None, None, None, None, None

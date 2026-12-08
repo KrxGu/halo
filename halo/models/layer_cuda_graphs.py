@@ -25,8 +25,9 @@ import torch.nn as nn
 from torch.utils._pytree import TreeSpec, tree_flatten, tree_map_only, tree_unflatten
 from transformers.modeling_layers import GradientCheckpointingLayer
 
-from halo.env import env_flag
 from halo.models.gradient_checkpointing import declares_non_reentrant, in_backward_pass, patch_layer_forward
+from halo.env import env_flag
+from halo.models.layer_graph_switches import auto_graphs, full_graphs, layer_cuda_graphs_enabled  # noqa: F401 (re-exported)
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.runtime.ranks import get_global_world_size
 
@@ -46,25 +47,12 @@ _original_forwards: dict[type, Callable] = {}
 _warned_non_reentrant: list[bool] = []
 
 
-# Set per step by SkipRecompute under HALO_STEP_SPEEDUPS=auto, which decides where graphs pay off.
-auto_graphs = [False]
-# Whether layers left unchecked take per-call graphs. Set by SkipRecompute for a graphed trial or by the trainer under
-# ``HALO_FULL_LAYER_GRAPHS``.
-full_graphs = [False]
 # Backward passes begun so far; a layer's call counter restarts when it changes, i.e. at the first forward after one.
 _backward_epoch = [0]
 
 
-def layer_cuda_graphs_enabled() -> bool:
-    return env_flag("HALO_LAYER_CUDA_GRAPHS") or auto_graphs[0]
-
-
 def grad_copy_enabled() -> bool:
     return env_flag("HALO_GRAPH_GRAD_COPY", default=True)
-
-
-def full_layer_graphs_requested() -> bool:
-    return env_flag("HALO_FULL_LAYER_GRAPHS")
 
 
 def count_layer_graphs(layers) -> tuple[int, int]:

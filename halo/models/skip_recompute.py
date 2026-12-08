@@ -26,13 +26,8 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 from halo.env import env_flag, env_float, env_str, parse_flag
 from halo.models.gradient_checkpointing import in_backward_pass, sizing_kept_sets
 from halo.models.gradient_checkpointing_plan import plan_layers
-from halo.models.layer_cuda_graphs import (
-    auto_graphs,
-    count_layer_graphs,
-    full_graphs,
-    full_layer_graphs_requested,
-    release_layer_cuda_graphs,
-)
+from halo.models.layer_cuda_graphs import count_layer_graphs, release_layer_cuda_graphs
+from halo.models.layer_graph_switches import auto_graphs, full_graphs, full_layer_graphs_requested
 from halo.runtime.ranks import get_global_world_size
 
 logger = logging.getLogger(__name__)

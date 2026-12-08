@@ -48,12 +48,8 @@ from halo.models.introspection.config_access import (
 )
 from halo.models.introspection.context_window import bounded_row_length
 from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
-from halo.models.layer_cuda_graphs import (
-    full_graphs,
-    full_layer_graphs_requested,
-    install_layer_cuda_graphs,
-    layer_cuda_graphs_enabled,
-)
+from halo.models.layer_cuda_graphs import install_layer_cuda_graphs
+from halo.models.layer_graph_switches import full_graphs, full_layer_graphs_requested, layer_cuda_graphs_enabled
 from halo.models.moe.config_fields import resolve_active_router_aux_loss_coef
 from halo.models.moe.router_logits import mark_router_logits_forced_off
 from halo.models.skip_recompute import SkipRecompute, step_speedups_auto
