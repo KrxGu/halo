@@ -14,6 +14,8 @@ from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages
 from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES, tiny_family_model
 
 _BATCH, _SEQ = 2, 24
+# The upstream head: the graded head is on by default.
+_UPSTREAM = {"HALO_GRADED_HEAD": "0"}
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -52,12 +54,13 @@ def _run(monkeypatch, env: dict[str, str], *, freeze_head: bool = True):
     "env",
     [
         {"HALO_GRADED_HEAD": "1"},
-        {"HALO_HEAD_CHUNK_ROWS": "7"},
+        {"HALO_GRADED_HEAD": "0", "HALO_HEAD_CHUNK_ROWS": "7"},
         {"HALO_GRADED_HEAD": "1", "HALO_HEAD_CHUNK_ROWS": "7"},
+        {},
     ],
 )
 def test_loss_accuracy_and_gradients_match_upstreams_head(monkeypatch, env):
-    plain, plain_grads = _run(monkeypatch, {})
+    plain, plain_grads = _run(monkeypatch, _UPSTREAM)
     got, grads = _run(monkeypatch, env)
     assert plain.logits is not None and got.logits is None
     torch.testing.assert_close(got.loss, plain.loss, rtol=1e-5, atol=1e-6)
@@ -75,8 +78,14 @@ def test_a_trainable_head_refuses_the_chunked_loss(monkeypatch):
         _run(monkeypatch, {"HALO_HEAD_CHUNK_ROWS": "7"}, freeze_head=False)
 
 
+def test_the_graded_head_is_on_by_default_and_turns_off(monkeypatch):
+    assert _run(monkeypatch, {})[0].logits is None
+    for off in ("0", "off"):
+        assert _run(monkeypatch, {"HALO_GRADED_HEAD": off, "HALO_HEAD_CHUNK_ROWS": "0"})[0].logits is not None
+
+
 def test_the_graded_loss_trains_a_trainable_head(monkeypatch):
-    _, plain_grads = _run(monkeypatch, {}, freeze_head=False)
+    _, plain_grads = _run(monkeypatch, _UPSTREAM, freeze_head=False)
     _, grads = _run(monkeypatch, {"HALO_GRADED_HEAD": "1"}, freeze_head=False)
     torch.testing.assert_close(grads["lm_head.weight"], plain_grads["lm_head.weight"], rtol=1e-4, atol=1e-6)
 

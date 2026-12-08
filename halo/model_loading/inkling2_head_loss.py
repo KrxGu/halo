@@ -45,7 +45,8 @@ def _fused_head_loss_forward(upstream, output_class):
     def forward(self, *args, labels=None, logits_to_keep=0, **kwargs):
         install_padded_head(self.lm_head)
         fused = env_flag("HALO_FUSED_HEAD_LOSS")
-        graded_only = env_flag("HALO_GRADED_HEAD")
+        # On by default; an explicit HALO_FUSED_HEAD_LOSS takes the head instead unless HALO_GRADED_HEAD is set too.
+        graded_only = env_flag("HALO_GRADED_HEAD", not fused)
         chunk_rows = env_non_negative_int("HALO_HEAD_CHUNK_ROWS", 0)
         if fused and (graded_only or chunk_rows):
             raise ValueError(
