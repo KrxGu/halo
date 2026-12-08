@@ -10,6 +10,8 @@ import torch
 import triton
 import triton.language as tl
 
+from halo.env import env_int
+
 _LOG2E = tl.constexpr(1.4426950408889634)
 _LN2 = tl.constexpr(0.6931471805599453)
 # (query tile, key tile, warps, stages) of the forward, query-gradient and key-gradient kernels, sized for a card that
@@ -195,9 +197,12 @@ def _dq_kernel(
 def _dkv_tiles(lo, hi, dk, dv, k, v, kv_idx, kv0, q_ptr, do_ptr, lse_ptr, delta_ptr, q_row, heads, first_ptr, valid_ptr,
                bias_bh, dbias_bh, stride_bias_l, length, extent, qk_scale,
                BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr, PRECISION: tl.constexpr,
-               DBIAS: tl.constexpr, MASKED: tl.constexpr):  # fmt: skip
+               DBIAS: tl.constexpr, MASKED: tl.constexpr, SPLIT: tl.constexpr):  # fmt: skip
     dims = tl.arange(0, D)
-    for q0 in range(lo, hi, BLOCK_M):
+    first = lo
+    if SPLIT > 1:  # this program takes every SPLIT-th query tile
+        first = lo + tl.program_id(2) * BLOCK_M
+    for q0 in range(first, hi, BLOCK_M * SPLIT):
         rows = q0 + tl.arange(0, BLOCK_M)
         row_ok = rows < length
         q_at = (q_row + rows[:, None]) * D + dims[None, :]
@@ -227,6 +232,7 @@ def _dkv_kernel(
     q_ptr, k_ptr, v_ptr, bias_ptr, first_ptr, last_ptr, valid_ptr, do_ptr, lse_ptr, delta_ptr, dk_ptr, dv_ptr, dbias_ptr,
     length, extent, scale, heads, group, stride_bias_b, stride_bias_h, stride_bias_l,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr, PRECISION: tl.constexpr, DBIAS: tl.constexpr,
+    SPLIT: tl.constexpr,
 ):  # fmt: skip
     pid_n, bkv = tl.program_id(0), tl.program_id(1)
     kv_heads = heads // group
@@ -256,11 +262,32 @@ def _dkv_kernel(
                 delta_ptr + batch.to(tl.int64) * length * heads + head, q_row, heads, first_ptr + batch * length,
                 valid_ptr + batch * length, bias_bh, dbias_bh, stride_bias_l, length, extent,
                 scale * _LOG2E)  # fmt: skip
-        dk, dv = _dkv_tiles(start, a, dk, dv, *args, BLOCK_M, BLOCK_N, D, PRECISION, DBIAS, True)
-        dk, dv = _dkv_tiles(a, clean_end, dk, dv, *args, BLOCK_M, BLOCK_N, D, PRECISION, DBIAS, False)
-        dk, dv = _dkv_tiles(b, stop, dk, dv, *args, BLOCK_M, BLOCK_N, D, PRECISION, DBIAS, True)
-    tl.store(dk_ptr + kv_at, (dk * scale).to(dk_ptr.dtype.element_ty), mask=kv_ok[:, None])
-    tl.store(dv_ptr + kv_at, dv.to(dv_ptr.dtype.element_ty), mask=kv_ok[:, None])
+        dk, dv = _dkv_tiles(start, a, dk, dv, *args, BLOCK_M, BLOCK_N, D, PRECISION, DBIAS, True, SPLIT)
+        dk, dv = _dkv_tiles(a, clean_end, dk, dv, *args, BLOCK_M, BLOCK_N, D, PRECISION, DBIAS, False, SPLIT)
+        dk, dv = _dkv_tiles(b, stop, dk, dv, *args, BLOCK_M, BLOCK_N, D, PRECISION, DBIAS, True, SPLIT)
+    if SPLIT == 1:
+        tl.store(dk_ptr + kv_at, (dk * scale).to(dk_ptr.dtype.element_ty), mask=kv_ok[:, None])
+        tl.store(dv_ptr + kv_at, dv.to(dv_ptr.dtype.element_ty), mask=kv_ok[:, None])
+    else:  # fp32 partials, [dk, dv] x SPLIT x the size of dk, which _dkv_sum_kernel sums in split order
+        size = tl.num_programs(1).to(tl.int64) * length * D
+        tl.store(dk_ptr + tl.program_id(2) * size + kv_at, dk, mask=kv_ok[:, None])
+        tl.store(dk_ptr + (SPLIT + tl.program_id(2)) * size + kv_at, dv, mask=kv_ok[:, None])
+
+
+@triton.jit
+def _dkv_sum_kernel(part_ptr, dk_ptr, dv_ptr, total, scale, SPLIT: tl.constexpr, BLOCK: tl.constexpr):
+    """``dk = scale * sum(partial dk)`` and ``dv = sum(partial dv)`` over the ``SPLIT`` partials, summed in fp32 in
+    split order, so the result is the same every run."""
+    at = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
+    live = at < total
+    size = total.to(tl.int64)
+    dk = tl.zeros([BLOCK], tl.float32)
+    dv = tl.zeros([BLOCK], tl.float32)
+    for split in tl.static_range(SPLIT):
+        dk += tl.load(part_ptr + split * size + at, mask=live, other=0.0)
+        dv += tl.load(part_ptr + (SPLIT + split) * size + at, mask=live, other=0.0)
+    tl.store(dk_ptr + at, (dk * scale).to(dk_ptr.dtype.element_ty), mask=live)
+    tl.store(dv_ptr + at, dv.to(dv_ptr.dtype.element_ty), mask=live)
 
 
 @triton.jit
@@ -295,6 +322,23 @@ def _tiles(device: torch.device) -> dict[str, tuple[int, int, int, int]]:
 @functools.cache
 def _shared_memory(index: int | None) -> int:
     return torch.cuda.get_device_properties(index).shared_memory_per_block_optin
+
+
+@functools.cache
+def _multiprocessors(index: int | None) -> int:
+    return torch.cuda.get_device_properties(index).multi_processor_count
+
+
+def _dkv_split(device: torch.device, programs: int, query_tiles: int) -> int:
+    """How many programs share each key tile's query range in the key-gradient kernel. ``HALO_ATTN_DKV_SPLIT`` 1 (the
+    default) runs one, 0 picks the smallest of 2, 4 and 8 that gives the card two programs per multiprocessor, and 2 or
+    more fixes it. Never more than a query tile each."""
+    wanted = env_int("HALO_ATTN_DKV_SPLIT", 1)
+    if wanted == 0:
+        wanted = 1
+        while wanted < 8 and device.type == "cuda" and programs * wanted < 2 * _multiprocessors(device.index):
+            wanted *= 2
+    return max(1, min(wanted, query_tiles))
 
 
 def _ring_size(extent: int) -> int:
@@ -365,10 +409,18 @@ class RelativeAttention(torch.autograd.Function):
             dk, dv = torch.empty_like(k), torch.empty_like(v)
             wants_bias = ctx.needs_input_grad[3]
             skewed_grad = torch.zeros_like(skewed) if wants_bias else skewed
-            _dkv_kernel[(triton.cdiv(length, tiles["dkv"][1]), batch * k.shape[1])](
-                q, k, v, skewed, first, last, valid, d_out, lse, delta, dk, dv, skewed_grad,
-                length, extent, ctx.scale, heads, group, *bias_strides, **config("dkv"), DBIAS=wants_bias,
+            key_tiles = triton.cdiv(length, tiles["dkv"][1])
+            split = _dkv_split(q.device, key_tiles * batch * k.shape[1], triton.cdiv(length, tiles["dkv"][0]))
+            partials = torch.empty(2, split, dk.numel(), device=q.device, dtype=torch.float32) if split > 1 else None
+            _dkv_kernel[(key_tiles, batch * k.shape[1], split)](
+                q, k, v, skewed, first, last, valid, d_out, lse, delta, dk if partials is None else partials,
+                dv if partials is None else partials, skewed_grad,
+                length, extent, ctx.scale, heads, group, *bias_strides, **config("dkv"), DBIAS=wants_bias, SPLIT=split,
             )  # fmt: skip
+            if partials is not None:
+                _dkv_sum_kernel[(triton.cdiv(dk.numel(), 1024),)](
+                    partials, dk, dv, dk.numel(), ctx.scale, SPLIT=split, BLOCK=1024
+                )
             if wants_bias:
                 dbias = torch.empty_strided(shape, strides, dtype=dtype, device=q.device)
                 _skew(skewed_grad, dbias, ring, extent, ring)
