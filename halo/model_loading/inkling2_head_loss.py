@@ -19,6 +19,9 @@ from halo.models.head_transform import resolve_head_transform
 from halo.models.padded_head import install_padded_head
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
 
+# Rows per chunk of the head when HALO_HEAD_CHUNK_ROWS is unset (the B300's measured setting).
+DEFAULT_HEAD_CHUNK_ROWS = 2048
+
 _HEAD_FORWARD_PARAMETERS = (
     "self",
     "input_ids",
@@ -47,12 +50,15 @@ def _fused_head_loss_forward(upstream, output_class):
         fused = env_flag("HALO_FUSED_HEAD_LOSS")
         # On by default; an explicit HALO_FUSED_HEAD_LOSS takes the head instead unless HALO_GRADED_HEAD is set too.
         graded_only = env_flag("HALO_GRADED_HEAD", not fused)
-        chunk_rows = env_non_negative_int("HALO_HEAD_CHUNK_ROWS", 0)
+        frozen_head = not any(parameter.requires_grad for parameter in self.lm_head.parameters())
+        # On by default where it can serve: a frozen head and no HALO_FUSED_HEAD_LOSS.
+        default_rows = DEFAULT_HEAD_CHUNK_ROWS if frozen_head and not fused else 0
+        chunk_rows = env_non_negative_int("HALO_HEAD_CHUNK_ROWS", default_rows)
         if fused and (graded_only or chunk_rows):
             raise ValueError(
                 "HALO_FUSED_HEAD_LOSS replaces HALO_GRADED_HEAD and HALO_HEAD_CHUNK_ROWS: set one of them."
             )
-        if chunk_rows and any(parameter.requires_grad for parameter in self.lm_head.parameters()):
+        if chunk_rows and not frozen_head:
             raise ValueError("HALO_HEAD_CHUNK_ROWS needs a frozen output head: its chunks give no weight gradient.")
         scored_here = graded_only or chunk_rows
         if not (fused or scored_here) or labels is None or logits_to_keep or not torch.is_grad_enabled():

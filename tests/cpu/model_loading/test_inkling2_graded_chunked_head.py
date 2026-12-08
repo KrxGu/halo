@@ -8,14 +8,15 @@ import pytest
 import torch
 
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
-from halo.model_loading.inkling2_head_loss import apply_inkling2_fused_head_loss
+import halo.model_loading.inkling2_head_loss as inkling2_head_loss
+from halo.model_loading.inkling2_head_loss import DEFAULT_HEAD_CHUNK_ROWS, apply_inkling2_fused_head_loss
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages
 from tests.common.tiny_models import TINY_MOE_VLM_FAMILIES, tiny_family_model
 
 _BATCH, _SEQ = 2, 24
-# The upstream head: the graded head is on by default.
-_UPSTREAM = {"HALO_GRADED_HEAD": "0"}
+# The upstream head: the graded and the chunked head are on by default.
+_UPSTREAM = {"HALO_GRADED_HEAD": "0", "HALO_HEAD_CHUNK_ROWS": "0"}
 
 
 @pytest.fixture(autouse=True, scope="module")
@@ -82,6 +83,23 @@ def test_the_graded_head_is_on_by_default_and_turns_off(monkeypatch):
     assert _run(monkeypatch, {})[0].logits is None
     for off in ("0", "off"):
         assert _run(monkeypatch, {"HALO_GRADED_HEAD": off, "HALO_HEAD_CHUNK_ROWS": "0"})[0].logits is not None
+
+
+def test_the_chunked_head_is_on_by_default_for_a_frozen_head_and_turns_off(monkeypatch):
+    seen = []
+
+    def spy(*args, **kwargs):
+        seen.append(kwargs["chunk_rows"])
+        return real(*args, **kwargs)
+
+    real = inkling2_head_loss.head_loss
+    monkeypatch.setattr(inkling2_head_loss, "head_loss", spy)
+    assert DEFAULT_HEAD_CHUNK_ROWS == 2048
+    _run(monkeypatch, {})
+    _run(monkeypatch, {}, freeze_head=False)  # a trainable head takes no chunks unless asked, and is not refused
+    for off in ("0", " 0 "):
+        _run(monkeypatch, {"HALO_HEAD_CHUNK_ROWS": off})
+    assert seen == [2048, 0, 0, 0]
 
 
 def test_the_graded_loss_trains_a_trainable_head(monkeypatch):
