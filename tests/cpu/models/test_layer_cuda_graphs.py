@@ -205,5 +205,21 @@ def test_a_failed_capture_runs_that_call_eagerly_and_is_not_retried(full_graphs_
     assert layer_cuda_graphs.count_layer_graphs([model.layer]) == (0, 1)
 
 
+def test_one_failed_capture_stops_the_layers_other_calls_from_trying(full_graphs_on, monkeypatch):
+    attempts = []
+
+    def failing(call, samples, **kwargs):
+        attempts.append(1)
+        raise RuntimeError("capture failed")
+
+    monkeypatch.setattr(torch.cuda, "make_graphed_callables", failing)
+    model = _Model()
+    install_layer_cuda_graphs(model)
+    for _ in range(3):
+        _loop_step(model, torch.randn(2, 4, requires_grad=True), 3)
+    assert len(attempts) == 1
+    assert layer_cuda_graphs.count_layer_graphs([model.layer]) == (0, 3)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

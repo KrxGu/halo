@@ -188,6 +188,7 @@ class LayerCudaGraphs:
         self._epoch = -1
         self._call = 0
         self._counts_expert_load: bool | None = None
+        self._full_capture_failed = False
 
     def run(self, forward: Callable, args: tuple, kwargs: dict):
         leaves, spec = tree_flatten((args, kwargs))
@@ -218,9 +219,11 @@ class LayerCudaGraphs:
             self.calls[key] = self.calls.get(key, 0) + 1
             if self.calls[key] <= CAPTURE_AFTER_CALLS:
                 return None
-            graphed = self._capture(forward, signature)
-            if graphed is not None and per_call:
-                graphed = _CallGraph(graphed)
+            # The calls of one layer run the same kernels, so one that failed to capture predicts the rest.
+            graphed = None if per_call and self._full_capture_failed else self._capture(forward, signature)
+            if per_call:
+                self._full_capture_failed = self._full_capture_failed or graphed is None
+                graphed = None if graphed is None else _CallGraph(graphed)
             self.graphed[key] = graphed
         return graphed
 
