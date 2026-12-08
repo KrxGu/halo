@@ -8,6 +8,9 @@ import torch
 import triton
 import triton.language as tl
 
+from halo.kernels.fused_flag import uses_fast_upcast
+from halo.kernels.upcast import upcast_to
+
 _BLOCK = 1024
 
 
@@ -40,8 +43,9 @@ class _ResidualSum(torch.autograd.Function):
     @staticmethod
     def backward(ctx, grad):
         a_dtype, b_dtype = ctx.dtypes
-        grad_a = grad.to(a_dtype)
-        return grad_a, grad_a if b_dtype == a_dtype else grad.to(b_dtype), None
+        cast = upcast_to if uses_fast_upcast() else torch.Tensor.to
+        grad_a = cast(grad, a_dtype)
+        return grad_a, grad_a if b_dtype == a_dtype else cast(grad, b_dtype), None
 
 
 def _dense(t: torch.Tensor) -> bool:
