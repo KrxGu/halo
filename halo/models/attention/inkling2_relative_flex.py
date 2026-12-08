@@ -133,10 +133,10 @@ def _fuses_attention(query, key, value, position_bias, sinks) -> bool:
 
 
 def keeps_attention() -> bool:
-    """``HALO_KEEP_ATTN`` (off by default): a checkpointed layer keeps its attention output and softmax normalizer from
+    """``HALO_KEEP_ATTN`` (on by default; ``0`` turns it off): a checkpointed layer keeps its attention output and softmax normalizer from
     its first forward, ``[B, L, H, D]`` and fp32 ``[B, H, L]``, until its recompute, which then skips the attention
     forward kernel. Off under layer CUDA graphs, whose replays run no Python to fill or read the slot."""
-    if not env_flag("HALO_KEEP_ATTN"):
+    if not env_flag("HALO_KEEP_ATTN", default=True):
         return False
     capturing = torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
     return not (layer_cuda_graphs_enabled() or full_graphs[0] or capturing)

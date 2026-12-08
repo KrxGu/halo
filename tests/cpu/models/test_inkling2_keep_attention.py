@@ -144,3 +144,14 @@ def test_kept_attention_is_bit_equal_and_skips_the_forward_kernel_in_the_recompu
 
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))
+
+
+@pytest.mark.parametrize(("value", "want"), [(None, True), ("1", True), ("0", False)])
+def test_keep_attention_is_on_by_default(monkeypatch, value, want):
+    if value is None:
+        monkeypatch.delenv("HALO_KEEP_ATTN", raising=False)
+    else:
+        monkeypatch.setenv("HALO_KEEP_ATTN", value)
+    monkeypatch.setattr(relative_flex, "layer_cuda_graphs_enabled", lambda: False)
+    monkeypatch.setattr(relative_flex, "full_graphs", [False])
+    assert relative_flex.keeps_attention() is want
