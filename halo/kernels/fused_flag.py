@@ -39,3 +39,7 @@ def uses_lean_copies() -> bool:
 
 def uses_lean_value_norm() -> bool:
     return env_flag("HALO_INKLING2_LEAN_VALUE_NORM", True)
+
+
+def uses_fewer_kernels() -> bool:
+    return env_flag("HALO_FEWER_KERNELS", False)

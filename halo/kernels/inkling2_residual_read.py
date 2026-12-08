@@ -10,6 +10,8 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.fused_flag import uses_fewer_kernels
+
 _TILE = 512  # columns per step; the [blocks, queries, tile] product is held in registers
 _ROW_GROUPS = 128  # programs reducing the query gradient, each over its share of the rows
 
@@ -238,6 +240,8 @@ class AttentionResidualRead(torch.autograd.Function):
             _TILE,
             num_warps=_warps(q),
         )
+        if uses_fewer_kernels() and not ctx.needs_input_grad[2]:
+            return dblocks, dpartial, None, None
         parts = torch.empty(_ROW_GROUPS, qp, hidden, device=grad.device, dtype=torch.float32)
         _dquery_kernel[(triton.cdiv(hidden, _TILE), _ROW_GROUPS)](
             blocks, partial, coeff, parts, rows, hidden, nb, nbp, qp, _TILE, _ROW_GROUPS, num_warps=_warps(q)

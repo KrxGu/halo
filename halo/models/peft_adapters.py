@@ -1,11 +1,22 @@
 """PEFT adapter parameters a tuner layer holds beside the module it wraps, the adapters that split a tied embedding
-pair, and the LoRA merge reproduced out of place. Rank-local; a sharded fold lives in ``halo.distributed.lora_fold``."""
+pair, the LoRA merge reproduced out of place, and the fused scaled add of a LoRA linear's forward
+(``HALO_FEWER_KERNELS``). Rank-local; a sharded fold lives in ``halo.distributed.lora_fold``."""
 
 from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, contextmanager, nullcontext
+from math import frexp
 
 import torch
-from peft.tuners.lora.layer import Conv1d, Conv2d, Conv3d, Embedding, Linear, LoraLayer, ParamWrapper
+from peft.tuners.lora.layer import (
+    VARIANT_KWARG_KEYS,
+    Conv1d,
+    Conv2d,
+    Conv3d,
+    Embedding,
+    Linear,
+    LoraLayer,
+    ParamWrapper,
+)
 from peft.tuners.lora.variants import (
     DoraConv1dVariant,
     DoraConv2dVariant,
@@ -16,6 +27,7 @@ from peft.tuners.lora.variants import (
 from peft.tuners.tuners_utils import BaseTunerLayer
 from peft.utils import ModulesToSaveWrapper
 
+from halo.kernels.fused_flag import uses_fewer_kernels
 from halo.models.introspection.module_tree import embedding_module, find_module_path
 
 # Exact types, as a subclass (torchao, Intel Neural Compressor) overrides the merge.
@@ -25,6 +37,8 @@ _CONV_LORA_LAYERS = (Conv1d, Conv2d, Conv3d)
 
 # ``id`` of each base tensor a LoRA merge rewrites → the layers folding into it (:func:`lora_fold_targets`).
 LoraFolds = dict[int, list[LoraLayer]]
+
+_peft_linear_forward = Linear.forward
 
 
 def has_adapter_layers(model: torch.nn.Module) -> bool:
@@ -236,3 +250,48 @@ def lora_folded(
 
 def is_conv_lora_layer(layer: LoraLayer) -> bool:
     return isinstance(layer, _CONV_LORA_LAYERS)
+
+
+def _exact_scaled_add(scaling: float) -> bool:
+    """``a + 2**k * b`` in one rounding equals ``a + (b * 2**k rounded)`` for ``k >= 0`` in bf16 and fp32: the product
+    is exact there, an overflow to inf included, as bf16 shares fp32's exponent range. A scale below one can round a
+    subnormal product, and fp16 overflows where fp32 math does not, so both keep PEFT's multiply."""
+    mantissa, exponent = frexp(scaling)
+    return mantissa == 0.5 and exponent >= 1
+
+
+def _scaled_add_forward(self: Linear, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+    """PEFT's ``Linear.forward``, with a vanilla adapter's ``result + lora_B(lora_A(x)) * scaling`` as one
+    ``torch.add(result, lora, alpha=scaling)`` where :func:`_exact_scaled_add` holds and both share a bf16 or fp32
+    dtype."""
+    active = [adapter for adapter in self.active_adapters if adapter in self.lora_A]
+    if not (
+        uses_fewer_kernels()
+        and type(self) is Linear
+        and not (self.disable_adapters or self.merged or kwargs.get("adapter_names") is not None)
+        and not any(kwargs.get(key) is not None for key in VARIANT_KWARG_KEYS)
+        and all(adapter not in self.lora_variant and _exact_scaled_add(self.scaling[adapter]) for adapter in active)
+    ):
+        return _peft_linear_forward(self, x, *args, **kwargs)
+    self._check_forward_args(x, *args, **kwargs)
+    kwargs.pop("adapter_names", None)
+    for key in VARIANT_KWARG_KEYS:
+        kwargs.pop(key, None)
+    result = self.base_layer(x, *args, **kwargs)
+    result_dtype = result.dtype
+    for adapter in active:
+        lora_A = self.lora_A[adapter]
+        x = self._cast_input_dtype(x, lora_A.weight.dtype)
+        lora = self.lora_B[adapter](lora_A(self.lora_dropout[adapter](x)))
+        scaling = self.scaling[adapter]
+        if lora.dtype == result.dtype and lora.dtype in (torch.bfloat16, torch.float32):
+            result = torch.add(result, lora, alpha=scaling)
+        else:
+            result = result + lora * scaling
+    return result.to(result_dtype)
+
+
+def patch_lora_scaled_add() -> None:
+    """Swap PEFT's LoRA ``Linear.forward`` for :func:`_scaled_add_forward`, which runs PEFT's own unless
+    ``HALO_FEWER_KERNELS`` is on. Idempotent."""
+    Linear.forward = _scaled_add_forward

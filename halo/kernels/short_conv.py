@@ -10,6 +10,8 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
+from halo.kernels.fused_flag import uses_fewer_kernels
+
 _BT, _ITERS, _BC = 32, 2, 128
 
 
@@ -128,6 +130,8 @@ class _ShortConv(torch.autograd.Function):
             grad, x, taps, dyn, positions, dx, dtaps, ddyn, tokens, length, width, heads * k, ctx.scale,
             K=k, KP=triton.next_power_of_2(k), BT=_BT, BC=block, ITERS=_ITERS, HAS_DYN=has_dyn, HAS_POS=has_pos,
         )  # fmt: skip
+        if uses_fewer_kernels() and not ctx.needs_input_grad[1]:
+            return dx, None, ddyn, None, None
         return dx, dtaps[:, :k].sum(0), ddyn, None, None
 
 

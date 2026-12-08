@@ -11,7 +11,7 @@ import triton
 import triton.language as tl
 from torch.autograd.function import once_differentiable
 
-from halo.kernels.fused_flag import uses_lean_copies
+from halo.kernels.fused_flag import uses_fewer_kernels, uses_lean_copies
 
 
 def _flat(tau):
@@ -133,7 +133,9 @@ class _L2Clip(torch.autograd.Function):
             grad, x, scale, _flat(tau), dx, partial, tokens, heads, ctx.threshold, x_at[0], *grad_at[1:], *x_at[1:],
             *dx_at[1:], D=width, ROWS=rows, HAS_SCALE=scale is not None, HAS_TAU=tau is not None,
         )  # fmt: skip
-        return dx, None, None if scale is None else partial.sum(0).to(scale.dtype), None
+        if scale is None or (uses_fewer_kernels() and not ctx.needs_input_grad[2]):
+            return dx, None, None, None
+        return dx, None, partial.sum(0).to(scale.dtype), None
 
 
 def l2_clip(x: torch.Tensor, threshold: float, scale: torch.Tensor | None = None, tau: torch.Tensor | None = None):
