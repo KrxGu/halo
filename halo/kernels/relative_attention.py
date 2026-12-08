@@ -399,8 +399,23 @@ def _ring_size(extent: int) -> int:
     return max(128, 1 << (extent - 1).bit_length())
 
 
+_logits_tables: dict[tuple, torch.Tensor] = {}
+
+
 def _logits_table(proj: torch.Tensor, extent: int, ring: int, dtype: torch.dtype) -> torch.Tensor:
-    """``[d_rel, 2 * ring]``, ``proj[:, -t % ring]`` for ``t`` in ``[0, ring)`` (0 past ``extent``) twice over."""
+    """``[d_rel, 2 * ring]``, ``proj[:, -t % ring]`` for ``t`` in ``[0, ring)`` (0 past ``extent``) twice over. Kept per
+    ``proj`` and its version (a fixed weight): rebuilding it is six small launches, which at 1k tokens cost more than
+    the logits kernel."""
+    key = (proj.data_ptr(), proj._version, tuple(proj.shape), dtype, proj.device)
+    table = _logits_tables.get(key)
+    if table is None:
+        if len(_logits_tables) >= 256:
+            _logits_tables.clear()
+        table = _logits_tables[key] = _build_logits_table(proj, extent, ring, dtype)
+    return table
+
+
+def _build_logits_table(proj: torch.Tensor, extent: int, ring: int, dtype: torch.dtype) -> torch.Tensor:
     distance = (-torch.arange(ring, device=proj.device)) % ring
     table = torch.nn.functional.pad(proj.detach().to(dtype), (0, ring - extent))[:, distance]
     return torch.cat([table, table], dim=1).contiguous()
