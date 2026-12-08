@@ -370,14 +370,26 @@ def _multiprocessors(index: int | None) -> int:
     return torch.cuda.get_device_properties(index).multi_processor_count
 
 
+# Fewest query tiles, on average, a program of a split key-gradient kernel keeps: below it the per-program start-up
+# and the partial sums cost more than the shorter loop saves (measured: 1k tokens lost with 8 or 2 tiles each, 4k won
+# with 16 or more).
+_MIN_TILES_PER_SPLIT = 16
+
+
 def _dkv_split(device: torch.device, programs: int, query_tiles: int) -> int:
-    """How many programs share each key tile's query range in the key-gradient kernel. ``HALO_ATTN_DKV_SPLIT`` 1 (the
-    default) runs one, 0 picks the smallest of 2, 4 and 8 that gives the card two programs per multiprocessor, and 2 or
-    more fixes it. Never more than a query tile each."""
-    wanted = env_int("HALO_ATTN_DKV_SPLIT", 1)
+    """How many programs share each key tile's query range in the key-gradient kernel. ``HALO_ATTN_DKV_SPLIT`` 0 (the
+    default) picks it: the smallest of 2, 4 and 8 that gives the card two programs per multiprocessor, and none that
+    leaves a program under :data:`_MIN_TILES_PER_SPLIT` query tiles on average (a key tile sees half the query tiles of
+    the row); 1 never splits, and 2 or more fixes it, never past a query tile each."""
+    wanted = env_int("HALO_ATTN_DKV_SPLIT", 0)
     if wanted == 0:
         wanted = 1
-        while wanted < 8 and device.type == "cuda" and programs * wanted < 2 * _multiprocessors(device.index):
+        while (
+            wanted < 8
+            and device.type == "cuda"
+            and programs * wanted < 2 * _multiprocessors(device.index)
+            and query_tiles // 2 >= 2 * wanted * _MIN_TILES_PER_SPLIT
+        ):
             wanted *= 2
     return max(1, min(wanted, query_tiles))
 
