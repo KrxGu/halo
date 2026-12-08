@@ -25,6 +25,8 @@ _INDEX_KWARG = "_message_layer_idx"
 # On the layer instance, outside its module tree (no parameter or state-dict entry): the read to run.
 _SOURCE_ATTR = "_message_source"
 _PATCHED_ATTR = "_messages_in_checkpoint_patched"
+# On each looped layer class: the reading forward this module last installed there.
+_FORWARD_ATTR = "_message_reading_forward"
 # Text-model forwards running with the switch on: only their message reads defer.
 _deferring = [0]
 _warned_trainable = []
@@ -133,16 +135,25 @@ def _scoped_text_forward(upstream):
     return forward
 
 
+def message_stacks_installed() -> bool:
+    return any(_FORWARD_ATTR in vars(getattr(inkling2_loop_modeling, name)) for name in _LOOP_LAYER_CLASS_NAMES)
+
+
 def apply_inkling2_message_stacks() -> None:
     """Idempotent. Called at load only when the switch is set, so a run without it patches nothing here. The switch is
-    read again at each text-model forward."""
+    read again at each text-model forward. Called again after a later patch of the looped layers' forward, it puts the
+    read back on top: below the lean residual's forward, which runs in upstream's place, the read would never run and
+    the layer would take the read's two tensors as its messages and attention mask."""
     for name in _LOOP_LAYER_CLASS_NAMES:
         layer_class = getattr(inkling2_loop_modeling, name)
-        if getattr(layer_class, _PATCHED_ATTR, False):
-            continue
-        patch_layer_forward(layer_class, _reading_forward(layer_class.forward))
-        layer_class.__call__ = _taking_read_inputs(layer_class.__call__)
-        setattr(layer_class, _PATCHED_ATTR, True)
+        if layer_class.forward is not vars(layer_class).get(_FORWARD_ATTR):
+            # A read below this one finds its index popped and passes through.
+            patch_layer_forward(layer_class, _reading_forward(layer_class.forward))
+            setattr(layer_class, _FORWARD_ATTR, layer_class.forward)
+        if not getattr(layer_class, _PATCHED_ATTR, False):
+            # Either side of the block-chunks call: that one replaces the block states, this one the messages.
+            layer_class.__call__ = _taking_read_inputs(layer_class.__call__)
+            setattr(layer_class, _PATCHED_ATTR, True)
     message_input = inkling2_loop_modeling.Inkling2LoopMessageAttentionResidual
     if not getattr(message_input, _PATCHED_ATTR, False):
         message_input.__call__ = _deferring_message_call(message_input.__call__)

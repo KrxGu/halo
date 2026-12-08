@@ -5,6 +5,12 @@ and no checkpoint keeps an fp32 message stack any more."""
 
 from __future__ import annotations
 
+import hashlib
+import json
+import os
+import subprocess
+import sys
+
 import pytest
 import torch
 
@@ -12,6 +18,7 @@ from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.models.families.inkling2_block_chunks import apply_inkling2_block_chunks, tracker
 from halo.models.families.inkling2_message_stacks import SWITCH, apply_inkling2_message_stacks
 from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages
+from tests.common.repo import REPO_ROOT
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 _SEQ = 24
@@ -157,6 +164,66 @@ def test_no_grad_forward_reads_eagerly(monkeypatch):
     with torch.no_grad():
         off = model(input_ids=ids).logits
     assert torch.equal(on, off)
+
+
+def _digest(tensor: torch.Tensor) -> str:
+    return hashlib.sha256(tensor.reshape(-1).contiguous().view(torch.uint8).numpy().tobytes()).hexdigest()
+
+
+def _installed_before_load() -> None:
+    """In a fresh process: the patch installed before the family's patches with the switch unset, as a harness that sets
+    it per run does, then the load's patches (block chunks, lean residual, keep-attention at their defaults), the
+    trainer's reentrant checkpointing, and the trainer's keyword call. Prints digests of the loss's and each gradient's
+    bytes, and the fp32 stacks the checkpoints took, switch off then on."""
+    from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing  # noqa: PLC0415
+
+    apply_inkling2_message_stacks()
+    apply_inkling2_patches()
+    results = []
+    for enabled in (False, True):
+        os.environ[SWITCH] = "1" if enabled else "0"
+        torch.manual_seed(0)
+        model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"]).train()
+        excite_messages(model)
+        model.model.message_input.query.requires_grad_(False)
+        enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": True})
+        checkpoint_inputs: list[torch.Tensor] = []
+        for layer in model.model.layers:
+            inner = layer._gradient_checkpointing_func
+
+            def record(function, *args, _inner=inner, **kwargs):
+                checkpoint_inputs.extend(arg for arg in args if isinstance(arg, torch.Tensor))
+                return _inner(function, *args, **kwargs)
+
+            layer._gradient_checkpointing_func = record
+        messages: list[torch.Tensor] = []
+        hook = model.model.message_input.register_forward_hook(lambda module, args, output: messages.append(output))
+        ids = torch.randint(
+            0, TINY_INKLING2_LOOP_TEXT["vocab_size"], (_BATCH, _SEQ), generator=torch.Generator().manual_seed(1)
+        )
+        loss = model(input_ids=ids, attention_mask=torch.ones_like(ids), labels=ids).loss
+        hook.remove()
+        held = _held_stacks(checkpoint_inputs, messages)
+        loss.backward()
+        grads = {n: _digest(p.grad) for n, p in model.named_parameters() if p.grad is not None}
+        loss_digest, stack_bytes = _digest(loss.detach()), sum(t.nbytes for t in held)
+        results.append({"loss": loss_digest, "grads": grads, "stacks": len(held), "stack_bytes": stack_bytes})
+    print(json.dumps(results))
+
+
+def test_installed_before_the_family_patches(monkeypatch):
+    # The lean residual's forward runs in upstream's place, so a read installed below it never ran and the looped layer
+    # took the read's two tensors as its messages and attention mask.
+    monkeypatch.delenv(SWITCH, raising=False)
+    probe = f"from {__name__} import _installed_before_load; _installed_before_load()"
+    result = subprocess.run([sys.executable, "-c", probe], cwd=REPO_ROOT, capture_output=True, text=True)
+    assert result.returncode == 0, result.stderr[-3000:]
+    off, on = json.loads(result.stdout.strip().splitlines()[-1])
+    assert on["loss"] == off["loss"]
+    assert on["grads"] == off["grads"] and any("_message_gate." in name for name in on["grads"])
+    assert off["stacks"] == _MESSAGE_CALLS
+    assert off["stack_bytes"] == _MESSAGE_CALLS * _BATCH * _SEQ * 4 * _HIDDEN * 4
+    assert on["stacks"] == 0
 
 
 if __name__ == "__main__":
