@@ -98,7 +98,7 @@ def real_peak_budget(total: int) -> int:
 
 
 def per_pass_enabled() -> bool:
-    return env_flag("HALO_SKIP_RECOMPUTE_PER_PASS")
+    return env_flag("HALO_SKIP_RECOMPUTE_PER_PASS", True)
 
 
 def _layer_passes(model: torch.nn.Module, layers: list) -> dict[int, int]:
