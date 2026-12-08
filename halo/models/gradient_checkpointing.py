@@ -5,6 +5,7 @@ replacement that keeps a transformers layer checkpointing."""
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import inspect
 import logging
@@ -13,8 +14,12 @@ from collections.abc import Callable
 
 import torch
 import torch.nn as nn
+import torch.utils.checkpoint as torch_checkpoint
+from torch.autograd.graph import get_gradient_edge
 from torch.utils._pytree import tree_leaves
 from transformers.modeling_layers import GradientCheckpointingLayer
+
+from halo.env import env_flag
 
 logger = logging.getLogger(__name__)
 
@@ -108,10 +113,101 @@ def counts_toward_expert_load() -> bool:
     return torch.is_grad_enabled()
 
 
+def uses_checkpoint_grad_capture() -> bool:
+    """``HALO_CKPT_AUTOGRAD_GRAD``: a reentrant checkpoint takes its inputs' gradients as autograd hands them over."""
+    return env_flag("HALO_CKPT_AUTOGRAD_GRAD")
+
+
+class _CapturingCheckpointFunction(torch_checkpoint.CheckpointFunction):
+    """torch's reentrant ``CheckpointFunction`` whose backward hands back each input's gradient as the recompute's
+    backward delivers it, instead of reading it off the detached leaf's ``.grad``. A leaf's ``AccumulateGrad`` copies a
+    gradient that breaks its layout contract (a strided slice of a larger gradient) into a fresh tensor; a pre-hook on
+    that node takes the gradient and leaves the node nothing to store, so the copy goes and the values are the same.
+    Parameters reached by the recompute keep their own ``AccumulateGrad``, hooks included."""
+
+    @staticmethod
+    def backward(ctx, *args):
+        if not torch.autograd._is_checkpoint_valid():
+            raise RuntimeError(
+                "When use_reentrant=True, torch.utils.checkpoint is incompatible with .grad() or passing an `inputs` "
+                "parameter to .backward(). To resolve this error, you can either set use_reentrant=False, or call "
+                ".backward() without passing the `inputs` argument."
+            )
+        inputs = list(ctx.inputs)
+        for i, idx in enumerate(ctx.tensor_indices):
+            inputs[idx] = ctx.saved_tensors[i]
+
+        rng_devices = []
+        if ctx.preserve_rng_state and ctx.had_device_in_fwd:
+            rng_devices = ctx.fwd_devices
+        with torch.random.fork_rng(devices=rng_devices, enabled=ctx.preserve_rng_state, device_type=ctx.device_type):
+            if ctx.preserve_rng_state:
+                torch.set_rng_state(ctx.fwd_cpu_state)
+                if ctx.had_device_in_fwd:
+                    torch_checkpoint.set_device_states(
+                        ctx.fwd_devices, ctx.fwd_device_states, device_type=ctx.device_type
+                    )
+            detached_inputs = torch_checkpoint.detach_variable(tuple(inputs))
+            grads: list = [None] * len(detached_inputs)
+            # A leaf holds its AccumulateGrad weakly: the list keeps the hooked nodes the graph will reach.
+            nodes = [
+                (index, get_gradient_edge(inp).node)
+                for index, inp in enumerate(detached_inputs)
+                if isinstance(inp, torch.Tensor) and inp.requires_grad
+            ]
+            hooks = [node.register_prehook(functools.partial(_take_gradient, grads, index)) for index, node in nodes]
+
+            device_autocast_ctx = (
+                torch.amp.autocast(device_type=ctx.device_type, **ctx.device_autocast_kwargs)
+                if torch.amp.is_autocast_available(ctx.device_type)
+                else contextlib.nullcontext()
+            )
+            with torch.enable_grad(), device_autocast_ctx, torch.amp.autocast("cpu", **ctx.cpu_autocast_kwargs):
+                outputs = ctx.run_function(*detached_inputs)
+
+        if isinstance(outputs, torch.Tensor):
+            outputs = (outputs,)
+        outputs_with_grad = []
+        args_with_grad = []
+        for i in range(len(outputs)):
+            if torch.is_tensor(outputs[i]) and outputs[i].requires_grad:
+                outputs_with_grad.append(outputs[i])
+                args_with_grad.append(args[i])
+        if len(outputs_with_grad) == 0:
+            raise RuntimeError("none of output has requires_grad=True, this checkpoint() is not necessary")
+        try:
+            torch.autograd.backward(outputs_with_grad, args_with_grad)
+        finally:
+            for hook in hooks:
+                hook.remove()
+            del nodes
+        return (None, None, *grads)
+
+
+def _take_gradient(grads: list, index: int, grad_outputs: tuple) -> tuple:
+    """An ``AccumulateGrad`` pre-hook: keeps the gradient and hands the node an undefined one, which it skips."""
+    grads[index] = grad_outputs[0]
+    return (None,)
+
+
+def _reentrant_torch_checkpoint(inner: Callable) -> dict | None:
+    """The keywords of ``inner`` when it is ``torch.utils.checkpoint.checkpoint`` bound to ``use_reentrant=True`` with
+    nothing the reentrant path rejects; else ``None``."""
+    if not (isinstance(inner, functools.partial) and inner.func is torch_checkpoint.checkpoint and not inner.args):
+        return None
+    keywords = dict(inner.keywords)
+    if keywords.pop("use_reentrant", None) is not True:
+        return None
+    if set(keywords) - {"preserve_rng_state"}:
+        return None
+    return keywords
+
+
 def scoped_checkpoint_func(inner: Callable) -> Callable:
     """Wrapping the installed function keeps the checkpoint kwargs the model resolved, ``use_reentrant`` above all."""
     if getattr(inner, "_ep_scoped", False):
         return inner
+    reentrant = _reentrant_torch_checkpoint(inner)
 
     @functools.wraps(inner)
     def scoped(function: Callable, *args, **kwargs):
@@ -121,6 +217,9 @@ def scoped_checkpoint_func(inner: Callable) -> Callable:
             with scope:
                 return function(*call_args, **call_kwargs)
 
+        if reentrant is not None and uses_checkpoint_grad_capture() and set(kwargs) <= {"preserve_rng_state"}:
+            preserve = kwargs.get("preserve_rng_state", reentrant.get("preserve_rng_state", True))
+            return _CapturingCheckpointFunction.apply(in_scope, preserve, *args)
         return inner(in_scope, *args, **kwargs)
 
     scoped._ep_scoped = True
