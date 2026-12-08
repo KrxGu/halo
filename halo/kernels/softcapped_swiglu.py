@@ -63,6 +63,7 @@ def _bwd_kernel(
     width,
     stride_gate,
     stride_up,
+    stride_grad,
     gate_cap,
     up_cap,
     BLOCK: tl.constexpr,
@@ -80,8 +81,8 @@ def _bwd_kernel(
         # d/dg (cg * tanh(g / cg)) = 1 - tanh^2; d/dg sigmoid = s * (1 - s).
         dgate = dout * capped_up * ((1.0 - gate_tanh * gate_tanh) * sig + gated * (1.0 - sig))
         dup = dout * gated * (1.0 - up_tanh * up_tanh)
-        tl.store(dgate_ptr + row * width + cols, dgate.to(dgate_ptr.dtype.element_ty), mask=mask)
-        tl.store(dup_ptr + row * width + cols, dup.to(dup_ptr.dtype.element_ty), mask=mask)
+        tl.store(dgate_ptr + row * stride_grad + cols, dgate.to(dgate_ptr.dtype.element_ty), mask=mask)
+        tl.store(dup_ptr + row * stride_grad + cols, dup.to(dup_ptr.dtype.element_ty), mask=mask)
 
 
 def _rows(t: torch.Tensor) -> torch.Tensor:
@@ -142,12 +143,75 @@ class _SoftcappedSwiGLU(torch.autograd.Function):
                 width,
                 gate.stride(0),
                 up.stride(0),
+                width,
                 *ctx.caps,
             )
         return dgate.view(ctx.shape), dup.view(ctx.shape), None, None
+
+
+class _SoftcappedSwiGLUPacked(torch.autograd.Function):
+    """The same kernels over one ``[..., 2M]`` ``[gate | up]`` tensor: the halves are read by offset, and backward
+    writes both gradients into one ``[..., 2M]`` buffer, so autograd has no split to concatenate back."""
+
+    @staticmethod
+    def forward(ctx, gate_up: torch.Tensor, gate_cap: float, up_cap: float) -> torch.Tensor:
+        packed = _rows(gate_up)
+        n_rows, width = packed.shape[0], packed.shape[1] // 2
+        gate, up = packed[:, :width], packed[:, width:]
+        out = torch.empty((n_rows, width), device=gate_up.device, dtype=gate_up.dtype)
+        if out.numel():
+            _launch(
+                _fwd_kernel,
+                n_rows,
+                width,
+                gate,
+                up,
+                out,
+                n_rows,
+                width,
+                packed.stride(0),
+                packed.stride(0),
+                gate_cap,
+                up_cap,
+            )
+        ctx.save_for_backward(packed)
+        ctx.caps, ctx.shape = (gate_cap, up_cap), gate_up.shape
+        return out.view(*gate_up.shape[:-1], width)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        (packed,) = ctx.saved_tensors
+        n_rows, width = packed.shape[0], packed.shape[1] // 2
+        dpacked = torch.empty((n_rows, 2 * width), device=packed.device, dtype=packed.dtype)
+        if dpacked.numel():
+            grad = grad_out.contiguous().view(n_rows, width)
+            _launch(
+                _bwd_kernel,
+                n_rows,
+                width,
+                packed[:, :width],
+                packed[:, width:],
+                grad,
+                dpacked[:, :width],
+                dpacked[:, width:],
+                n_rows,
+                width,
+                packed.stride(0),
+                packed.stride(0),
+                2 * width,
+                *ctx.caps,
+            )
+        return dpacked.view(ctx.shape), None, None
 
 
 def softcapped_swiglu(gate: torch.Tensor, up: torch.Tensor, gate_cap: float, up_cap: float) -> torch.Tensor:
     """``(tanh(gate.float() / gate_cap) * gate_cap * sigmoid(gate.float()) * tanh(up.float() / up_cap) * up_cap)
     .to(gate.dtype)``; the gradients of gate and up come back in their dtype. CUDA, or CPU under the Triton interpreter."""
     return _SoftcappedSwiGLU.apply(gate, up, float(gate_cap), float(up_cap))
+
+
+def softcapped_swiglu_packed(gate_up: torch.Tensor, gate_cap: float, up_cap: float) -> torch.Tensor:
+    """:func:`softcapped_swiglu` over ``gate_up.chunk(2, dim=-1)``, value for value, with the gradient of ``gate_up``
+    written as one tensor (``HALO_SWIGLU_PACKED_GRAD``)."""
+    return _SoftcappedSwiGLUPacked.apply(gate_up, float(gate_cap), float(up_cap))

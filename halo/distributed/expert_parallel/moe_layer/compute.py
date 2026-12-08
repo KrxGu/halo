@@ -10,6 +10,7 @@ import torch.nn as nn
 from transformers.activations import ACT2FN
 
 from halo.distributed.expert_parallel.config import EPConfig
+from halo.env import env_flag
 from halo.kernels.expert_gemm import expert_gemm
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, resolve_fused_glu_mul
 from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
@@ -403,6 +404,10 @@ class EPExpertComputeMixin:
         """:meth:`_glu_combine` over a fused ``[gate | up]`` output, in place for a :class:`GluCombine` latch."""
         if isinstance(self._fused_glu_mul, GluCombine):
             return self._fused_glu_mul.packed(gate_up)
+        # A latched module's own packed entry (Inkling 2's softcapped SwiGLU) writes one ``gate_up`` gradient.
+        packed = getattr(getattr(self._fused_glu_mul, "__self__", None), "packed_forward", None)
+        if packed is not None and env_flag("HALO_SWIGLU_PACKED_GRAD"):
+            return packed(gate_up)
         gate, up = gate_up.chunk(2, dim=-1)
         return self._glu_combine(gate, up)
 

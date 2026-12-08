@@ -189,6 +189,16 @@ def _softcapped_swiglu_forward(upstream):
     return forward
 
 
+def _softcapped_swiglu_packed_forward(self, gate_up: torch.Tensor) -> torch.Tensor:
+    """``forward(*gate_up.chunk(2, dim=-1))``, its gradient one ``gate_up``-shaped tensor under the fused kernel; the EP
+    layer's packed combine calls it under ``HALO_SWIGLU_PACKED_GRAD``."""
+    if fused_flag(gate_up) and gate_up.shape[-1] % 2 == 0:
+        from halo.kernels.softcapped_swiglu import softcapped_swiglu_packed  # noqa: PLC0415 - Triton may be missing
+
+        return softcapped_swiglu_packed(gate_up, self.gate_softcap.softcap, self.up_softcap.softcap)
+    return self.forward(*gate_up.chunk(2, dim=-1))
+
+
 def _patch_fused_clip(modeling) -> None:
     """Mini's L2 clips on :func:`l2_clip` and the value norm on :func:`unweighted_rms_norm`, for a head width that is a
     power of two up to 1,024 and a scale of the heads' shape; the upstream forward otherwise."""
@@ -501,6 +511,7 @@ def _patch_module(modeling, prefix: str, decoder_layers: tuple[str, ...]) -> Non
     swiglu = cls("SoftcappedSwiGLU")
     verify_upstream_parameters(swiglu.forward, ("self", "gate", "up"), "_softcapped_swiglu_forward")
     patch_layer_forward(swiglu, _softcapped_swiglu_forward(swiglu.forward))
+    swiglu.packed_forward = _softcapped_swiglu_packed_forward
     patch_layer_forward(router, _router_forward)
     modeling.get_relative_distance = _relative_distance_forward(upstream["relative_distance"])
     patch_layer_forward(cls("BlockAttentionResidual"), _block_attention_residual_forward)
