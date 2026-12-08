@@ -164,7 +164,10 @@ def _bwd_kernel(
     QP: tl.constexpr,
     TILE: tl.constexpr,
     SPLIT: tl.constexpr,
+    ACC: tl.constexpr,
 ):
+    # ACC: ``dblocks`` holds another read's gradient of the same blocks, and each element becomes autograd's sum of the
+    # two (both at the blocks' dtype, added in fp32, rounded once).
     # o_q = sum_b w_bq n_b, n_b = r_b x_b, score_bq = scale n_b . query_q. dw = n . g; ds = w (dw - sum_b w dw);
     # dn_b = sum_q (w_bq g_q + scale ds_bq query_q); dx_b = r_b dn_b - x_b r_b^3 mean(dn_b x_b).
     row = tl.program_id(0).to(tl.int64)
@@ -204,11 +207,12 @@ def _bwd_kernel(
         )
         dx = rstd[:, None] * dn - x * cx[:, None]
         ok = cols[None, :] < hidden
-        tl.store(
-            dblocks_ptr + (row * (NB - 1) + b[:, None]) * hidden + cols[None, :],
-            dx.to(dblocks_ptr.dtype.element_ty),
-            mask=(b[:, None] < NB - 1) & ok,
-        )
+        at = dblocks_ptr + (row * (NB - 1) + b[:, None]) * hidden + cols[None, :]
+        db = dx.to(dblocks_ptr.dtype.element_ty)
+        if ACC:
+            prev = tl.load(at, mask=(b[:, None] < NB - 1) & ok, other=0.0)
+            db = (db.to(tl.float32) + prev.to(tl.float32)).to(dblocks_ptr.dtype.element_ty)
+        tl.store(at, db, mask=(b[:, None] < NB - 1) & ok)
         tl.store(
             dpartial_ptr + row * hidden + cols[None, :] + b[:, None] * 0,
             dx.to(dpartial_ptr.dtype.element_ty),
@@ -249,6 +253,24 @@ def _warps(queries: int) -> int:
     return 4 if queries == 1 else 2
 
 
+class BlockGradPair:
+    """Two reads of one ``blocks`` tensor whose gradients autograd would sum and nothing else adds to: the read run
+    second (the giver, whose backward runs first) hands its ``dblocks`` over in place of returning it, and the first
+    read's backward adds its own into that buffer in its kernel and returns the sum."""
+
+    __slots__ = ("readers", "stash", "taken")
+
+    def __init__(self):
+        self.readers = 0
+        self.stash: torch.Tensor | None = None
+        self.taken = False
+
+    @staticmethod
+    def accepts(blocks: torch.Tensor) -> bool:
+        """At fp32 the in-kernel add could fuse into the gradient's last multiply-add; narrower dtypes round first."""
+        return blocks.dtype in (torch.bfloat16, torch.float16)
+
+
 def _shape(blocks: torch.Tensor, query: torch.Tensor):
     nb, q = blocks.shape[-2] + 1, query.shape[0]
     return nb, q, triton.next_power_of_2(nb), triton.next_power_of_2(q)
@@ -259,9 +281,13 @@ def _pointers(tensors):
     return (*tensors, *tensors[:1] * (4 - len(tensors)))
 
 
-def _read_forward(ctx, blocks, partial, query, eps, split: bool):
+def _read_forward(ctx, blocks, partial, query, eps, split: bool, pair=None):
     blocks, partial, query = blocks.contiguous(), partial.contiguous(), query.contiguous()
     ctx.eps = eps
+    ctx.pair, ctx.gives = pair, False
+    if pair is not None:
+        pair.readers += 1
+        ctx.gives = pair.readers == 2
     ctx.save_for_backward(blocks, partial, query)
     hidden = partial.shape[-1]
     nb, q, nbp, qp = _shape(blocks, query)
@@ -294,7 +320,14 @@ def _read_backward(ctx, grads, split: bool):
     nb, q, nbp, qp = _shape(blocks, query)
     # An output that took no gradient takes zeros, as unbind's backward gives it.
     grads = [torch.zeros_like(partial, dtype=torch.float32) if g is None else g.contiguous() for g in grads]
-    dblocks, dpartial = torch.empty_like(blocks), torch.empty_like(partial)
+    pair = ctx.pair
+    accumulate = pair is not None and not ctx.gives and pair.stash is not None
+    dblocks = pair.stash if accumulate else torch.empty_like(blocks)
+    if accumulate:
+        pair.stash = None
+    if pair is not None and not ctx.gives:
+        pair.taken = True
+    dpartial = torch.empty_like(partial)
     coeff = torch.empty(rows, nbp, qp, device=partial.device, dtype=torch.float32)
     _bwd_kernel[(rows,)](
         *_pointers(grads),
@@ -313,15 +346,18 @@ def _read_backward(ctx, grads, split: bool):
         qp,
         _TILE,
         split,
+        accumulate,
         num_warps=_warps(q),
     )
+    if ctx.gives and not pair.taken:
+        pair.stash, dblocks = dblocks, None
     if uses_fewer_kernels() and not ctx.needs_input_grad[2]:
-        return dblocks, dpartial, None, None
+        return dblocks, dpartial, None, None, None
     parts = torch.empty(_ROW_GROUPS, qp, hidden, device=partial.device, dtype=torch.float32)
     _dquery_kernel[(triton.cdiv(hidden, _TILE), _ROW_GROUPS)](
         blocks, partial, coeff, parts, rows, hidden, nb, nbp, qp, _TILE, _ROW_GROUPS, num_warps=_warps(q)
     )
-    return dblocks, dpartial, parts.sum(0)[:q], None
+    return dblocks, dpartial, parts.sum(0)[:q], None, None
 
 
 class AttentionResidualRead(torch.autograd.Function):
@@ -329,8 +365,8 @@ class AttentionResidualRead(torch.autograd.Function):
     ``blocks`` ``[..., n, hidden]`` and ``partial`` ``[..., hidden]``, scores scaled by ``hidden ** -0.5``."""
 
     @staticmethod
-    def forward(ctx, blocks, partial, query, eps):
-        return _read_forward(ctx, blocks, partial, query, eps, False)[0]
+    def forward(ctx, blocks, partial, query, eps, pair=None):
+        return _read_forward(ctx, blocks, partial, query, eps, False, pair)[0]
 
     @staticmethod
     @once_differentiable
@@ -344,8 +380,8 @@ class AttentionResidualReadSplit(torch.autograd.Function):
     own pointer. Same values, bit for bit."""
 
     @staticmethod
-    def forward(ctx, blocks, partial, query, eps):
-        return tuple(_read_forward(ctx, blocks, partial, query, eps, True))
+    def forward(ctx, blocks, partial, query, eps, pair=None):
+        return tuple(_read_forward(ctx, blocks, partial, query, eps, True, pair))
 
     @staticmethod
     @once_differentiable

@@ -11,6 +11,7 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from torch.utils.weak import WeakIdKeyDictionary
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
@@ -44,6 +45,9 @@ UPSTREAM_MESSAGE_ATTENTION_RESIDUAL_FORWARD = inkling2_loop_modeling.Inkling2Loo
 # whether a row restarts.
 _CROSSING_TAPS_ATTR = "_inkling2_crossing_taps"
 _RESTARTS_ATTR = "_inkling2_restarts"
+
+# Block states -> the read pair a checkpoint recompute's first read of them opened (``HALO_RESID_READ_DBLOCK_ACCUM``).
+open_block_read_pairs = WeakIdKeyDictionary()
 
 
 def _router_forward(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -83,6 +87,26 @@ def _fuses_read(block_states, partial, queries) -> bool:
     )
 
 
+def _block_read_pair(block_states):
+    """The pair this read joins under ``HALO_RESID_READ_DBLOCK_ACCUM``, else ``None``. Only inside a checkpoint's
+    recompute, where the block states are made for the one layer call and its two block reads are their only
+    consumers, is autograd's sum of their gradients a sum of exactly those two."""
+    from halo.kernels.inkling2_residual_read import BlockGradPair  # noqa: PLC0415 - Triton may be missing
+
+    if not (
+        env_flag("HALO_RESID_READ_DBLOCK_ACCUM")
+        and block_states.requires_grad
+        and torch.is_grad_enabled()
+        and in_backward_pass()
+        and BlockGradPair.accepts(block_states)
+    ):
+        return None
+    pair = open_block_read_pairs.pop(block_states, None)
+    if pair is None:
+        pair = open_block_read_pairs[block_states] = BlockGradPair()
+    return pair
+
+
 def _block_attention_residual_forward(self, block_states, partial_block_states):
     """Each position's queries attend over its block states, as two matmuls and a softmax over the blocks. Under SDPA the
     memory-efficient kernel's backward holds a gradient tile of a whole query block per position, three times this peak
@@ -96,10 +120,11 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
             split_read_enabled,
         )
 
+        pair = _block_read_pair(block_states)
         if queries.shape[0] > 1 and split_read_enabled():
             # One output per query: nothing to unbind, so backward stacks no gradient.
-            return AttentionResidualReadSplit.apply(block_states, partial_block_states, queries, self.norm.eps)
-        read = AttentionResidualRead.apply(block_states, partial_block_states, queries, self.norm.eps)
+            return AttentionResidualReadSplit.apply(block_states, partial_block_states, queries, self.norm.eps, pair)
+        read = AttentionResidualRead.apply(block_states, partial_block_states, queries, self.norm.eps, pair)
         # One query: a squeeze's backward is a view, where unbind's stacks a copy of the gradient.
         if queries.shape[0] == 1 and env_flag("HALO_RESID_READ_NO_UNBIND", True):
             return (read.squeeze(-2),)
