@@ -13,7 +13,7 @@ def _policy(saved: dict[int, int]) -> SkipRecompute:
     policy = SkipRecompute.__new__(SkipRecompute)
     policy.layers = [GradientCheckpointingLayer() for _ in range(4)]
     policy.saved = saved
-    policy.unchecked, policy.plans, policy.disabled = set(), {}, False
+    policy.unchecked, policy.plans, policy.disabled, policy.refining = set(), {}, False, False
     return policy
 
 
@@ -235,6 +235,80 @@ def test_a_change_between_plain_and_full_graphs_frees_the_pools(monkeypatch):
     assert len(released) == 1
     policy._graphs(False)
     assert len(released) == 2 and not skip_recompute.full_graphs[0] and not skip_recompute.auto_graphs[0]
+
+
+def test_a_real_peak_unchecks_the_smallest_still_checked_layers_that_fit_the_room_it_leaves(monkeypatch):
+    """The B300 case: 16 GiB slack, a 236 GiB measuring peak; the real step peaks 16 GiB lower than it plus its sets."""
+    monkeypatch.setenv("HALO_SKIP_SLACK_GIB", "16")
+    total = 268 * _GIB  # budget 252 GiB
+    policy = _policy({0: 19 * _GIB, 1: 5 * _GIB, 2: 4 * _GIB, 3: 30 * _GIB})
+    policy._decide(peak=236 * _GIB, total=total)
+    assert policy.unchecked == {1, 2}  # 16 GiB of room: 4 + 5, not 19
+    policy.refining = True
+    policy._refine(peak=(236 - 16 + 9) * _GIB, total=total)  # 23 GiB of room now
+    assert policy.unchecked == {0, 1, 2} and policy.refining  # 19 fits, 30 does not
+    policy._refine(peak=(236 - 16 + 28) * _GIB, total=total)  # 4 GiB of room
+    assert policy.unchecked == {0, 1, 2} and not policy.refining
+    policy._refine(peak=260 * _GIB, total=total)  # over the budget: nothing is taken back or added
+    assert policy.unchecked == {0, 1, 2}
+
+
+def _explicit_run(monkeypatch, real_peak, peaks):
+    """An explicit skip run on a 268 GiB card with a 16 GiB slack; ``peaks`` are what each step's peak reads."""
+    _cuda(monkeypatch)
+    monkeypatch.setenv("HALO_SKIP_RECOMPUTE", "1")
+    monkeypatch.setenv("HALO_SKIP_SLACK_GIB", "16")
+    monkeypatch.delenv("HALO_FULL_LAYER_GRAPHS", raising=False)
+    if real_peak is None:
+        monkeypatch.delenv("HALO_SKIP_REAL_PEAK", raising=False)
+    else:
+        monkeypatch.setenv("HALO_SKIP_REAL_PEAK", real_peak)
+    monkeypatch.setattr(skip_recompute, "release_layer_cuda_graphs", lambda layers: None)
+    resets = []
+    monkeypatch.setattr(torch.cuda, "reset_peak_memory_stats", lambda *a: resets.append(1))
+    monkeypatch.setattr(torch.cuda, "max_memory_allocated", lambda *a: peaks.pop(0))
+    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda *a: type("P", (), {"total_memory": 268 * _GIB}))
+    policy = _policy({})
+    policy._wrapped, policy.measured_tokens, policy.measuring = True, 0, False
+    for layer in policy.layers:
+        layer.gradient_checkpointing = True
+    sizes = {0: 19 * _GIB, 1: 5 * _GIB, 2: 4 * _GIB, 3: 30 * _GIB}
+
+    def step():
+        if policy.measuring:
+            policy.saved.update(sizes)
+        return "loss"
+
+    return policy, step, resets
+
+
+@pytest.mark.parametrize("real_peak", [None, "0", "1"])
+def test_only_the_switch_resizes_the_plan_and_only_from_a_step_of_the_measured_size(monkeypatch, real_peak):
+    peaks = [236 * _GIB, 229 * _GIB, 248 * _GIB]
+    policy, step, resets = _explicit_run(monkeypatch, real_peak, peaks)
+    assert policy.run(step, 4096, lambda: None) == "loss"  # measuring step
+    assert policy.unchecked == {1, 2}
+    assert policy.run(step, 2048, lambda: None) == "loss"  # smaller: its peak says nothing of the largest step
+    assert policy.unchecked == {1, 2} and len(resets) == 1
+    policy.run(step, 4096, lambda: None)
+    on = real_peak == "1"
+    assert policy.unchecked == ({0, 1, 2} if on else {1, 2})
+    policy.run(step, 4096, lambda: None)  # 4 GiB of room: nothing more, and no more re-planning
+    policy.run(step, 4096, lambda: None)
+    assert len(resets) == (3 if on else 1)
+    assert [layer.gradient_checkpointing for layer in policy.layers] == [not on, False, False, True]
+
+
+def test_a_resized_plan_that_runs_out_of_memory_is_redone_fully_checkpointed(monkeypatch):
+    peaks = [236 * _GIB, 229 * _GIB]
+    policy, step, _ = _explicit_run(monkeypatch, "1", peaks)
+    policy.run(step, 4096, lambda: None)
+    policy.run(step, 4096, lambda: None)
+    assert policy.unchecked == {0, 1, 2}
+    failing, calls = _step_that_runs_out_of_memory(1)
+    assert policy.run(failing, 4096, lambda: None) == "loss"
+    assert len(calls) == 2 and policy.disabled
+    assert all(layer.gradient_checkpointing for layer in policy.layers)
 
 
 if __name__ == "__main__":
