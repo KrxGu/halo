@@ -15,7 +15,7 @@ import torch
 from torch.utils.checkpoint import set_checkpoint_early_stop
 from transformers.modeling_layers import GradientCheckpointingLayer
 
-from halo.env import env_flag, env_str, parse_flag
+from halo.env import env_flag, env_float, env_str, parse_flag
 from halo.models.gradient_checkpointing import in_backward_pass, sizing_kept_sets
 from halo.models.gradient_checkpointing_plan import plan_layers
 from halo.models.layer_cuda_graphs import auto_graphs, release_layer_cuda_graphs
@@ -25,6 +25,7 @@ logger = logging.getLogger(__name__)
 
 # Device share the peak plus the saved sets may fill; the rest is the allocator's fragmentation and non-torch memory.
 BUDGET_FRACTION = 0.8
+_GIB = 1 << 30
 
 
 # A graphed step may be at most this factor slower than the best skip step and still be kept: it needs less CPU.
@@ -40,6 +41,14 @@ def step_speedups_auto() -> bool:
     if explicit or (choice and parse_flag(choice) is False):
         return False
     return torch.cuda.is_available() and get_global_world_size() == 1
+
+
+def skip_budget(total: int) -> int:
+    """The device bytes the measured peak plus the saved sets may fill: ``HALO_SKIP_SLACK_GIB`` above zero leaves that
+    many GiB of ``total`` free, which holds on a large card where a fixed share of it would idle tens of GiB; unset,
+    ``BUDGET_FRACTION`` of it."""
+    slack = env_float("HALO_SKIP_SLACK_GIB", 0.0)
+    return int(total - slack * _GIB) if slack > 0 else int(total * BUDGET_FRACTION)
 
 
 def skip_recompute_enabled() -> bool:
@@ -148,7 +157,7 @@ class SkipRecompute:
         auto_graphs[0] = on and step_speedups_auto()
 
     def _decide(self, peak: int, total: int) -> None:
-        budget = self.free = int(total * BUDGET_FRACTION) - peak
+        budget = self.free = skip_budget(total) - peak
         self.unchecked = set()
         for index in sorted(self.saved, key=self.saved.get):
             if self.saved[index] > budget:
