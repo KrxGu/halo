@@ -126,7 +126,7 @@ def softcapped_head_logits(head: nn.Module, hidden: torch.Tensor, softcap: nn.Mo
     ``HALO_HEAD_FUSED_SOFTCAP`` a head on the padded matmuls runs :class:`_PaddedSoftcapHeadLinear`, bit for bit the
     same logits and hidden-state gradient."""
     if (
-        env_flag("HALO_HEAD_FUSED_SOFTCAP")
+        env_flag("HALO_HEAD_FUSED_SOFTCAP", True)
         and getattr(head.forward, "__func__", None) is _padded_forward
         and _pads(head, hidden)
     ):
