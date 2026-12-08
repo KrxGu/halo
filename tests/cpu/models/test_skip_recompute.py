@@ -241,6 +241,7 @@ def test_a_change_between_plain_and_full_graphs_frees_the_pools(monkeypatch):
 def test_a_real_peak_unchecks_the_smallest_still_checked_layers_that_fit_the_room_it_leaves(monkeypatch):
     """The B300 case: 16 GiB slack, a 236 GiB measuring peak; the real step peaks 16 GiB lower than it plus its sets."""
     monkeypatch.setenv("HALO_SKIP_SLACK_GIB", "16")
+    monkeypatch.setenv("HALO_SKIP_REAL_PEAK_SLACK_GIB", "16")  # the re-plan's own default slack is tested below
     monkeypatch.setenv("HALO_SKIP_REAL_PEAK_FILL", "1")  # the whole room; the default share is tested below
     total = 268 * _GIB  # budget 252 GiB
     policy = _policy({0: 19 * _GIB, 1: 5 * _GIB, 2: 4 * _GIB, 3: 30 * _GIB})
@@ -256,11 +257,13 @@ def test_a_real_peak_unchecks_the_smallest_still_checked_layers_that_fit_the_roo
 
 
 @pytest.mark.parametrize(
-    ("fill", "unchecked"), [(None, {1, 2}), ("0.8", {1, 2}), ("0.9", {0, 1, 2}), ("2", {0, 1, 2})]
+    ("fill", "unchecked"), [(None, {0, 1, 2}), ("0.8", {1, 2}), ("0.9", {0, 1, 2}), ("2", {0, 1, 2})]
 )
 def test_a_re_plan_fills_only_its_share_of_the_room_a_real_step_leaves(monkeypatch, fill, unchecked):
-    """23 GiB of room: 0.8 of it (18.4) leaves the 19 GiB layer checked, 0.9 (20.7) takes it; above 1 is clamped."""
+    """23 GiB of room: 0.8 of it (18.4) leaves the 19 GiB layer checked, 0.9 (20.7) and the default 0.95 (21.85) take
+    it; above 1 is clamped."""
     monkeypatch.setenv("HALO_SKIP_SLACK_GIB", "16")
+    monkeypatch.setenv("HALO_SKIP_REAL_PEAK_SLACK_GIB", "16")
     if fill is None:
         monkeypatch.delenv("HALO_SKIP_REAL_PEAK_FILL", raising=False)
     else:
@@ -281,12 +284,49 @@ def test_a_re_plan_with_a_fill_of_zero_adds_nothing(monkeypatch):
     assert policy.unchecked == {1} and not policy.refining and policy.last_good is None
 
 
+@pytest.mark.parametrize(
+    ("slack", "fill", "unchecked"),
+    [(None, None, {0, 1, 2}), ("16", None, {1, 2}), (None, "0.8", {1, 2}), ("0", None, {0, 1, 2})],
+)
+def test_a_re_plan_leaves_8_gib_free_and_fills_95_percent_by_default(monkeypatch, slack, fill, unchecked):
+    """A real step peaking at 239 of 268 GiB leaves 21 GiB under the re-plan's default 8 GiB slack; 0.95 of it (19.95)
+    takes the 19 GiB layer. The first plan's 16 GiB slack (13 GiB of room) or a 0.8 fill (16.8) would not."""
+    monkeypatch.delenv("HALO_SKIP_SLACK_GIB", raising=False)
+    for name, value in (("HALO_SKIP_REAL_PEAK_SLACK_GIB", slack), ("HALO_SKIP_REAL_PEAK_FILL", fill)):
+        if value is None:
+            monkeypatch.delenv(name, raising=False)
+        else:
+            monkeypatch.setenv(name, value)
+    policy = _policy({0: 19 * _GIB, 1: 5 * _GIB, 2: 4 * _GIB, 3: 30 * _GIB})
+    policy.unchecked, policy.refining = {1, 2}, True
+    policy._refine(peak=239 * _GIB, total=268 * _GIB)
+    assert policy.unchecked == unchecked
+    assert policy.last_good == ({1, 2} if unchecked != {1, 2} else None)
+
+
+def test_the_first_plan_keeps_its_16_gib_slack_whatever_the_re_plan_slack(monkeypatch):
+    monkeypatch.delenv("HALO_SKIP_SLACK_GIB", raising=False)
+    monkeypatch.setenv("HALO_SKIP_REAL_PEAK_SLACK_GIB", "0")
+    policy = _policy({0: 19 * _GIB, 1: 5 * _GIB, 2: 4 * _GIB, 3: 30 * _GIB})
+    policy._decide(peak=236 * _GIB, total=268 * _GIB)
+    assert policy.free == 16 * _GIB and policy.unchecked == {1, 2}  # 9 of 16 GiB taken; 19 does not fit
+
+
+def test_the_re_plan_budget_is_never_below_the_first_plans(monkeypatch):
+    monkeypatch.setenv("HALO_SKIP_SLACK_GIB", "4")
+    monkeypatch.delenv("HALO_SKIP_REAL_PEAK_SLACK_GIB", raising=False)
+    assert skip_recompute.real_peak_budget(268 * _GIB) == skip_recompute.skip_budget(268 * _GIB) == 264 * _GIB
+    monkeypatch.delenv("HALO_SKIP_SLACK_GIB", raising=False)
+    assert skip_recompute.real_peak_budget(268 * _GIB) == 260 * _GIB
+
+
 def _explicit_run(monkeypatch, real_peak, peaks):
     """An explicit skip run on a 268 GiB card with a 16 GiB slack; ``peaks`` are what each step's peak reads."""
     _cuda(monkeypatch)
     monkeypatch.setenv("HALO_SKIP_RECOMPUTE", "1")
     monkeypatch.setenv("HALO_SKIP_SLACK_GIB", "16")
     monkeypatch.delenv("HALO_SKIP_REAL_PEAK_FILL", raising=False)
+    monkeypatch.delenv("HALO_SKIP_REAL_PEAK_SLACK_GIB", raising=False)
     monkeypatch.delenv("HALO_FULL_LAYER_GRAPHS", raising=False)
     if real_peak is None:
         monkeypatch.delenv("HALO_SKIP_REAL_PEAK", raising=False)
@@ -313,7 +353,7 @@ def _explicit_run(monkeypatch, real_peak, peaks):
 
 @pytest.mark.parametrize("real_peak", [None, "0", "1"])
 def test_only_the_switch_resizes_the_plan_and_only_from_a_step_of_the_measured_size(monkeypatch, real_peak):
-    peaks = [236 * _GIB, 225 * _GIB, 248 * _GIB]  # 27 GiB of room, then 4: 0.8 of each takes 19, then nothing
+    peaks = [236 * _GIB, 225 * _GIB, 248 * _GIB]  # 35 GiB of room, then 12: 0.95 of each takes 19, then not 30
     policy, step, resets = _explicit_run(monkeypatch, real_peak, peaks)
     assert policy.run(step, 4096, lambda: None) == "loss"  # measuring step
     assert policy.unchecked == {1, 2}

@@ -7,8 +7,8 @@ unchecked and replays them as per-call graphs, so no layer's forward runs twice 
 ``HALO_SKIP_REAL_PEAK`` (on by default; ``0`` turns it off) sizes the plan again from each eager skip step at the measured size: the
 measuring step keeps every recompute's whole set and peaks above a real step (236 against 219.9 GiB at 4,096 x 12 on
 a B300), so the room a real step leaves is spent on more layers, smallest first, until a step adds none. Only
-``HALO_SKIP_REAL_PEAK_FILL`` of that room (0.8 by default) is filled, so fragmentation cannot push a step over;
-a re-planned step that still runs out of memory is redone fully checkpointed and the plan rolls back to the last one
+``HALO_SKIP_REAL_PEAK_FILL`` of that room (0.95 by default) under a slack of its own, ``HALO_SKIP_REAL_PEAK_SLACK_GIB``
+(8 GiB by default, against the first plan's 16), is filled; a re-planned step that still runs out of memory is redone fully checkpointed and the plan rolls back to the last one
 a step ran under, rather than turning the policy off."""
 
 from __future__ import annotations
@@ -43,7 +43,10 @@ BUDGET_FRACTION = 0.8
 DEFAULT_SKIP_SLACK_GIB = 16.0
 _GIB = 1 << 30
 # Share of the room a real step leaves that a re-plan may fill (``HALO_SKIP_REAL_PEAK_FILL``).
-DEFAULT_REAL_PEAK_FILL = 0.8
+DEFAULT_REAL_PEAK_FILL = 0.95
+# GiB a re-plan leaves free (``HALO_SKIP_REAL_PEAK_SLACK_GIB``): less than the first plan's, since a re-planned step
+# that runs out of memory rolls back instead of turning the policy off.
+DEFAULT_REAL_PEAK_SLACK_GIB = 8.0
 
 
 # A graphed step may be at most this factor slower than the best skip step and still be kept: it needs less CPU.
@@ -82,6 +85,13 @@ def real_peak_enabled() -> bool:
 def real_peak_fill() -> float:
     """Share of the measured room a re-plan fills, clamped to [0, 1]."""
     return min(max(env_float("HALO_SKIP_REAL_PEAK_FILL", DEFAULT_REAL_PEAK_FILL), 0.0), 1.0)
+
+
+def real_peak_budget(total: int) -> int:
+    """The device bytes a re-planned step's peak may reach: ``HALO_SKIP_REAL_PEAK_SLACK_GIB`` free (``0`` none), and
+    never less than the first plan's ``skip_budget``."""
+    slack = max(env_float("HALO_SKIP_REAL_PEAK_SLACK_GIB", DEFAULT_REAL_PEAK_SLACK_GIB), 0.0)
+    return max(int(total - slack * _GIB), skip_budget(total))
 
 
 def skip_recompute_enabled() -> bool:
@@ -239,10 +249,10 @@ class SkipRecompute:
 
     def _refine(self, peak: int, total: int) -> None:
         """A real step's ``peak`` holds the unchecked layers' sets already; one more set adds at most its size, so the
-        layers still checked whose sets fit ``real_peak_fill()`` of the budget less that peak are unchecked too,
+        layers still checked whose sets fit ``real_peak_fill()`` of ``real_peak_budget`` less that peak are unchecked too,
         smallest first. The plan this step ran under is kept: a step that then runs out of memory is redone
         checkpointed and rolls back to it."""
-        room = int(max(skip_budget(total) - peak, 0) * real_peak_fill())
+        room = int(max(real_peak_budget(total) - peak, 0) * real_peak_fill())
         added = set()
         for index in sorted(set(self.saved) - self.unchecked, key=self.saved.get):
             if self.saved[index] > room:
