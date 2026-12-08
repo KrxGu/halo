@@ -402,8 +402,8 @@ def _logits_launch(kernel, source, table, out, tokens, length, heads, ring):
 
 
 def skewed_logits_fit(states: torch.Tensor, proj: torch.Tensor) -> bool:
-    """Whether :func:`skewed_relative_logits` takes these: the states and the fixed ``proj`` of one dtype, ``d_rel`` a
-    power of two of at least 16, and the extent within the ring."""
+    """Whether :func:`skewed_relative_logits` takes these: the states and a ``proj`` that takes no gradient of one dtype,
+    and ``d_rel`` a power of two of at least 16."""
     d_rel = proj.shape[0]
     return (
         not proj.requires_grad
@@ -457,7 +457,8 @@ def skewed_relative_logits(states: torch.Tensor, proj: torch.Tensor) -> torch.Te
 class RelativeAttention(torch.autograd.Function):
     """``q`` ``[B, H, L, D]``, ``k``/``v`` ``[B, KV, L, D]`` contiguous, ``bias`` ``[B, H, L, E]`` with a contiguous last
     axis, ``sinks`` ``[B, H, L, 1]``, ``first``/``last``/``valid`` int32 ``[B, L]``. Returns the output ``[B, L, H, D]``,
-    each softmax taken over its keys and its sink."""
+    each softmax taken over its keys and its sink. A ``bias`` from :func:`skewed_relative_logits` arrives with its
+    ``skewed_extent`` and is read as it is, and its gradient returns skewed."""
 
     @staticmethod
     def forward(ctx, q, k, v, bias, sinks, first, last, valid, scale, rebuild=None, skewed_extent=None):
