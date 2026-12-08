@@ -14,7 +14,7 @@ import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
 
 from halo.env import env_flag
-from halo.kernels.fused_flag import fused_flag
+from halo.kernels.fused_flag import fused_flag, uses_lean_copies
 from halo.kernels.unweighted_rms_norm import unweighted_rms_norm
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.gradient_checkpointing import in_backward_pass, patch_layer_forward, sizing_kept_sets
@@ -112,7 +112,11 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
 
         gate_hidden_states = self.down_proj(
             GateInput.apply(hidden_states, message, self.norm.eps, self.down_proj.weight.dtype)
-        ).float()
+        )
+        weight_dtypes = {self.forget_gate_proj.weight.dtype, self.message_gate_proj.weight.dtype}
+        # An fp32 round trip of a state that returns to its own dtype changes no value.
+        if not (uses_lean_copies() and weight_dtypes == {gate_hidden_states.dtype}):
+            gate_hidden_states = gate_hidden_states.float()
         forget = self.forget_gate_proj(gate_hidden_states.to(self.forget_gate_proj.weight.dtype))
         gain = self.message_gate_proj(gate_hidden_states.to(self.message_gate_proj.weight.dtype))
         return gate_mix(hidden_states, message, forget, gain)
