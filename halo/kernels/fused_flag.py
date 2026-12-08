@@ -46,4 +46,4 @@ def uses_fewer_kernels() -> bool:
 
 
 def uses_fast_upcast() -> bool:
-    return env_flag("HALO_FAST_UPCAST", False)
+    return env_flag("HALO_FAST_UPCAST", True)
