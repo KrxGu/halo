@@ -16,7 +16,7 @@ from halo.model_loading.liger.cross_entropy import fused_head_ce_sum
 from halo.models.graded_head import head_loss
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.head_transform import resolve_head_transform
-from halo.models.padded_head import install_padded_head
+from halo.models.padded_head import install_padded_head, softcapped_head_logits
 from halo.models.upstream.upstream_guard import verify_upstream_parameters
 
 # Rows per chunk of the head when HALO_HEAD_CHUNK_ROWS is unset (the B300's measured setting).
@@ -73,7 +73,7 @@ def _fused_head_loss_forward(upstream, output_class):
             denominator = supervised.sum().clamp_min(1)
         if scored_here:
             loss, correct = head_loss(
-                lambda rows: self.logit_softcap(head(rows).float()),
+                lambda rows: softcapped_head_logits(head, rows, self.logit_softcap),
                 hidden,
                 shift_labels,
                 denominator,

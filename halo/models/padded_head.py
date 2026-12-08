@@ -10,6 +10,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.env import env_flag
+from halo.kernels.head_softcap import softcap_backward, softcap_forward
 
 _ALIGN = 64
 # Rows of the gradient copied into the padded layout at once: a plane of this many rows by the padded width.
@@ -48,6 +49,36 @@ class _PaddedHeadLinear(torch.autograd.Function):
         return grad_hidden.view(*grad.shape[:-1], -1), None, None
 
 
+class _PaddedSoftcapHeadLinear(torch.autograd.Function):
+    """``tanh((hidden @ weight.T).float() / cap) * cap``, the padded head and its logit softcap, with the softcap's
+    passes fused into one kernel per direction. Saves the bf16 plane instead of the fp32 tanh; the backward writes the
+    bf16 gradient into the padded chunk the matmul reads, so its bits and chunking are :class:`_PaddedHeadLinear`'s."""
+
+    @staticmethod
+    def forward(ctx, hidden: torch.Tensor, padded_weight: torch.Tensor, columns: int, cap: float) -> torch.Tensor:
+        lead = hidden.shape[:-1]
+        plane = torch.mm(hidden.reshape(-1, hidden.shape[-1]), padded_weight.t())
+        ctx.save_for_backward(padded_weight, plane)
+        ctx.cap, ctx.hidden_dtype = cap, hidden.dtype
+        return softcap_forward(plane, columns, cap).view(*lead, columns)
+
+    @staticmethod
+    def backward(ctx, grad: torch.Tensor):
+        padded_weight, plane = ctx.saved_tensors
+        flat = grad.reshape(-1, grad.shape[-1]).contiguous()
+        rows = flat.shape[0]
+        grad_hidden = torch.empty(rows, padded_weight.shape[1], dtype=ctx.hidden_dtype, device=grad.device)
+        chunk = torch.empty(
+            min(rows, _BACKWARD_CHUNK_ROWS), padded_weight.shape[0], dtype=padded_weight.dtype, device=grad.device
+        )
+        for start in range(0, rows, _BACKWARD_CHUNK_ROWS):
+            stop = min(start + _BACKWARD_CHUNK_ROWS, rows)
+            part = chunk[: stop - start]
+            softcap_backward(plane[start:stop], flat[start:stop], ctx.cap, part)
+            torch.mm(part, padded_weight, out=grad_hidden[start:stop])
+        return grad_hidden.view(*grad.shape[:-1], -1), None, None, None
+
+
 def _padded_weight(head: nn.Linear) -> torch.Tensor:
     """The head's weight as the first rows of a zero-padded storage, which ``head.weight`` stays a view of, so the weight
     is held once. Done at the first use, and again if a cast or load replaced the parameter's storage."""
@@ -62,9 +93,9 @@ def _padded_weight(head: nn.Linear) -> torch.Tensor:
     return weight.detach().as_strided((padded, width), (width, 1), weight.storage_offset())
 
 
-def _padded_forward(head: nn.Linear, hidden: torch.Tensor) -> torch.Tensor:
+def _pads(head: nn.Linear, hidden: torch.Tensor) -> bool:
     weight = head.weight
-    if (
+    return not (
         not env_flag("HALO_PAD_HEAD", True)
         or weight.requires_grad
         or head.bias is not None
@@ -74,9 +105,13 @@ def _padded_forward(head: nn.Linear, hidden: torch.Tensor) -> torch.Tensor:
         or hidden.dtype != weight.dtype
         or torch.is_autocast_enabled()
         or padded_width(weight.shape[0]) == weight.shape[0]
-    ):
-        return F.linear(hidden, weight, head.bias)
-    return _PaddedHeadLinear.apply(hidden, _padded_weight(head), weight.shape[0])
+    )
+
+
+def _padded_forward(head: nn.Linear, hidden: torch.Tensor) -> torch.Tensor:
+    if not _pads(head, hidden):
+        return F.linear(hidden, head.weight, head.bias)
+    return _PaddedHeadLinear.apply(hidden, _padded_weight(head), head.weight.shape[0])
 
 
 def install_padded_head(head: nn.Module) -> None:
@@ -84,3 +119,17 @@ def install_padded_head(head: nn.Module) -> None:
     head of the run dtype and an unaligned width), else the ordinary linear. ``HALO_PAD_HEAD=0`` turns it off."""
     if isinstance(head, nn.Linear) and type(head).forward is nn.Linear.forward and "forward" not in vars(head):
         head.forward = types.MethodType(_padded_forward, head)
+
+
+def softcapped_head_logits(head: nn.Module, hidden: torch.Tensor, softcap: nn.Module) -> torch.Tensor:
+    """``softcap(head(hidden).float())`` for a ``tanh(x / cap) * cap`` softcap module holding ``softcap.softcap``. Under
+    ``HALO_HEAD_FUSED_SOFTCAP`` a head on the padded matmuls runs :class:`_PaddedSoftcapHeadLinear`, bit for bit the
+    same logits and hidden-state gradient."""
+    if (
+        env_flag("HALO_HEAD_FUSED_SOFTCAP")
+        and getattr(head.forward, "__func__", None) is _padded_forward
+        and _pads(head, hidden)
+    ):
+        cap = float(softcap.softcap)
+        return _PaddedSoftcapHeadLinear.apply(hidden, _padded_weight(head), head.weight.shape[0], cap)
+    return softcap(head(hidden).float())
