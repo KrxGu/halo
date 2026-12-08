@@ -90,7 +90,11 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     if _fuses_read(block_states, partial_block_states, queries):
         from halo.kernels.inkling2_residual_read import AttentionResidualRead  # noqa: PLC0415 - Triton may be missing
 
-        return AttentionResidualRead.apply(block_states, partial_block_states, queries, self.norm.eps).unbind(-2)
+        read = AttentionResidualRead.apply(block_states, partial_block_states, queries, self.norm.eps)
+        # One query: a squeeze's backward is a view, where unbind's stacks a copy of the gradient.
+        if queries.shape[0] == 1 and env_flag("HALO_RESID_READ_NO_UNBIND"):
+            return (read.squeeze(-2),)
+        return read.unbind(-2)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2)
     stacked_states = self.norm(stacked_states.float())
     hidden_size = stacked_states.shape[-1]

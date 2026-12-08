@@ -1,5 +1,6 @@
 """Bit-equality of the copy-sparing switches, on against off: ``HALO_SWIGLU_PACKED_GRAD`` (the EP layer's packed
-SwiGLU combine writes one ``gate_up`` gradient instead of two halves autograd concatenates)."""
+SwiGLU combine writes one ``gate_up`` gradient instead of two halves autograd concatenates) and
+``HALO_RESID_READ_NO_UNBIND`` (a one-query residual read is squeezed, not unbound, so its backward stacks no copy)."""
 
 from __future__ import annotations
 
@@ -12,6 +13,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as loop_modeling
 
 from halo.distributed.expert_parallel.moe_layer.compute import EPExpertComputeMixin
 from halo.models.families import inkling2 as family
+from tests.common.inkling2 import tiny_inkling2_loop_config
 from tests.common.repo import probe_findings
 
 _MARKER = "PACKED_GRAD_FINDINGS:"
@@ -90,6 +92,45 @@ def swiglu_packed_findings(dtype_name: str) -> list[str]:
     return found
 
 
+def residual_read_findings(dtype_name: str) -> list[str]:
+    """In the interpreter: the block read at one and at three queries, switch on against off: outputs and the
+    gradients of the states and queries ``torch.equal``, and no unbind node on the one-query output with it on."""
+    family.apply_inkling2_patches()
+    _bool_masks()
+    dtype, found = getattr(torch, dtype_name), []
+    torch.manual_seed(0)
+    config = tiny_inkling2_loop_config().text_config
+    hidden = config.hidden_size
+    for queries in (1, 3):
+        read = loop_modeling.Inkling2LoopBlockAttentionResidual(config, queries)
+        read.query.data.normal_(0.0, 0.5)
+        for blocks in (1, 4):
+            inputs = [torch.randn(2, 3, blocks, hidden).to(dtype), torch.randn(2, 3, hidden).to(dtype)]
+            runs = {}
+            for value in ("0", "1"):
+                read.query.grad = None
+                os.environ["HALO_RESID_READ_NO_UNBIND"] = value
+                try:
+                    leaves = [t.detach().clone().requires_grad_() for t in inputs]
+                    outs = family._block_attention_residual_forward(read, *leaves)
+                    out = torch.stack(outs)
+                    (out.float() * torch.linspace(-1, 1, out.numel()).reshape(out.shape)).sum().backward()
+                    runs[value] = (out.detach(), [t.grad for t in leaves], read.query.grad.clone(), outs[0].grad_fn)
+                finally:
+                    os.environ.pop("HALO_RESID_READ_NO_UNBIND", None)
+            (want, want_grads, want_query, _), (got, got_grads, got_query, got_fn) = runs["0"], runs["1"]
+            label = f"{dtype_name} queries={queries} blocks={blocks}"
+            if not (
+                torch.equal(got, want)
+                and all(torch.equal(a, b) for a, b in zip(got_grads, want_grads, strict=True))
+                and torch.equal(got_query, want_query)
+            ):
+                found.append(f"{label}: outputs or gradients differ")
+            if (queries == 1) == ("Unbind" in type(got_fn).__name__):
+                found.append(f"{label}: switch on ran {type(got_fn).__name__}")
+    return found
+
+
 def _findings(check: str, arg: str) -> list[str]:
     return probe_findings(_PROBE.format(check=check, args=repr(arg)), _MARKER)
 
@@ -97,6 +138,11 @@ def _findings(check: str, arg: str) -> list[str]:
 @pytest.mark.parametrize("dtype_name", ["float32", "bfloat16"])
 def test_the_packed_swiglu_gradient_is_bit_equal(dtype_name):
     assert _findings("swiglu_packed_findings", dtype_name) == []
+
+
+@pytest.mark.parametrize("dtype_name", ["float32", "bfloat16"])
+def test_the_one_query_residual_read_gradient_is_bit_equal(dtype_name):
+    assert _findings("residual_read_findings", dtype_name) == []
 
 
 if __name__ == "__main__":
