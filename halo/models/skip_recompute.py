@@ -4,7 +4,7 @@ for one CUDA process). A step larger than any measured runs fully checkpointed f
 unchecked is redone checkpointed, policy off. Under the automatic choice (``HALO_FULL_LAYER_GRAPHS=0`` opts out), the graphed trial leaves those layers
 unchecked and replays them as per-call graphs, so no layer's forward runs twice or launches kernel by kernel.
 
-``HALO_SKIP_REAL_PEAK=1`` (off by default) sizes the plan again from each eager skip step at the measured size: the
+``HALO_SKIP_REAL_PEAK`` (on by default; ``0`` turns it off) sizes the plan again from each eager skip step at the measured size: the
 measuring step keeps every recompute's whole set and peaks above a real step (236 against 219.9 GiB at 4,096 x 12 on
 a B300), so the room a real step leaves is spent on more layers, smallest first, until a step adds none. Only
 ``HALO_SKIP_REAL_PEAK_FILL`` of that room (0.8 by default) is filled, so fragmentation cannot push a step over;
@@ -76,7 +76,7 @@ def skip_budget(total: int) -> int:
 
 
 def real_peak_enabled() -> bool:
-    return env_flag("HALO_SKIP_REAL_PEAK")
+    return env_flag("HALO_SKIP_REAL_PEAK", default=True)
 
 
 def real_peak_fill() -> float:

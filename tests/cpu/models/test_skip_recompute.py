@@ -320,7 +320,7 @@ def test_only_the_switch_resizes_the_plan_and_only_from_a_step_of_the_measured_s
     assert policy.run(step, 2048, lambda: None) == "loss"  # smaller: its peak says nothing of the largest step
     assert policy.unchecked == {1, 2} and len(resets) == 1
     policy.run(step, 4096, lambda: None)
-    on = real_peak == "1"
+    on = real_peak != "0"  # on by default
     assert policy.unchecked == ({0, 1, 2} if on else {1, 2})
     policy.run(step, 4096, lambda: None)  # 4 GiB of room: nothing more, and no more re-planning
     policy.run(step, 4096, lambda: None)
