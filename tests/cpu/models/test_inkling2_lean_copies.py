@@ -8,7 +8,7 @@ import pytest
 import torch
 import transformers.models.inkling2_loop.modeling_inkling2_loop as loop_modeling
 
-from halo.kernels.fused_flag import uses_lean_copies
+from halo.kernels.fused_flag import uses_lean_copies, uses_lean_value_norm
 from halo.models.families import inkling2 as family
 from tests.common.inkling2 import tiny_inkling2_loop_config
 from tests.common.repo import probe_findings
@@ -24,13 +24,17 @@ print({_MARKER!r} + "|".join({{check}}({{args}})))
 """
 
 
-def test_the_switch_is_off_by_default(monkeypatch):
-    monkeypatch.delenv(SWITCH, raising=False)
-    assert not uses_lean_copies()
-    monkeypatch.setenv(SWITCH, "1")
-    assert uses_lean_copies()
-    monkeypatch.setenv(SWITCH, "0")
-    assert not uses_lean_copies()
+@pytest.mark.parametrize(
+    ("name", "reader"), [(SWITCH, uses_lean_copies), ("HALO_INKLING2_LEAN_VALUE_NORM", uses_lean_value_norm)]
+)
+def test_the_switch_is_on_by_default_and_turns_off(monkeypatch, name, reader):
+    monkeypatch.delenv(name, raising=False)
+    assert reader()
+    for off in ("0", "off", "false"):
+        monkeypatch.setenv(name, off)
+        assert not reader()
+    monkeypatch.setenv(name, "1")
+    assert reader()
 
 
 def _run(switch: str, call, inputs, module=None):
