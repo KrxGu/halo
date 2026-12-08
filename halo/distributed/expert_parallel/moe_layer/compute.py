@@ -406,7 +406,7 @@ class EPExpertComputeMixin:
             return self._fused_glu_mul.packed(gate_up)
         # A latched module's own packed entry (Inkling 2's softcapped SwiGLU) writes one ``gate_up`` gradient.
         packed = getattr(getattr(self._fused_glu_mul, "__self__", None), "packed_forward", None)
-        if packed is not None and env_flag("HALO_SWIGLU_PACKED_GRAD"):
+        if packed is not None and env_flag("HALO_SWIGLU_PACKED_GRAD", True):
             return packed(gate_up)
         gate, up = gate_up.chunk(2, dim=-1)
         return self._glu_combine(gate, up)

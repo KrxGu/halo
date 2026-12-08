@@ -92,7 +92,7 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
 
         read = AttentionResidualRead.apply(block_states, partial_block_states, queries, self.norm.eps)
         # One query: a squeeze's backward is a view, where unbind's stacks a copy of the gradient.
-        if queries.shape[0] == 1 and env_flag("HALO_RESID_READ_NO_UNBIND"):
+        if queries.shape[0] == 1 and env_flag("HALO_RESID_READ_NO_UNBIND", True):
             return (read.squeeze(-2),)
         return read.unbind(-2)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2)
