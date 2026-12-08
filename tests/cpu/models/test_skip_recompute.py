@@ -43,8 +43,8 @@ def test_unchecks_nothing_when_the_peak_fills_the_budget():
 _GIB = 1 << 30
 
 
-def test_the_budget_is_the_fixed_share_unless_a_slack_is_set(monkeypatch):
-    monkeypatch.delenv("HALO_SKIP_SLACK_GIB", raising=False)
+def test_the_budget_is_the_fixed_share_when_the_slack_is_off(monkeypatch):
+    monkeypatch.setenv("HALO_SKIP_SLACK_GIB", "0")
     assert skip_budget(100 * _GIB) == int(100 * _GIB * BUDGET_FRACTION)
     monkeypatch.setenv("HALO_SKIP_SLACK_GIB", "12")
     assert skip_budget(100 * _GIB) == 88 * _GIB
@@ -53,11 +53,22 @@ def test_the_budget_is_the_fixed_share_unless_a_slack_is_set(monkeypatch):
         assert skip_budget(100 * _GIB) == int(100 * _GIB * BUDGET_FRACTION)
 
 
+def test_the_slack_is_on_by_default_and_never_below_the_fixed_share(monkeypatch):
+    """Unset: 16 GiB free on a large card (the B300's 267.7 GiB), the fixed share where that leaves more free."""
+    monkeypatch.delenv("HALO_SKIP_SLACK_GIB", raising=False)
+    big = int(267.7 * _GIB)
+    assert skip_budget(big) == int(big - 16 * _GIB) > int(big * BUDGET_FRACTION)
+    for small in (80 * _GIB, 40 * _GIB):
+        assert skip_budget(small) == int(small * BUDGET_FRACTION)
+    monkeypatch.setenv("HALO_SKIP_SLACK_GIB", "not a number")
+    assert skip_budget(big) == int(big - 16 * _GIB)
+
+
 def test_a_fixed_slack_unchecks_layers_the_fixed_share_leaves_checked(monkeypatch):
     """The B300 case: a 267.7 GiB card, a 236 GiB measuring peak and 16 GiB of layers' sets."""
     total, peak = int(267.7 * _GIB), 236 * _GIB
     saved = {index: 5 * _GIB for index in range(4)}
-    monkeypatch.delenv("HALO_SKIP_SLACK_GIB", raising=False)
+    monkeypatch.setenv("HALO_SKIP_SLACK_GIB", "0")
     fixed_share = _policy(dict(saved))
     fixed_share._decide(peak=peak, total=total)
     monkeypatch.setenv("HALO_SKIP_SLACK_GIB", "12")

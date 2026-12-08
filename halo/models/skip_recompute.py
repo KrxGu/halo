@@ -32,6 +32,8 @@ logger = logging.getLogger(__name__)
 
 # Device share the peak plus the saved sets may fill; the rest is the allocator's fragmentation and non-torch memory.
 BUDGET_FRACTION = 0.8
+# GiB left free when ``HALO_SKIP_SLACK_GIB`` is unset; on a card of 80 GiB or less the fixed share leaves more.
+DEFAULT_SKIP_SLACK_GIB = 16.0
 _GIB = 1 << 30
 
 
@@ -54,10 +56,14 @@ def step_speedups_auto() -> bool:
 
 def skip_budget(total: int) -> int:
     """The device bytes the measured peak plus the saved sets may fill: ``HALO_SKIP_SLACK_GIB`` above zero leaves that
-    many GiB of ``total`` free, which holds on a large card where a fixed share of it would idle tens of GiB; unset,
-    ``BUDGET_FRACTION`` of it."""
-    slack = env_float("HALO_SKIP_SLACK_GIB", 0.0)
-    return int(total - slack * _GIB) if slack > 0 else int(total * BUDGET_FRACTION)
+    many GiB of ``total`` free, which holds on a large card where a fixed share of it would idle tens of GiB; ``0``,
+    ``BUDGET_FRACTION`` of it. Unset, ``DEFAULT_SKIP_SLACK_GIB`` free or the fixed share, whichever fills more, so a
+    card of 80 GiB or less keeps the share."""
+    fixed_share = int(total * BUDGET_FRACTION)
+    slack = env_float("HALO_SKIP_SLACK_GIB", None)
+    if slack is None:
+        return max(int(total - DEFAULT_SKIP_SLACK_GIB * _GIB), fixed_share)
+    return int(total - slack * _GIB) if slack > 0 else fixed_share
 
 
 def skip_recompute_enabled() -> bool:
