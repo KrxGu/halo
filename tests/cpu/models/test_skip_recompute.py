@@ -440,7 +440,7 @@ def _per_pass_policy(monkeypatch, on=True):
     if on:
         monkeypatch.setenv("HALO_SKIP_RECOMPUTE_PER_PASS", "1")
     else:
-        monkeypatch.delenv("HALO_SKIP_RECOMPUTE_PER_PASS", raising=False)
+        monkeypatch.setenv("HALO_SKIP_RECOMPUTE_PER_PASS", "0")
     policy = _policy(dict(_PER_PASS_SAVED))
     policy.saved_calls = dict(_PER_PASS_CALLS)
     policy.passes = {0: 1, 1: 1, 2: 3, 3: 3}

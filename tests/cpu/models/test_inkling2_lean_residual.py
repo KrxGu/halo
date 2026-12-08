@@ -194,11 +194,11 @@ def fast_upcast_model_findings(dtype_name: str) -> list[str]:
     return found
 
 
-def test_the_upcast_switch_is_off_by_default(monkeypatch):
+def test_the_upcast_switch_is_on_by_default(monkeypatch):
     monkeypatch.delenv(UPCAST, raising=False)
-    assert not uses_fast_upcast()
-    monkeypatch.setenv(UPCAST, "1")
     assert uses_fast_upcast()
+    monkeypatch.setenv(UPCAST, "0")
+    assert not uses_fast_upcast()
 
 
 def test_the_upcast_kernel_matches_aten():
