@@ -33,7 +33,7 @@ _warned_trainable = []
 
 
 def stacks_in_checkpoint_enabled() -> bool:
-    return env_flag(SWITCH)
+    return env_flag(SWITCH, True)
 
 
 class DeferredMessages:
