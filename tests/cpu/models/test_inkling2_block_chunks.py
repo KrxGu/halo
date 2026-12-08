@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from halo.models.families.inkling2 import apply_inkling2_patches
-from halo.models.families.inkling2_block_chunks import tracker
+from halo.models.families.inkling2_block_chunks import apply_inkling2_block_chunks, tracker
 from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
@@ -19,6 +19,7 @@ _SEQ = 24
 @pytest.fixture(autouse=True, scope="module")
 def _patched():
     apply_inkling2_patches()
+    apply_inkling2_block_chunks()
 
 
 def _run(monkeypatch, enabled: bool, *, reentrant: bool, unchecked: tuple[int, ...] = ()):
@@ -56,8 +57,11 @@ def test_loss_and_gradients_match_the_stacked_path(monkeypatch, reentrant, unche
     loss, grads, _ = _run(monkeypatch, True, reentrant=reentrant, unchecked=unchecked)
     torch.testing.assert_close(loss, want_loss, rtol=0, atol=0)
     assert grads.keys() == want_grads.keys() and grads
+    # Summing the same terms in another order moves fp32 results by a few 1e-7 of the tensor's size, so the check is
+    # relative to each tensor's norm; a missing or misrouted gradient is off by order 1.
     for name, grad in grads.items():
-        torch.testing.assert_close(grad, want_grads[name], rtol=1e-5, atol=1e-7, msg=lambda m, n=name: f"{n}: {m}")
+        error = (grad - want_grads[name]).norm() / want_grads[name].norm().clamp_min(1e-30)
+        assert error < 5e-6, f"{name}: relative error {error:.3e}"
 
 
 @pytest.mark.parametrize("reentrant", [True, False])
