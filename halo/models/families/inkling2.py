@@ -16,6 +16,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 
 from halo.env import env_flag
 from halo.kernels.fused_flag import fused_flag, uses_lean_copies
+from halo.kernels.grad_slot import slot_for
 from halo.kernels.unweighted_rms_norm import unweighted_rms_norm
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
 from halo.models.families.inkling2_block_chunks import apply_inkling2_block_chunks, block_chunks_enabled
@@ -130,8 +131,9 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
     if _fuses_gate(hidden_states, message):
         from halo.kernels.inkling2_message_gate import GateInput, gate_mix  # noqa: PLC0415 - Triton may be missing
 
+        slots = slot_for(hidden_states), slot_for(message)
         gate_hidden_states = self.down_proj(
-            GateInput.apply(hidden_states, message, self.norm.eps, self.down_proj.weight.dtype)
+            GateInput.apply(hidden_states, message, self.norm.eps, self.down_proj.weight.dtype, *slots)
         )
         weight_dtypes = {self.forget_gate_proj.weight.dtype, self.message_gate_proj.weight.dtype}
         # An fp32 round trip of a state that returns to its own dtype changes no value.
@@ -139,7 +141,7 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
             gate_hidden_states = gate_hidden_states.float()
         forget = self.forget_gate_proj(gate_hidden_states.to(self.forget_gate_proj.weight.dtype))
         gain = self.message_gate_proj(gate_hidden_states.to(self.message_gate_proj.weight.dtype))
-        return gate_mix(hidden_states, message, forget, gain)
+        return gate_mix(hidden_states, message, forget, gain, *slots)
     hidden_states, message = hidden_states.float(), message.float()
     gate_hidden_states = torch.cat([self.norm(hidden_states), self.norm(message)], dim=-1)
     gate_hidden_states = self.down_proj(gate_hidden_states.to(self.down_proj.weight.dtype)).float()

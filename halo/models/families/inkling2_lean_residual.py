@@ -10,6 +10,7 @@ import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop
 
 from halo.env import env_flag
 from halo.kernels.fused_flag import fused_flag, uses_fast_upcast
+from halo.kernels.grad_slot import grad_slots, slot_for
 
 
 def uses_lean_residual() -> bool:
@@ -30,7 +31,7 @@ def _to(x: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     if uses_fast_upcast() and x.requires_grad and torch.is_grad_enabled() and fused_flag(x):
         from halo.kernels.upcast import cast_down  # noqa: PLC0415 - Triton may be missing
 
-        return cast_down(x, dtype)
+        return cast_down(x, dtype, slot_for(x))
     return x.to(dtype)
 
 
@@ -53,7 +54,8 @@ def _layer_tail(self, block_residual, block_states, hidden_states, dtype, mlp_me
         residual = hidden_states = _sum(block_residual, hidden_states, torch.float32)
     hidden_states = self.mlp_input(block_states, hidden_states)[0]
     if mlp_message is not None:
-        hidden_states = self.mlp_message_gate(hidden_states, mlp_message)
+        with grad_slots(hidden_states, mlp_message):
+            hidden_states = self.mlp_message_gate(hidden_states, mlp_message)
     hidden_states = self.mlp(_to(self.post_attention_layernorm(hidden_states), dtype))
     hidden_states = self.post_mlp_convolution(hidden_states, **conv_kwargs)
     return _sum(residual, hidden_states, dtype)
@@ -125,15 +127,21 @@ def _sliding_loop_forward(
     mlp_message = None
     if messages is None:
         query_hidden_states = key_hidden_states = value_hidden_states = self.input_layernorm(hidden_states)
+        # The one normed state's three casts are its only consumers: their gradients sum in a slot.
+        with grad_slots(query_hidden_states):
+            attention_inputs = [_to(query_hidden_states, dtype) for _ in range(3)]
     else:
         query_message, key_message, value_message, mlp_message = _taken_apart(messages)
-        query_hidden_states = self.input_layernorm(self.q_message_gate(hidden_states, query_message))
-        key_hidden_states = self.input_layernorm(self.k_message_gate(hidden_states, key_message))
-        value_hidden_states = self.input_layernorm(self.v_message_gate(hidden_states, value_message))
+        # The three gates are the only consumers of the read state and of their messages.
+        with grad_slots(hidden_states, query_message, key_message, value_message):
+            query_hidden_states = self.input_layernorm(self.q_message_gate(hidden_states, query_message))
+            key_hidden_states = self.input_layernorm(self.k_message_gate(hidden_states, key_message))
+            value_hidden_states = self.input_layernorm(self.v_message_gate(hidden_states, value_message))
+        attention_inputs = [_to(x, dtype) for x in (query_hidden_states, key_hidden_states, value_hidden_states)]
     hidden_states, _ = self.self_attn(
-        hidden_states=_to(query_hidden_states, dtype),
-        key_hidden_states=_to(key_hidden_states, dtype),
-        value_hidden_states=_to(value_hidden_states, dtype),
+        hidden_states=attention_inputs[0],
+        key_hidden_states=attention_inputs[1],
+        value_hidden_states=attention_inputs[2],
         attention_mask=attention_mask,
         relative_distance=relative_distance,
         conv_mask=conv_mask,
@@ -163,9 +171,11 @@ def _full_loop_forward(
     mlp_message = None
     if messages is not None:
         query_message, key_message, value_message, mlp_message = _taken_apart(messages)
-        query_hidden_states = self.q_message_gate(query_hidden_states, query_message)
-        key_hidden_states = self.k_message_gate(key_hidden_states, key_message)
-        value_hidden_states = self.v_message_gate(value_hidden_states, value_message)
+        with grad_slots(query_hidden_states, key_hidden_states, value_hidden_states, query_message, key_message,
+                        value_message):  # fmt: skip
+            query_hidden_states = self.q_message_gate(query_hidden_states, query_message)
+            key_hidden_states = self.k_message_gate(key_hidden_states, key_message)
+            value_hidden_states = self.v_message_gate(value_hidden_states, value_message)
     hidden_states, _ = self.self_attn(
         hidden_states=_to(self.q_input_layernorm(query_hidden_states), dtype),
         key_hidden_states=_to(self.k_input_layernorm(key_hidden_states), dtype),

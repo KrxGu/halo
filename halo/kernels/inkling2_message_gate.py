@@ -12,7 +12,9 @@ import triton.language as tl
 from torch.autograd.function import once_differentiable
 
 from halo.kernels.fused_flag import uses_lean_copies
+from halo.kernels.grad_slot import GradSlot
 from halo.kernels.softcapped_swiglu import tanh
+from halo.kernels.upcast import store_or_add
 
 _ELEMENTS = 4096  # elements per elementwise program
 
@@ -55,7 +57,7 @@ def _norm_fwd_kernel(
 @triton.jit
 def _norm_bwd_kernel(
     grad_ptr, hidden_ptr, message_ptr, rstd_ptr, dh_ptr, dm_ptr, hidden, hidden_stride, message_stride,
-    BLOCK: tl.constexpr,
+    BLOCK: tl.constexpr, ACC_H: tl.constexpr, ACC_M: tl.constexpr, EXACT: tl.constexpr,
 ):  # fmt: skip
     row, side = tl.program_id(0).to(tl.int64), tl.program_id(1)
     cols = tl.arange(0, BLOCK)
@@ -64,8 +66,8 @@ def _norm_bwd_kernel(
     grad = tl.load(grad_ptr + row * 2 * hidden + side * hidden + cols, mask=ok, other=0.0).to(tl.float32)
     rstd = tl.load(rstd_ptr + row * 2 + side)
     dx = rstd * grad - x * (rstd * rstd * rstd * tl.sum(grad * x, axis=0) / hidden)
-    tl.store(dh_ptr + row * hidden + cols, dx.to(dh_ptr.dtype.element_ty), mask=ok & (side == 0))
-    tl.store(dm_ptr + row * hidden + cols, dx.to(dm_ptr.dtype.element_ty), mask=ok & (side == 1))
+    store_or_add(dh_ptr, row * hidden + cols, dx, ok & (side == 0), ACC_H, EXACT)
+    store_or_add(dm_ptr, row * hidden + cols, dx, ok & (side == 1), ACC_M, EXACT)
 
 
 @triton.jit
@@ -83,7 +85,7 @@ def _mix_fwd_kernel(h_ptr, m_ptr, f_ptr, g_ptr, out_ptr, n, width, h_stride, m_s
 @triton.jit
 def _mix_bwd_kernel(
     d_ptr, h_ptr, m_ptr, f_ptr, g_ptr, dh_ptr, dm_ptr, df_ptr, dg_ptr, n, width, h_stride, m_stride,
-    BLOCK: tl.constexpr,
+    BLOCK: tl.constexpr, ACC_H: tl.constexpr, ACC_M: tl.constexpr, EXACT: tl.constexpr,
 ):  # fmt: skip
     i = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
     ok = i < n
@@ -94,8 +96,8 @@ def _mix_bwd_kernel(
     m = tl.load(m_ptr + m_at, mask=ok, other=0.0).to(tl.float32)
     tf = tanh(tl.load(f_ptr + i, mask=ok, other=0.0).to(tl.float32))
     tg = tanh(tl.load(g_ptr + i, mask=ok, other=0.0).to(tl.float32))
-    tl.store(dh_ptr + i, (d * (1 - tf)).to(dh_ptr.dtype.element_ty), mask=ok)
-    tl.store(dm_ptr + i, (d * tg).to(dm_ptr.dtype.element_ty), mask=ok)
+    store_or_add(dh_ptr, i, d * (1 - tf), ok, ACC_H, EXACT)
+    store_or_add(dm_ptr, i, d * tg, ok, ACC_M, EXACT)
     tl.store(df_ptr + i, (-d * h * (1 - tf * tf)).to(df_ptr.dtype.element_ty), mask=ok)
     tl.store(dg_ptr + i, (d * m * (1 - tg * tg)).to(dg_ptr.dtype.element_ty), mask=ok)
 
@@ -118,6 +120,26 @@ def _attn_gate_bwd_kernel(d_ptr, a_ptr, gate_ptr, da_ptr, dgate_ptr, n, BLOCK: t
     sig = tl.sigmoid(tl.load(gate_ptr + i, mask=ok, other=0.0).to(tl.float32))
     tl.store(da_ptr + i, (d * sig).to(da_ptr.dtype.element_ty), mask=ok)
     tl.store(dgate_ptr + i, (d * a * sig * (1.0 - sig)).to(dgate_ptr.dtype.element_ty), mask=ok)
+
+
+def _join(ctx, slots, inputs) -> tuple:
+    """The slots of the inputs this node sends a gradient to, each joined; ``None`` elsewhere."""
+    return tuple(
+        slot.join() if slot is not None and ctx.needs_input_grad[index] else None
+        for index, slot in zip(inputs, slots, strict=True)
+    )
+
+
+def _slot_grad(slot: GradSlot | None, like: torch.Tensor) -> tuple[torch.Tensor, bool]:
+    """The rows a backward kernel writes one input's gradient to, and whether it adds (a slot's running buffer)."""
+    if slot is not None and slot.buffer is not None:
+        return slot.buffer, True
+    return torch.empty(like.shape, device=like.device, dtype=like.dtype), False
+
+
+def _settle(slot: GradSlot | None, grad: torch.Tensor, shape) -> torch.Tensor | None:
+    grad = grad if slot is None else slot.settle(grad)
+    return None if grad is None else grad.view(shape)
 
 
 class _Elementwise(torch.autograd.Function):
@@ -149,7 +171,8 @@ class GateInput(torch.autograd.Function):
     ``[..., 2 * hidden]``."""
 
     @staticmethod
-    def forward(ctx, hidden_states, message, eps, dtype):
+    def forward(ctx, hidden_states, message, eps, dtype, hidden_slot=None, message_slot=None):
+        ctx.slots = _join(ctx, (hidden_slot, message_slot), (0, 1))
         width = hidden_states.shape[-1]
         hidden_rows, message_rows = _as_rows(hidden_states, width), _as_rows(message, width)
         out = torch.empty(*hidden_states.shape[:-1], 2 * width, device=message.device, dtype=dtype)
@@ -167,13 +190,14 @@ class GateInput(torch.autograd.Function):
     def backward(ctx, grad):
         hidden_rows, message_rows, rstd = ctx.saved_tensors
         width = hidden_rows.shape[-1]
-        dh = torch.empty(hidden_rows.shape, device=hidden_rows.device, dtype=hidden_rows.dtype)
-        dm = torch.empty(message_rows.shape, device=message_rows.device, dtype=message_rows.dtype)
+        (dh, acc_h), (dm, acc_m) = (_slot_grad(s, t) for s, t in zip(ctx.slots, (hidden_rows, message_rows)))
         _norm_bwd_kernel[(rstd.shape[0], 2)](
             grad.contiguous(), hidden_rows, message_rows, rstd, dh, dm, width, hidden_rows.stride(0),
-            message_rows.stride(0), **_row_launch(width),
+            message_rows.stride(0), ACC_H=acc_h, ACC_M=acc_m, EXACT=dh.is_cuda, **_row_launch(width),
         )  # fmt: skip
-        return dh.view(ctx.shapes[0]), dm.view(ctx.shapes[1]), None, None
+        return (
+            _settle(ctx.slots[0], dh, ctx.shapes[0]), _settle(ctx.slots[1], dm, ctx.shapes[1]), None, None, None, None
+        )
 
 
 class _GateMix(torch.autograd.Function):
@@ -181,7 +205,8 @@ class _GateMix(torch.autograd.Function):
     stride; ``forget`` and ``gain`` are rows of the gate width."""
 
     @staticmethod
-    def forward(ctx, hidden_states, message, forget, gain):
+    def forward(ctx, hidden_states, message, forget, gain, hidden_slot=None, message_slot=None):
+        ctx.slots = _join(ctx, (hidden_slot, message_slot), (0, 1))
         width = hidden_states.shape[-1]
         hidden_rows, message_rows = _as_rows(hidden_states, width), _as_rows(message, width)
         forget_rows, gain_rows = forget.contiguous(), gain.contiguous()
@@ -198,18 +223,21 @@ class _GateMix(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad):
         hidden_rows, message_rows, forget_rows, gain_rows = ctx.saved_tensors
-        grads = [torch.empty(t.shape, device=t.device, dtype=t.dtype) for t in ctx.saved_tensors]
+        (dh, acc_h), (dm, acc_m) = (_slot_grad(s, t) for s, t in zip(ctx.slots, (hidden_rows, message_rows)))
+        grads = [dh, dm] + [torch.empty(t.shape, device=t.device, dtype=t.dtype) for t in (forget_rows, gain_rows)]
         _mix_bwd_kernel[(triton.cdiv(grad.numel(), _ELEMENTS),)](
             grad.contiguous(), hidden_rows, message_rows, forget_rows, gain_rows, *grads, grad.numel(),
-            hidden_rows.shape[-1], hidden_rows.stride(0), message_rows.stride(0), BLOCK=_ELEMENTS,
+            hidden_rows.shape[-1], hidden_rows.stride(0), message_rows.stride(0), BLOCK=_ELEMENTS, ACC_H=acc_h,
+            ACC_M=acc_m, EXACT=dh.is_cuda,
         )  # fmt: skip
-        return tuple(g.view(shape) for g, shape in zip(grads, ctx.shapes, strict=True))
+        slots = (*ctx.slots, None, None)
+        return (*(_settle(s, g, shape) for s, g, shape in zip(slots, grads, ctx.shapes, strict=True)), None, None)
 
 
-def gate_mix(hidden_states, message, forget, gain) -> torch.Tensor:
+def gate_mix(hidden_states, message, forget, gain, hidden_slot=None, message_slot=None) -> torch.Tensor:
     """``(1 - tanh(forget)) * hidden_states + tanh(gain) * message`` in fp32; the gradient of each input is at its
-    own dtype."""
-    return _GateMix.apply(hidden_states, message, forget, gain)
+    own dtype, the hidden state's and the message's summed into their slots where given."""
+    return _GateMix.apply(hidden_states, message, forget, gain, hidden_slot, message_slot)
 
 
 def attention_gate(attention: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
