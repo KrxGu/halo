@@ -1,6 +1,7 @@
 """The trainer spine every distributed trainer composes before its TRL/HF base; each concern lives in a sibling
 module."""
 
+import contextlib
 import functools
 import logging
 from typing import Any, ClassVar, Literal
@@ -106,6 +107,7 @@ from halo.trainers.parallelism.mode_setup import ModeSetupMixin, reject_unsynced
 from halo.trainers.parallelism.pipeline_rules import reject_pp_named_optimizer
 from halo.trainers.parallelism.pipeline_trainer import PipelineTrainerMixin
 from halo.trainers.parallelism.tp_leader import TPLeaderBroadcastMixin
+from halo.trainers.train_walk import TrainWalk, skips_train_walk
 
 logger = logging.getLogger(__name__)
 
@@ -311,6 +313,7 @@ class DistributedTrainerMixin(
         self._window_end_armed = True
         self._warned_empty_labels = False
         self._memory_margin_checked = False
+        self._train_walk = TrainWalk()
 
         type(self).reject_undeclared_axes(cp_size=parallelism_config.cp_size, pp_size=parallelism_config.pp_size)
         reject_pp_named_optimizer(training_args, parallelism_config)
@@ -641,10 +644,11 @@ class DistributedTrainerMixin(
         self._set_window_end(self.accelerator.sync_gradients)
         try:
             step = functools.partial(super().training_step, model, inputs, num_items_in_batch)
-            if self._skip_recompute is None or "input_ids" not in inputs:
-                loss = step()
-            else:
-                loss = self._skip_recompute.run(step, inputs["input_ids"].numel(), self.model.zero_grad)
+            with self._train_walk.skipped(model) if skips_train_walk() else contextlib.nullcontext():
+                if self._skip_recompute is None or "input_ids" not in inputs:
+                    loss = step()
+                else:
+                    loss = self._skip_recompute.run(step, inputs["input_ids"].numel(), self.model.zero_grad)
         except torch.OutOfMemoryError as e:
             # The peers die on launch failures in whatever kernel is on-stream (DeepEP combine, cuBLAS; Xid 43),
             # which read like a compute bug, so the rank that ran out of memory says so, whichever rank it is.
