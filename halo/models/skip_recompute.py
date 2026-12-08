@@ -2,7 +2,11 @@
 pass, so their forward is not run again in backward (``HALO_SKIP_RECOMPUTE``, or ``HALO_STEP_SPEEDUPS``, on by default
 for one CUDA process). A step larger than any measured runs fully checkpointed first; one that runs out of memory
 unchecked is redone checkpointed, policy off. Under the automatic choice (``HALO_FULL_LAYER_GRAPHS=0`` opts out), the graphed trial leaves those layers
-unchecked and replays them as per-call graphs, so no layer's forward runs twice or launches kernel by kernel."""
+unchecked and replays them as per-call graphs, so no layer's forward runs twice or launches kernel by kernel.
+
+``HALO_SKIP_REAL_PEAK=1`` (off by default) sizes the plan again from each eager skip step at the measured size: the
+measuring step keeps every recompute's whole set and peaks above a real step (236 against 219.9 GiB at 4,096 x 12 on
+a B300), so the room a real step leaves is spent on more layers, smallest first, until a step adds none."""
 
 from __future__ import annotations
 
@@ -66,6 +70,10 @@ def skip_budget(total: int) -> int:
     return int(total - slack * _GIB) if slack > 0 else fixed_share
 
 
+def real_peak_enabled() -> bool:
+    return env_flag("HALO_SKIP_REAL_PEAK")
+
+
 def skip_recompute_enabled() -> bool:
     return env_flag("HALO_SKIP_RECOMPUTE") or step_speedups_auto()
 
@@ -79,6 +87,7 @@ class SkipRecompute:
         self.free = 0
         self.plans: dict[int, dict] = {}
         self.measuring = False
+        self.refining = False  # the next eager skip step at the measured size re-plans from its own peak
         self.disabled = not self.layers
         self._wrapped = False
 
@@ -109,17 +118,28 @@ class SkipRecompute:
             if not self.saved:
                 logger.warning("HALO_SKIP_RECOMPUTE measured no recompute: nothing is skipped.")
             self._decide(torch.cuda.max_memory_allocated(), torch.cuda.get_device_properties(0).total_memory)
+            self.refining = real_peak_enabled() and bool(self.saved)
             return loss
-        return self._auto(step, tokens, zero_grad) if step_speedups_auto() else self._skip_step(step, zero_grad)
+        if step_speedups_auto():
+            return self._auto(step, tokens, zero_grad)
+        return self._skip_step(step, zero_grad, tokens)
 
-    def _skip_step(self, step: Callable, zero_grad: Callable):
+    def _skip_step(self, step: Callable, zero_grad: Callable, tokens: int = 0):
         # Under the automatic choice a skip step is the eager arm; an explicit switch asks for graphs on what it unchecks.
         self._graphs(False, full=full_layer_graphs_requested() and not step_speedups_auto())
         self._set(self.unchecked)
+        # Only a step of the measured size: a smaller one peaks lower and would over-fill the largest.
+        refining = self.refining and tokens == self.measured_tokens
+        if refining:
+            torch.cuda.reset_peak_memory_stats()
         try:
-            return step()
+            loss = step()
         except torch.OutOfMemoryError:
             logger.warning("Out of memory with layers unchecked: redoing the step fully checkpointed, policy off.")
+        else:
+            if refining:
+                self._refine(torch.cuda.max_memory_allocated(), torch.cuda.get_device_properties(0).total_memory)
+            return loss
         # Outside the handler: the exception's traceback holds the failed step's activations.
         self.disabled = True
         self._set(set())
@@ -148,7 +168,7 @@ class SkipRecompute:
             full = plan.get("full", False)
             self._graphs(True, full=full)
             self._set(self.unchecked if full else set())
-        go = step if graphed else functools.partial(self._skip_step, step, zero_grad)
+        go = step if graphed else functools.partial(self._skip_step, step, zero_grad, tokens)
         if plan["pick"]:
             return go()
         failed = False
@@ -196,6 +216,24 @@ class SkipRecompute:
             budget -= self.saved[index]
             self.unchecked.add(index)
         logger.info(f"Skipping the recompute of {len(self.unchecked)} of {len(self.layers)} layers (peak {peak} B)")
+
+    def _refine(self, peak: int, total: int) -> None:
+        """A real step's ``peak`` holds the unchecked layers' sets already; one more set adds at most its size, so the
+        layers still checked whose sets fit the budget less that peak are unchecked too, smallest first. The budget's
+        slack stays free, and a step that then runs out of memory is redone checkpointed as before."""
+        room = skip_budget(total) - peak
+        added = set()
+        for index in sorted(set(self.saved) - self.unchecked, key=self.saved.get):
+            if self.saved[index] > room:
+                break
+            room -= self.saved[index]
+            added.add(index)
+        self.unchecked |= added
+        self.refining = bool(added)
+        logger.info(
+            f"Skipping the recompute of {len(self.unchecked)} of {len(self.layers)} layers "
+            f"(peak {peak} B, real step; {len(added)} more)"
+        )
 
     def _set(self, unchecked: set[int]) -> None:
         for index, layer in enumerate(self.layers):
