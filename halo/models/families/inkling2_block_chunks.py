@@ -1,6 +1,7 @@
 """Inkling-2-Mini's checkpointed layers take the block states as the tensors they are made of, so a checkpoint keeps
 references to hidden states that exist anyway instead of its own stacked copy (``HALO_BLOCK_CHUNKS``). The layer stacks
-them again inside the checkpoint, where the result lives for one call."""
+them again inside the checkpoint, where the result lives for one call. On by default; ``HALO_BLOCK_CHUNKS=0`` turns it
+off (read at each call, and at load, where off patches nothing)."""
 
 from __future__ import annotations
 
@@ -69,10 +70,14 @@ def _stack(chunks, hidden: torch.Tensor) -> torch.Tensor:
 tracker = _BlockTracker()
 
 
+def block_chunks_enabled() -> bool:
+    return env_flag("HALO_BLOCK_CHUNKS", True)
+
+
 def _tracked_call(call):
     @functools.wraps(call)
     def tracked(self, hidden, block_states, *rest, **kwargs):
-        if not env_flag("HALO_BLOCK_CHUNKS") or not isinstance(block_states, torch.Tensor):
+        if not block_chunks_enabled() or not isinstance(block_states, torch.Tensor):
             return call(self, hidden, block_states, *rest, **kwargs)
         chunks = tracker.observe(self, hidden, block_states)
         if chunks and self.gradient_checkpointing and self.training and torch.is_grad_enabled():
@@ -80,7 +85,7 @@ def _tracked_call(call):
                 tracker.checked = True
             if not tracker.verified and not torch.equal(_stack(chunks, hidden), block_states):
                 raise RuntimeError(
-                    "HALO_BLOCK_CHUNKS tracked block states that differ from the model's own: unset it for this model."
+                    "HALO_BLOCK_CHUNKS tracked block states that differ from the model's own: set it to 0 for this model."
                 )
             return call(self, hidden, *chunks, *rest, **{**kwargs, _CHUNKS_KWARG: len(chunks)})
         return call(self, hidden, block_states, *rest, **kwargs)
@@ -115,7 +120,7 @@ def _clearing_forward(upstream):
 
 
 def apply_inkling2_block_chunks() -> None:
-    """Idempotent. Called at load only when ``HALO_BLOCK_CHUNKS`` is set, so a run without it patches nothing here."""
+    """Idempotent. Called at load unless ``HALO_BLOCK_CHUNKS`` is off, so a run with it off patches nothing here."""
     for name in _LAYER_CLASS_NAMES:
         layer_class = getattr(inkling2_loop_modeling, name)
         if getattr(layer_class, _PATCHED_ATTR, False):

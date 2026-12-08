@@ -17,7 +17,7 @@ from halo.env import env_flag
 from halo.kernels.fused_flag import fused_flag, uses_lean_copies
 from halo.kernels.unweighted_rms_norm import unweighted_rms_norm
 from halo.models.attention.inkling2_relative_flex import INKLING2_RELATIVE_FLEX
-from halo.models.families.inkling2_block_chunks import apply_inkling2_block_chunks
+from halo.models.families.inkling2_block_chunks import apply_inkling2_block_chunks, block_chunks_enabled
 from halo.models.gradient_checkpointing import in_backward_pass, patch_layer_forward, sizing_kept_sets
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR
 from halo.models.segment_markers import positions_restart
@@ -534,5 +534,5 @@ def apply_inkling2_patches() -> None:
     # FSDP2 wrap's forward-input cast would round them to the run dtype at every looped layer, so it is left off.
     for name in ("SlidingLoopDecoderLayer", "FullLoopDecoderLayer"):
         setattr(getattr(inkling2_loop_modeling, f"Inkling2Loop{name}"), FP32_INTERLAYER_RESIDUAL_ATTR, True)
-    if env_flag("HALO_BLOCK_CHUNKS"):
+    if block_chunks_enabled():
         apply_inkling2_block_chunks()

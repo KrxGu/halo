@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from halo.models.families.inkling2 import apply_inkling2_patches
-from halo.models.families.inkling2_block_chunks import apply_inkling2_block_chunks, tracker
+from halo.models.families.inkling2_block_chunks import apply_inkling2_block_chunks, block_chunks_enabled, tracker
 from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
@@ -69,6 +69,14 @@ def test_checkpoints_hold_fewer_bytes(monkeypatch, reentrant):
     _, _, stacked = _run(monkeypatch, False, reentrant=reentrant)
     _, _, chunked = _run(monkeypatch, True, reentrant=reentrant)
     assert chunked < 0.8 * stacked
+
+
+def test_the_switch_is_on_by_default_and_turns_off(monkeypatch):
+    monkeypatch.delenv("HALO_BLOCK_CHUNKS", raising=False)
+    assert block_chunks_enabled()
+    for off in ("0", "off"):
+        monkeypatch.setenv("HALO_BLOCK_CHUNKS", off)
+        assert not block_chunks_enabled()
 
 
 def test_the_tracker_is_empty_after_a_forward(monkeypatch):
