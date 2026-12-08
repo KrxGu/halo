@@ -10,7 +10,8 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.env import env_flag
-from halo.kernels.head_softcap import softcap_backward, softcap_forward
+from halo.kernels.head_softcap import softcap_backward, softcap_forward, softcap_loss_backward
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
 _ALIGN = 64
 # Rows of the gradient copied into the padded layout at once: a plane of this many rows by the padded width.
@@ -133,3 +134,65 @@ def softcapped_head_logits(head: nn.Module, hidden: torch.Tensor, softcap: nn.Mo
         cap = float(softcap.softcap)
         return _PaddedSoftcapHeadLinear.apply(hidden, _padded_weight(head), head.weight.shape[0], cap)
     return softcap(head(hidden).float())
+
+
+def _gradient_scale(loss: torch.Tensor, denominator: torch.Tensor | float) -> torch.Tensor:
+    """The gradient ``loss_sum / denominator`` hands its numerator, by autograd's own DivBackward0 on a 0-d stand-in."""
+    stand_in = torch.zeros((), dtype=loss.dtype, device=loss.device, requires_grad=True)
+    with torch.enable_grad():
+        (scale,) = torch.autograd.grad(stand_in / denominator, stand_in)
+    return scale.contiguous()
+
+
+def _fused_chunk_loss(
+    hidden: torch.Tensor,
+    padded_weight: torch.Tensor,
+    columns: int,
+    cap: float,
+    targets: torch.Tensor,
+    denominator: torch.Tensor | float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``(cross_entropy(logits, targets, sum) / denominator, its hidden-state gradient, logits.argmax(-1))`` for the
+    softcapped padded head's ``logits``, without autograd: the softcap kernel gives the logits and their argmax, aten's
+    ``log_softmax`` and ``nll_loss`` the loss, and one kernel the bf16 gradient of nll, log_softmax and softcap."""
+    with torch.no_grad():
+        plane = torch.mm(hidden.reshape(-1, hidden.shape[-1]), padded_weight.t())
+        logits, predicted = softcap_forward(plane, columns, cap, argmax=True)
+        logp = torch.log_softmax(logits, dim=-1)
+        del logits
+        loss = F.nll_loss(logp, targets, ignore_index=LABEL_IGNORE_INDEX, reduction="sum") / denominator
+        scale = _gradient_scale(loss, denominator)
+        rows = plane.shape[0]
+        grad_hidden = torch.empty(rows, padded_weight.shape[1], dtype=hidden.dtype, device=hidden.device)
+        chunk = torch.empty(
+            min(rows, _BACKWARD_CHUNK_ROWS), padded_weight.shape[0], dtype=padded_weight.dtype, device=hidden.device
+        )
+        for start in range(0, rows, _BACKWARD_CHUNK_ROWS):
+            stop = min(start + _BACKWARD_CHUNK_ROWS, rows)
+            part = chunk[: stop - start]
+            softcap_loss_backward(
+                plane[start:stop], logp[start:stop], targets[start:stop], scale, cap, LABEL_IGNORE_INDEX, part
+            )
+            torch.mm(part, padded_weight, out=grad_hidden[start:stop])
+    return loss, grad_hidden.view_as(hidden), predicted
+
+
+def fused_head_chunk_loss(head: nn.Module, softcap: nn.Module):
+    """Under ``HALO_HEAD_FUSED_LOSS`` (which needs ``HALO_HEAD_FUSED_SOFTCAP``, on by default), a function ``(hidden, targets,
+    denominator) -> (loss, grad_hidden, predicted)`` scoring one chunk as :func:`_fused_chunk_loss` does, bit for bit
+    the chunk's cross-entropy over :func:`softcapped_head_logits`, its autograd gradient and its argmax; it returns
+    ``None`` for rows the padded head does not take. ``None`` when the switch is off or the head is not padded."""
+    if not env_flag("HALO_HEAD_FUSED_LOSS"):
+        return None
+    if not env_flag("HALO_HEAD_FUSED_SOFTCAP", True):
+        raise ValueError("HALO_HEAD_FUSED_LOSS fuses the loss onto HALO_HEAD_FUSED_SOFTCAP's kernels: set it too.")
+    if getattr(head.forward, "__func__", None) is not _padded_forward:
+        return None
+
+    def score(hidden: torch.Tensor, targets: torch.Tensor, denominator: torch.Tensor | float):
+        if not _pads(head, hidden):
+            return None
+        columns, cap = head.weight.shape[0], float(softcap.softcap)
+        return _fused_chunk_loss(hidden, _padded_weight(head), columns, cap, targets, denominator)
+
+    return score
