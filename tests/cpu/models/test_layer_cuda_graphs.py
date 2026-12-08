@@ -221,5 +221,76 @@ def test_one_failed_capture_stops_the_layers_other_calls_from_trying(full_graphs
     assert layer_cuda_graphs.count_layer_graphs([model.layer]) == (0, 3)
 
 
+class _StaticBufferCapture:
+    """Stands in for ``make_graphed_callables`` as it hands back gradients: its backward writes the gradients of the
+    inputs and of the module's parameters into buffers owned by the 'graph' and returns detached views of them, as the
+    real one returns its static buffers, so a later replay overwrites whatever still aliases them."""
+
+    def __call__(self, call, samples, **kwargs):
+        params = tuple(p for p in call.parameters() if p.requires_grad)
+        static: list = []
+
+        class _Graphed(torch.autograd.Function):
+            @staticmethod
+            def forward(ctx, *inputs):
+                ctx.inputs = [t.detach() for t in inputs[: len(samples)]]
+                return call(*ctx.inputs).detach()
+
+            @staticmethod
+            def backward(ctx, grad):
+                with torch.enable_grad():
+                    inputs = [t.requires_grad_(s.requires_grad) for t, s in zip(ctx.inputs, samples, strict=True)]
+                    targets = [t for t in inputs if t.requires_grad] + list(params)
+                    grads = torch.autograd.grad(call(*inputs), targets, grad, allow_unused=True)
+                if not static:
+                    static.extend(None if g is None else torch.empty_like(g) for g in grads)
+                for buffer, g in zip(static, grads, strict=True):
+                    if buffer is not None:
+                        buffer.copy_(g)
+                out = iter(b if b is None else b.detach() for b in static)
+                return (*(next(out) if s.requires_grad else None for s in samples), *out)
+
+        return lambda *tensors: _Graphed.apply(*tensors, *params)
+
+
+@pytest.mark.parametrize("accumulate", [1, 2])
+def test_checkpointed_graph_replays_sum_parameter_gradients(monkeypatch, accumulate):
+    """One signature's backward replaying more than once before the optimizer (a looped layer's passes, micro-batches)
+    sums its parameter gradients instead of letting a replay overwrite the gradient adopted from the static buffer."""
+    monkeypatch.setenv("HALO_LAYER_CUDA_GRAPHS", "1")
+    monkeypatch.setattr(torch.cuda, "make_graphed_callables", _StaticBufferCapture())
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
+    monkeypatch.setattr(layer_cuda_graphs._Signature, "has_cuda_tensor", property(lambda self: True))
+
+    def steps(model):
+        model.layer.gradient_checkpointing = True
+        model.layer._gradient_checkpointing_func = functools.partial(checkpoint, use_reentrant=True)
+        results = []
+        for step in range(3):
+            model.zero_grad()
+            for micro in range(accumulate):
+                generator = torch.Generator().manual_seed(step * 10 + micro)
+                hidden = torch.randn(2, 4, generator=generator, requires_grad=True)
+                out = hidden
+                for _ in range(3):
+                    out = model.layer(out, scale=0.5)
+                (out * torch.linspace(-1, 1, 4)).sum().backward()
+            results.append((out.detach().clone(), hidden.grad.clone(), [p.grad.clone() for p in model.parameters()]))
+        return results
+
+    torch.manual_seed(0)
+    eager, graphed = _Model(), _Model()
+    graphed.load_state_dict(eager.state_dict())
+    expected = steps(eager)
+    install_layer_cuda_graphs(graphed)
+    actual = steps(graphed)
+    assert layer_cuda_graphs.count_layer_graphs([graphed.layer]) == (1, 0)
+    for (out, hidden_grad, grads), (want_out, want_hidden_grad, want_grads) in zip(actual, expected, strict=True):
+        assert torch.equal(out, want_out)
+        assert torch.equal(hidden_grad, want_hidden_grad)
+        for grad, want in zip(grads, want_grads, strict=True):
+            torch.testing.assert_close(grad, want, rtol=1e-6, atol=1e-6)
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

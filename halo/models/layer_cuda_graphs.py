@@ -10,6 +10,7 @@ from __future__ import annotations
 import functools
 import gc
 import logging
+import weakref
 from collections.abc import Callable
 
 import torch
@@ -290,6 +291,7 @@ class LayerCudaGraphs:
                 exc_info=True,
             )
             return None
+        _copy_first_gradients(self.layer)
         return graphed
 
     @staticmethod
@@ -310,6 +312,23 @@ class LayerCudaGraphs:
         if isinstance(output, tuple):
             return tuple(t.clone() for t in output)
         return output.clone()
+
+
+def _copy_first_gradients(layer: nn.Module) -> None:
+    """Hook each of ``layer``'s trainable parameters, once, so a gradient reaching an empty ``.grad`` is a copy. A graph's
+    backward hands back its static gradient buffers, and autograd adopts the first gradient of a step as ``.grad``
+    without copying it, so the graph's next backward replay (a looped layer's passes sharing a signature, the next
+    micro-batch) would overwrite ``.grad`` before adding to it. A ``.grad`` already present is added to in place, so the
+    hook leaves it alone, and it costs one copy per parameter per step."""
+    for param in layer.parameters():
+        if param.requires_grad and not getattr(param, "_cuda_graph_grad_hook", False):
+            param.register_hook(functools.partial(_copy_if_first, weakref.ref(param)))
+            param._cuda_graph_grad_hook = True
+
+
+def _copy_if_first(param_ref: weakref.ref, grad: torch.Tensor) -> torch.Tensor:
+    param = param_ref()
+    return grad.clone() if param is not None and param.grad is None else grad
 
 
 def _guarded(tensor: torch.Tensor, call: _CallGraph, ticket: int) -> torch.Tensor:
