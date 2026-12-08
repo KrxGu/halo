@@ -30,6 +30,8 @@ _FORWARD_ATTR = "_message_reading_forward"
 # Text-model forwards running with the switch on: only their message reads defer.
 _deferring = [0]
 _warned_trainable = []
+# Reads running inside a looped layer's forward, whose messages go straight to that forward.
+_reading_in_layer = [0]
 
 
 def stacks_in_checkpoint_enabled() -> bool:
@@ -116,7 +118,11 @@ def _reading_forward(upstream):
         if loop_layer_idx is None:
             return upstream(self, *args, **kwargs)
         *args, block_states, partial_block_states = args
-        messages = _read(self.__dict__[_SOURCE_ATTR], block_states, partial_block_states, loop_layer_idx)
+        _reading_in_layer[0] += 1
+        try:
+            messages = _read(self.__dict__[_SOURCE_ATTR], block_states, partial_block_states, loop_layer_idx)
+        finally:
+            _reading_in_layer[0] -= 1
         return upstream(self, *args, messages, **kwargs)
 
     return forward
@@ -133,6 +139,11 @@ def _scoped_text_forward(upstream):
             _deferring[0] -= on
 
     return forward
+
+
+def reading_in_layer() -> bool:
+    """A message read whose result goes straight to the looped layer's forward, past any checkpoint's inputs."""
+    return _reading_in_layer[0] > 0
 
 
 def message_stacks_installed() -> bool:

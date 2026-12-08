@@ -23,6 +23,7 @@ from halo.models.families.inkling2_lean_residual import LEAN_FORWARDS, uses_lean
 from halo.models.families.inkling2_message_stacks import (
     apply_inkling2_message_stacks,
     message_stacks_installed,
+    reading_in_layer,
     stacks_in_checkpoint_enabled,
 )
 from halo.models.gradient_checkpointing import in_backward_pass, patch_layer_forward, sizing_kept_sets
@@ -88,8 +89,15 @@ def _block_attention_residual_forward(self, block_states, partial_block_states):
     matmuls."""
     queries = self.query.float().view(-1, self.query.shape[-1])
     if _fuses_read(block_states, partial_block_states, queries):
-        from halo.kernels.inkling2_residual_read import AttentionResidualRead  # noqa: PLC0415 - Triton may be missing
+        from halo.kernels.inkling2_residual_read import (  # noqa: PLC0415 - Triton may be missing
+            AttentionResidualRead,
+            AttentionResidualReadSplit,
+            split_read_enabled,
+        )
 
+        if queries.shape[0] > 1 and split_read_enabled():
+            # One output per query: nothing to unbind, so backward stacks no gradient.
+            return AttentionResidualReadSplit.apply(block_states, partial_block_states, queries, self.norm.eps)
         read = AttentionResidualRead.apply(block_states, partial_block_states, queries, self.norm.eps)
         # One query: a squeeze's backward is a view, where unbind's stacks a copy of the gradient.
         if queries.shape[0] == 1 and env_flag("HALO_RESID_READ_NO_UNBIND", True):
@@ -145,11 +153,18 @@ def _message_attention_residual_forward(self, block_states, partial_block_states
     pass's block states, as :func:`_block_attention_residual_forward`. Upstream hands them to the attention interface,
     which under ``inkling2_relative_flex`` would run the toolkit kernel on a call that has no heads."""
     if _fuses_read(block_states, partial_block_states, self.query[loop_layer_idx]):
-        from halo.kernels.inkling2_residual_read import AttentionResidualRead  # noqa: PLC0415 - Triton may be missing
-
-        return AttentionResidualRead.apply(
-            block_states, partial_block_states, self.query[loop_layer_idx].float(), self.norm.eps
+        from halo.kernels.inkling2_residual_read import (  # noqa: PLC0415 - Triton may be missing
+            AttentionResidualRead,
+            AttentionResidualReadSplit,
+            split_read_enabled,
         )
+
+        queries = self.query[loop_layer_idx].float()
+        # One output per query where the messages go straight to the lean looped forward, which takes them apart: a
+        # tuple passed through a checkpoint's inputs or to upstream's forward would not do.
+        if split_read_enabled() and reading_in_layer() and uses_lean_residual():
+            return AttentionResidualReadSplit.apply(block_states, partial_block_states, queries, self.norm.eps)
+        return AttentionResidualRead.apply(block_states, partial_block_states, queries, self.norm.eps)
     stacked_states = torch.cat([block_states, partial_block_states.unsqueeze(-2)], dim=-2)
     stacked_states = self.norm(stacked_states.float())
     hidden_size = stacked_states.shape[-1]

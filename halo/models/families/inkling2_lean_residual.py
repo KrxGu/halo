@@ -101,6 +101,12 @@ def _full_forward(
     return _layer_tail(self, block_residual, block_states, hidden_states, dtype, None, conv_kwargs)
 
 
+def _taken_apart(messages):
+    """The four messages: the read's ``[..., 4, hidden]`` stack unbound, or its four outputs as they come
+    (``HALO_RESID_READ_SPLIT_OUT``)."""
+    return messages if isinstance(messages, tuple) else messages.unbind(-2)
+
+
 def _sliding_loop_forward(
     self,
     hidden_states,
@@ -120,7 +126,7 @@ def _sliding_loop_forward(
     if messages is None:
         query_hidden_states = key_hidden_states = value_hidden_states = self.input_layernorm(hidden_states)
     else:
-        query_message, key_message, value_message, mlp_message = messages.unbind(-2)
+        query_message, key_message, value_message, mlp_message = _taken_apart(messages)
         query_hidden_states = self.input_layernorm(self.q_message_gate(hidden_states, query_message))
         key_hidden_states = self.input_layernorm(self.k_message_gate(hidden_states, key_message))
         value_hidden_states = self.input_layernorm(self.v_message_gate(hidden_states, value_message))
@@ -156,7 +162,7 @@ def _full_loop_forward(
     query_hidden_states, key_hidden_states, value_hidden_states = self.attention_input(block_states, hidden_states)
     mlp_message = None
     if messages is not None:
-        query_message, key_message, value_message, mlp_message = messages.unbind(-2)
+        query_message, key_message, value_message, mlp_message = _taken_apart(messages)
         query_hidden_states = self.q_message_gate(query_hidden_states, query_message)
         key_hidden_states = self.k_message_gate(key_hidden_states, key_message)
         value_hidden_states = self.v_message_gate(value_hidden_states, value_message)
