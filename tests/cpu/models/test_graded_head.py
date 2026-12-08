@@ -99,3 +99,7 @@ def test_a_batch_with_no_supervised_row_has_zero_loss_and_gradient():
         loss, correct = head_loss(_project_with(head), got, targets, 1.0, graded_only=True, chunk_rows=chunk_rows)
         loss.backward()
         assert loss == 0 and correct == 0 and (got.grad == 0).all()
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

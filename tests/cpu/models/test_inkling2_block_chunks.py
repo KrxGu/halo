@@ -76,3 +76,7 @@ def test_a_wrong_tracking_is_refused(monkeypatch):
     monkeypatch.setattr(tracker, "observe", lambda layer, hidden, block_states: (hidden.unsqueeze(-2) * 0 + 1,))
     with pytest.raises(RuntimeError, match="HALO_BLOCK_CHUNKS tracked"):
         _run(monkeypatch, True, reentrant=True)
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))

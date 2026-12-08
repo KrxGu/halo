@@ -84,3 +84,7 @@ def test_the_graded_loss_trains_a_trainable_head(monkeypatch):
 def test_the_liger_loss_and_the_new_switches_are_exclusive(monkeypatch):
     with pytest.raises(ValueError, match="HALO_FUSED_HEAD_LOSS replaces"):
         _run(monkeypatch, {"HALO_FUSED_HEAD_LOSS": "1", "HALO_GRADED_HEAD": "1"})
+
+
+if __name__ == "__main__":
+    raise SystemExit(pytest.main([__file__, "-v"]))
