@@ -2,6 +2,7 @@
 arguments, input, staging and the publish to a local path, S3 or the Hub."""
 
 import contextlib
+import ctypes
 import hashlib
 import logging
 import os
@@ -92,7 +93,24 @@ def apply_tokenizer_overrides(tokenizer, config: PreprocessingConfig) -> None:
         tokenizer.pad_token = tokenizer.eos_token
 
 
+_M_TOP_PAD = -2  # glibc mallopt() parameter id
+_HEAP_GROWTH_STEP = 64 << 20
+
+
+def grow_heap_in_large_steps() -> None:
+    """Ask glibc to extend the heap 64 MiB at a time instead of by each request's size. A tokenizer.json parse builds a
+    few hundred MB of small allocations, and on a sandboxed kernel (gVisor) every heap extension is a slow call: the
+    first parse took 1.0 s instead of 0.4 s. No effect on results; skipped off glibc and when MALLOC_TOP_PAD_ is set."""
+    if "MALLOC_TOP_PAD_" in os.environ or not sys.platform.startswith("linux"):
+        return
+    try:
+        ctypes.CDLL(None).mallopt(_M_TOP_PAD, _HEAP_GROWTH_STEP)
+    except (AttributeError, OSError):
+        logger.debug("glibc mallopt is not available; the heap grows in its default steps.")
+
+
 def load_tokenizer(config: PreprocessingConfig) -> PreTrainedTokenizer:
+    grow_heap_in_large_steps()
     logger.info(f"Loading tokenizer from {config.model_name_or_path}")
     start_encoder_build(config)
     tokenizer = AutoTokenizer.from_pretrained(config.model_name_or_path, trust_remote_code=config.trust_remote_code)

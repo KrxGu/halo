@@ -335,15 +335,15 @@ struct EncoderBuild {
 
 #[pymethods]
 impl EncoderBuild {
-    /// The built encoder, provided `expected` (the loaded tokenizer's own compact JSON) is byte for byte the file the
-    /// encoder was built from, less its formatting whitespace; raises otherwise, and when the build failed. It does not
-    /// wait for the text column.
-    fn finish(&mut self, py: Python<'_>, expected: &str) -> PyResult<Encoder> {
+    /// The built encoder, provided `expected` (the loaded tokenizer's own compact JSON, as bytes) is byte for byte the
+    /// file the encoder was built from, less its formatting whitespace; raises otherwise, and when the build failed. It
+    /// does not wait for the text column.
+    fn finish(&mut self, py: Python<'_>, expected: &[u8]) -> PyResult<Encoder> {
         let built = py.detach(|| self.built.lock().map_err(|_| ())?.recv().map_err(|_| ()));
         let (tokenizer, json) = built
             .map_err(|_| PyValueError::new_err("the build thread failed"))?
             .map_err(PyValueError::new_err)?;
-        if json != expected.as_bytes() && !matches!((ids_view(&json), ids_view(expected.as_bytes())), (Some(a), Some(b)) if a == b) {
+        if json != expected && !matches!((ids_view(&json), ids_view(expected)), (Some(a), Some(b)) if a == b) {
             return Err(PyValueError::new_err("the loaded tokenizer is not its tokenizer.json"));
         }
         Ok(Encoder { tokenizer, workers: WorkerPool::new(), early: Mutex::new(self.early.take()) })

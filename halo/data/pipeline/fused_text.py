@@ -72,10 +72,12 @@ def _input_key(found: tuple, config: Any) -> tuple:
 
 
 def _prebuilt_encoder(tokenizer: PreTrainedTokenizer) -> Any:
-    """The encoder built from the tokenizer file when that file is, less its whitespace, the loaded tokenizer's own JSON, else None."""
+    """The encoder built from the tokenizer file when that file is, less its whitespace, the loaded tokenizer's own JSON, else None.
+    That JSON is the backend's pickle state: the bytes of the same ``serde_json::to_string`` that ``to_str()`` returns, without
+    the 11 MB Python string (made from the UTF-8 on the way out, converted back to UTF-8 for the compare)."""
     build, _handoff.build = _handoff.build, None
     try:
-        return build.finish(tokenizer.backend_tokenizer.to_str()) if build else None
+        return build.finish(tokenizer.backend_tokenizer.__getstate__()) if build else None
     except Exception as exc:  # the loaded tokenizer is not its file, or the file does not build: build the usual way
         logger.info("Encoder built from the tokenizer file not used (%s).", exc)
         return None
