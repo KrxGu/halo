@@ -23,6 +23,7 @@ print({_MARKER!r} + "|".join({{check}}()))
         "interpreted_split_findings",
         "interpreted_skewed_logits_findings",
         "interpreted_unfilled_findings",
+        "interpreted_small_tile_findings",
         "interpreted_model_findings",
     ],
 )

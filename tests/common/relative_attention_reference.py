@@ -6,6 +6,7 @@ import os
 from collections import Counter
 from contextlib import contextmanager
 
+import numpy as np
 import torch
 from peft import LoraConfig, get_peft_model
 from triton.runtime.interpreter import InterpretedFunction
@@ -172,6 +173,61 @@ def interpreted_unfilled_findings() -> list[str]:
                             findings.append(f"{name} differs unfilled at {case}, {tiles}, split {split}, {skewed}")
     os.environ.pop("HALO_ATTN_DKV_SPLIT", None)
     os.environ.pop("HALO_ATTN_NO_DKV_ZERO", None)
+    return findings
+
+
+@contextmanager
+def fixed_order_dots():
+    """The interpreter's ``tl.dot`` summing each entry over the shared dimension in one fixed order, as a GPU's
+    matrix instructions do whatever the tile: numpy's matmul rounds an entry differently with the matrices' shapes."""
+    from triton.runtime.interpreter import InterpreterBuilder, TensorHandle
+
+    original = InterpreterBuilder.create_dot
+
+    def create_dot(self, a, b, d, input_precision, max_num_imprecise_acc):
+        if a.dtype.primitive_bitwidth == 8 or b.dtype.primitive_bitwidth == 8:
+            return original(self, a, b, d, input_precision, max_num_imprecise_acc)
+        dtype = d.data.dtype
+        total = np.zeros(d.data.shape, dtype)
+        for i in range(a.data.shape[-1]):
+            total += a.data[..., :, i : i + 1].astype(dtype) * b.data[..., i : i + 1, :].astype(dtype)
+        return TensorHandle(total + d.data, d.dtype.scalar)
+
+    InterpreterBuilder.create_dot = create_dot
+    try:
+        yield
+    finally:
+        InterpreterBuilder.create_dot = original
+
+
+def interpreted_small_tile_findings() -> list[str]:
+    """The key-gradient kernel on a narrower key tile (``HALO_ATTN_DKV_SMALL_TILE``, as short rows run it) against the
+    card's tile: the outputs and every gradient bit for bit, on packed, windowed and left-padded rows, an extent past
+    the row, split and unsplit, and the logits plain or made skewed; dots summed in a fixed order (fixed_order_dots)."""
+    with fixed_order_dots():
+        return _small_tile_findings()
+
+
+def _small_tile_findings() -> list[str]:
+    findings = []
+    cases = (*_CASES, (1, 2, 2, 40, 16, 128, 9, (25, 15), 0))
+    for tiles in ({**_TILES[2], "dkv": (16, 64, 4, 1)}, {**_TILES[2], "dkv": (32, 64, 4, 1)}):
+        relative_attention.DEFAULT_TILES = tiles
+        for case in cases:
+            for split in ("1", "2"):
+                os.environ["HALO_ATTN_DKV_SPLIT"] = split
+                for skewed in (None, "kept"):
+                    os.environ["HALO_ATTN_DKV_SMALL_TILE"] = "0"
+                    wide, _ = _attention_case(case, skewed)
+                    for narrow in ("32", "16"):
+                        os.environ["HALO_ATTN_DKV_SMALL_TILE"] = narrow
+                        got, _ = _attention_case(case, skewed)
+                        for name, a, b in zip(_GRADIENTS, got, wide, strict=True):
+                            if not torch.equal(a, b):
+                                findings.append(f"{name} differs on key tile {narrow} at {case}, {tiles}, split "
+                                                f"{split}, {skewed}")  # fmt: skip
+    os.environ.pop("HALO_ATTN_DKV_SPLIT", None)
+    os.environ.pop("HALO_ATTN_DKV_SMALL_TILE", None)
     return findings
 
 

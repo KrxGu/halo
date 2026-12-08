@@ -229,6 +229,39 @@ def check_bf16_against_fp64() -> None:
     )
 
 
+def check_small_key_tile_is_bit_equal() -> None:
+    """One attention call at Inkling-2-Mini's grouping (24 query and 8 KV heads of 128, relative extent 1024) at 1,024
+    and 2,048 tokens, bf16: the key-gradient kernel on its narrowed key tile (``HALO_ATTN_DKV_SMALL_TILE``, the default
+    and fixed at 32) gives the output and every gradient bit for bit as on the card's tile."""
+    import os
+
+    heads, kv_heads, head_dim, extent = 24, 8, 128, 1024
+    for length in (1024, 2048):
+        generator = torch.Generator(device=DEV).manual_seed(5)
+        shapes = ((1, heads, length, head_dim), (1, kv_heads, length, head_dim), (1, kv_heads, length, head_dim),
+                  (1, heads, length, extent), (1, heads, length, 1))  # fmt: skip
+        inputs = [torch.randn(*shape, device=DEV, dtype=torch.bfloat16, generator=generator) for shape in shapes]
+
+        def run_once(setting: str) -> list[torch.Tensor]:
+            os.environ["HALO_ATTN_DKV_SMALL_TILE"] = setting
+            q, k, v, rel, sinks = (t.detach().clone().requires_grad_() for t in inputs)
+            out, _ = inkling2_relative_flex_attention(
+                _Layer(), q, k, v, None, scaling=head_dim**-0.5, position_bias=rel, sinks=sinks
+            )
+            out.float().square().mean().backward()
+            return [out.detach(), q.grad, k.grad, v.grad, rel.grad, sinks.grad]
+
+        try:
+            wide = run_once("0")
+            for setting in ("1", "32", "64"):
+                got = run_once(setting)
+                for name, a, b in zip(("out", "dq", "dk", "dv", "drel", "dsinks"), got, wide, strict=True):
+                    assert torch.equal(a, b), f"{name} differs at {length} tokens, HALO_ATTN_DKV_SMALL_TILE={setting}"
+        finally:
+            os.environ.pop("HALO_ATTN_DKV_SMALL_TILE", None)
+        log(f"  {length} tokens: the narrowed key-gradient tile is bit-equal")
+
+
 @gpu_test_main(exact_world_size=1, prefix="inkling2_relative_flex", partial_state=False)
 def run(ctx) -> dict:
     apply_inkling2_patches()
@@ -241,6 +274,7 @@ def run(ctx) -> dict:
     record_check(
         checks, "mini_packed_documents_stay_apart", lambda: check_packed_documents_stay_apart("inkling2_loop_text")
     )
+    record_check(checks, "small_key_tile_is_bit_equal", check_small_key_tile_is_bit_equal)
     record_check(checks, "speed_and_memory", check_speed_and_memory)
     record_check(checks, "bf16_against_fp64", check_bf16_against_fp64)
     return {"checks": checks}

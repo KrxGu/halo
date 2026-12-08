@@ -427,6 +427,32 @@ def _dkv_split(device: torch.device, programs: int, query_tiles: int) -> int:
     return max(1, min(wanted, query_tiles))
 
 
+# Longest row whose key-gradient kernel may narrow its key tile (``HALO_ATTN_DKV_SMALL_TILE``).
+_DKV_SMALL_TILE_TOKENS = 2048
+
+
+def _dkv_tile(
+    device: torch.device, tile: tuple[int, int, int, int], length: int, rows: int
+) -> tuple[int, int, int, int]:
+    """The key-gradient kernel's ``(query tile, key tile, warps, stages)`` for ``rows`` rows (batch x kv heads) of
+    ``length``. ``HALO_ATTN_DKV_SMALL_TILE`` 1 (the default) halves the card's key tile, to 32 at least and at 4 warps,
+    until the kernel has a program per multiprocessor, on rows up to :data:`_DKV_SMALL_TILE_TOKENS` (1k tokens of
+    Inkling-2-Mini run 64 programs on a B300's 148 otherwise); 0 keeps the card's tile, and 16 or more fixes the key
+    tile at any length. The results are the same bit for bit: a key's gradient still sums the same query tiles in the
+    same order, the query tiles before a narrower key tile adding exact zeros, and each logit's gradient is written
+    once."""
+    bm, bn, warps, stages = tile
+    wanted = env_int("HALO_ATTN_DKV_SMALL_TILE", 1)
+    if wanted >= 16:
+        return bm, wanted, min(warps, 4) if wanted < bn else warps, stages
+    if wanted != 1 or device.type != "cuda" or length > _DKV_SMALL_TILE_TOKENS:
+        return tile
+    narrow = bn
+    while narrow > 32 and triton.cdiv(length, narrow) * rows < _multiprocessors(device.index):
+        narrow //= 2
+    return tile if narrow == bn else (bm, narrow, min(warps, 4), stages)
+
+
 def _ring_size(extent: int) -> int:
     """A power of two over ``extent``, and over the widest key tile."""
     return max(128, 1 << (extent - 1).bit_length())
@@ -609,7 +635,8 @@ class RelativeAttention(torch.autograd.Function):
         delta = torch.empty(batch, length, heads, device=q.device, dtype=torch.float32)
         _delta_kernel[(triton.cdiv(delta.numel(), 64),)](out, d_out, delta, delta.numel(), D=dim, ROWS=64)
 
-        tiles = _tiles(q.device)
+        tiles = dict(_tiles(q.device))
+        tiles["dkv"] = _dkv_tile(q.device, tiles["dkv"], length, batch * k.shape[1])
 
         def config(kernel):
             bm, bn, warps, stages = tiles[kernel]
