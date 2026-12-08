@@ -106,10 +106,10 @@ def interpreted_attention_findings() -> list[str]:
 
 
 def interpreted_split_findings() -> list[str]:
-    """The key-gradient kernel with each key tile's query range split over 2, 3 and 8 programs (more than a row has query
-    tiles) against the dense computation, and against the unsplit kernel, whose partial sums only differ in order."""
+    """The key-gradient kernel with each key tile's query range split over 2, 3 and 8 programs (8 is capped at the query
+    tiles a row has) against the dense computation, and against the unsplit kernel, whose partial sums only differ in order."""
     findings = []
-    relative_attention.DEFAULT_TILES = _TILES[1]
+    relative_attention.DEFAULT_TILES = _TILES[2]
     for case in _CASES:
         os.environ["HALO_ATTN_DKV_SPLIT"] = "1"
         whole, want = _attention_case(case)
@@ -118,7 +118,7 @@ def interpreted_split_findings() -> list[str]:
             got, _ = _attention_case(case)
             findings += _gaps(got, want, 2e-4, f"at {case}, split {split}")
             findings += _gaps(got, whole, 1e-5, f"against the unsplit kernel at {case}, split {split}")
-    os.environ.pop("HALO_ATTN_DKV_SPLIT")
+    os.environ.pop("HALO_ATTN_DKV_SPLIT", None)
     return findings
 
 
