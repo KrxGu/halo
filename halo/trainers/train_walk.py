@@ -1,4 +1,4 @@
-"""``HALO_SKIP_TRAIN_WALK`` (off by default, ``1`` on): HF's ``Trainer.training_step`` calls ``model.train()`` every
+"""``HALO_SKIP_TRAIN_WALK`` (on by default, ``0`` off): HF's ``Trainer.training_step`` calls ``model.train()`` every
 step, a walk that sets ``.training`` on every module (2,704 on Inkling-2-Mini with LoRA, 5-7 ms on the judge host, with
 nothing queued on the GPU). With the switch on, a step whose model is already wholly in train mode skips that walk: the
 model's ``train`` is shadowed by a no-op for the inherited step only. The check reads ``.training`` off a module list
@@ -19,7 +19,7 @@ _PLAIN_TRAINS = frozenset({nn.Module.train, PreTrainedModel.train})
 
 
 def skips_train_walk() -> bool:
-    return env_flag("HALO_SKIP_TRAIN_WALK", False)
+    return env_flag("HALO_SKIP_TRAIN_WALK", True)
 
 
 class TrainWalk:

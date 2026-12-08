@@ -42,4 +42,4 @@ def uses_lean_value_norm() -> bool:
 
 
 def uses_fewer_kernels() -> bool:
-    return env_flag("HALO_FEWER_KERNELS", False)
+    return env_flag("HALO_FEWER_KERNELS", True)
