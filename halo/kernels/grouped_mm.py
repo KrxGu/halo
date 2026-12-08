@@ -5,12 +5,32 @@ import torch
 import torch.nn.functional as F
 from torch.autograd import Function
 
+from halo.env import env_flag
+from halo.kernels.grouped_mm_few_rows import FEW_ROWS_MAX_MEAN_ROWS, grouped_mm_few_rows
+
 # torch's grouped GEMM reads every operand's trailing stride as a multiple of this; a rank or width below it is refused
 # with a stride error at the first matmul, not at construction.
 GROUPED_MM_STRIDE_ALIGNMENT_BYTES = 16
 # torch's bf16 grouped GEMM (GroupMM.cu, SM 9.x and 10.x) takes a small CUTLASS tile where the rows per group (for the
 # weight gradient, the weight's input width) or the output width is at most this, else a large one: two per layout.
 GROUPED_MM_SMALL_TILE_DIM = 128
+
+
+def _grouped_mm_rows(mat_a, mat_b, offs):
+    """Row-grouped ``F.grouped_mm`` (2D ``mat_a``, 3D ``mat_b``). Under ``HALO_GROUPED_MM_FEW_ROWS`` a bf16 call with
+    at most ``FEW_ROWS_MAX_MEAN_ROWS`` mean rows per group runs the Triton kernel: the same fp32 accumulation, not
+    bit-equal."""
+    if (
+        offs is not None
+        and mat_a.is_cuda
+        and mat_a.dim() == 2
+        and mat_b.dim() == 3
+        and mat_a.dtype == mat_b.dtype == torch.bfloat16
+        and mat_a.shape[0] <= FEW_ROWS_MAX_MEAN_ROWS * mat_b.shape[0]
+        and env_flag("HALO_GROUPED_MM_FEW_ROWS", False)
+    ):
+        return grouped_mm_few_rows(mat_a, mat_b, offs)
+    return F.grouped_mm(mat_a, mat_b, offs=offs)
 
 
 def grouped_mm_grads(mat_a, mat_b, grad_output, offs, needs_a: bool, needs_b: bool):
@@ -22,7 +42,7 @@ def grouped_mm_grads(mat_a, mat_b, grad_output, offs, needs_a: bool, needs_b: bo
             grad_output = torch.empty(grad_output.shape, dtype=grad_output.dtype, device=grad_output.device)
         else:
             grad_output = grad_output.contiguous()
-    grad_a = F.grouped_mm(grad_output, mat_b.transpose(-2, -1), offs=offs) if needs_a else None
+    grad_a = _grouped_mm_rows(grad_output, mat_b.transpose(-2, -1), offs) if needs_a else None
     grad_b = F.grouped_mm(mat_a.transpose(-2, -1), grad_output, offs=offs) if needs_b else None
     return grad_a, grad_b
 
@@ -38,7 +58,7 @@ class _GroupedMMFunction(Function):
         # ``grad_a`` reads the weights and ``grad_b`` the activations: a frozen bank (a LoRA run's experts) never reads
         # the activations again, which at top-8 are eight rows per token held per layer for nothing.
         ctx.save_for_backward(mat_a if ctx.needs_input_grad[1] else None, mat_b if ctx.needs_input_grad[0] else None, offs)
-        return F.grouped_mm(mat_a, mat_b, offs=offs)
+        return _grouped_mm_rows(mat_a, mat_b, offs)
 
     @staticmethod
     def backward(ctx, grad_output):
