@@ -231,6 +231,41 @@ def _small_tile_findings() -> list[str]:
     return findings
 
 
+def interpreted_dq_from_ds_findings() -> list[str]:
+    """The query gradient reading ``ds`` from the logits' gradient (``HALO_ATTN_DQ_FROM_DS``) against computing it: the
+    outputs and every gradient bit for bit, on packed, windowed and left-padded rows, extents under, past and beyond a
+    window, split and unsplit, the logits plain or made skewed, the logits' gradient unfilled (NaN where unwritten);
+    dots summed in a fixed order (fixed_order_dots)."""
+    with fixed_order_dots():
+        return _dq_from_ds_findings()
+
+
+def _dq_from_ds_findings() -> list[str]:
+    findings, empty_like = [], torch.empty_like
+    cases = (*_CASES, (2, 4, 2, 45, 16, 40, 20, (17, 28), 5), (1, 2, 2, 40, 16, 128, 9, (25, 15), 0))
+    torch.empty_like = lambda *args, **kwargs: empty_like(*args, **kwargs).fill_(float("nan"))
+    try:
+        for tiles in _TILES[1:]:
+            relative_attention.DEFAULT_TILES = tiles
+            for case in cases:
+                for split in ("1", "2"):
+                    os.environ["HALO_ATTN_DKV_SPLIT"] = split
+                    for skewed in (None, "kept"):
+                        os.environ["HALO_ATTN_DQ_FROM_DS"] = "0"
+                        computed, _ = _attention_case(case, skewed)
+                        os.environ["HALO_ATTN_DQ_FROM_DS"] = "1"
+                        read, _ = _attention_case(case, skewed)
+                        for name, a, b in zip(_GRADIENTS, read, computed, strict=True):
+                            if not torch.equal(a, b):
+                                findings.append(f"{name} differs read from ds at {case}, {tiles}, split {split}, "
+                                                f"{skewed}")  # fmt: skip
+    finally:
+        torch.empty_like = empty_like
+        os.environ.pop("HALO_ATTN_DKV_SPLIT", None)
+        os.environ.pop("HALO_ATTN_DQ_FROM_DS", None)
+    return findings
+
+
 KERNEL_MODULES = (
     "relative_attention",
     "softcapped_swiglu",

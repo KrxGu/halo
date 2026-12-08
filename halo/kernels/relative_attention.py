@@ -204,11 +204,51 @@ def _dq_tiles(lo, hi, dq, q, do, lse, delta, k_ptr, v_ptr, kv_row, rows, first_q
     return dq
 
 
+@triton.jit
+def _dq_from_ds_tiles(lo, hi, dq, k_ptr, kv_row, rows, first_q, valid_ptr, dbias_bh, stride_bias_l, length,
+                      extent, BLOCK_N: tl.constexpr, D: tl.constexpr, PRECISION: tl.constexpr,
+                      MASKED: tl.constexpr):  # fmt: skip
+    """:func:`_dq_tiles` over key tiles each reachable pair of which is within ``extent``, reading ``ds`` from the
+    logits' gradient the key-gradient kernel wrote instead of computing it again; unreached pairs (unwritten there)
+    count 0, as their ``p`` of 0 makes them."""
+    dims = tl.arange(0, D)
+    for kv0 in range(lo, hi, BLOCK_N):
+        kv_idx = kv0 + tl.arange(0, BLOCK_N)
+        kv_ok = kv_idx < length
+        k = tl.load(k_ptr + (kv_row + kv_idx[:, None]) * D + dims[None, :], mask=kv_ok[:, None], other=0.0)
+        allowed = (tl.load(valid_ptr + kv_idx, mask=kv_ok, other=0) > 0)[None, :]
+        if MASKED:
+            distance = rows[:, None] - kv_idx[None, :]
+            allowed = (distance >= 0) & (distance < extent) & (kv_idx[None, :] >= first_q[:, None]) & allowed
+        ds = tl.load(_ring_at(dbias_bh, rows, kv0, stride_bias_l, BLOCK_N), mask=allowed, other=0.0)
+        dq += tl.dot(ds.to(k.dtype), k, input_precision=PRECISION)
+    return dq
+
+
+@triton.jit
+def _dq_range(lo, hi, dq, q, do, lse, delta, k_ptr, v_ptr, kv_row, rows, first_q, valid_ptr, bias_bh, dbias_bh,
+              stride_bias_l, length, extent, qk_scale, q0, near_all, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr,
+              D: tl.constexpr, PRECISION: tl.constexpr, MASKED: tl.constexpr, FROM_DS: tl.constexpr):  # fmt: skip
+    """The key tiles ``[lo, hi)`` in order: under ``FROM_DS`` those every reachable pair of which is within ``extent``
+    (all, when ``near_all``) take ``ds`` from the logits' gradient, the ones before them compute it."""
+    split = hi
+    if FROM_DS:
+        # the first key tile at or past ``q0 + BLOCK_M - extent`` has every pair within ``extent``
+        near = lo + tl.maximum(q0 + BLOCK_M - extent - lo + BLOCK_N - 1, 0) // BLOCK_N * BLOCK_N
+        split = tl.minimum(tl.where(near_all, lo, near), hi)
+    dq = _dq_tiles(lo, split, dq, q, do, lse, delta, k_ptr, v_ptr, kv_row, rows, first_q, valid_ptr, bias_bh,
+                   stride_bias_l, length, extent, qk_scale, q0, BLOCK_M, BLOCK_N, D, PRECISION, MASKED)  # fmt: skip
+    if FROM_DS:
+        dq = _dq_from_ds_tiles(split, hi, dq, k_ptr, kv_row, rows, first_q, valid_ptr, dbias_bh, stride_bias_l,
+                               length, extent, BLOCK_N, D, PRECISION, MASKED)  # fmt: skip
+    return dq
+
+
 @triton.jit(do_not_specialize=_NO_SPECIALIZE)
 def _dq_kernel(
-    q_ptr, k_ptr, v_ptr, bias_ptr, first_ptr, valid_ptr, do_ptr, lse_ptr, delta_ptr, dq_ptr,
+    q_ptr, k_ptr, v_ptr, bias_ptr, first_ptr, valid_ptr, do_ptr, lse_ptr, delta_ptr, dq_ptr, dbias_ptr,
     length, extent, scale, heads, group, stride_bias_b, stride_bias_h, stride_bias_l,
-    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr, PRECISION: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr, PRECISION: tl.constexpr, FROM_DS: tl.constexpr,
 ):  # fmt: skip
     pid_m, bh = tl.num_programs(0) - 1 - tl.program_id(0), tl.program_id(1)  # the longest rows launch first
     batch, head = bh // heads, bh % heads
@@ -226,13 +266,17 @@ def _dq_kernel(
     delta = tl.load(delta_ptr + (batch * length + rows).to(tl.int64) * heads + head, mask=row_ok, other=0.0)
     first_q = tl.load(first_ptr + batch * length + rows, mask=row_ok, other=length)
     bias_bh = bias_ptr + batch.to(tl.int64) * stride_bias_b + head.to(tl.int64) * stride_bias_h
+    dbias_bh = dbias_ptr + batch.to(tl.int64) * stride_bias_b + head.to(tl.int64) * stride_bias_h
     dq = tl.zeros([BLOCK_M, D], tl.float32)
     start, a, b, stop = _key_ranges(first_ptr + batch * length, q0, length, BLOCK_M, BLOCK_N)
-    args = (k_ptr, v_ptr, kv_row, rows, first_q, valid_ptr + batch * length, bias_bh, stride_bias_l, length, extent,
-            scale * _LOG2E, q0)  # fmt: skip
-    dq = _dq_tiles(start, a, dq, q, do, lse, delta, *args, BLOCK_M, BLOCK_N, D, PRECISION, True)
-    dq = _dq_tiles(a, b, dq, q, do, lse, delta, *args, BLOCK_M, BLOCK_N, D, PRECISION, False)
-    dq = _dq_tiles(tl.maximum(b, start), stop, dq, q, do, lse, delta, *args, BLOCK_M, BLOCK_N, D, PRECISION, True)
+    # every query of the tile reaches no further back than ``extent`` (a window within it, or short documents)
+    near_all = tl.max(tl.where(row_ok, rows - first_q, 0)) < extent
+    args = (k_ptr, v_ptr, kv_row, rows, first_q, valid_ptr + batch * length, bias_bh, dbias_bh, stride_bias_l, length,
+            extent, scale * _LOG2E, q0, near_all)  # fmt: skip
+    dq = _dq_range(start, a, dq, q, do, lse, delta, *args, BLOCK_M, BLOCK_N, D, PRECISION, True, FROM_DS)
+    dq = _dq_range(a, b, dq, q, do, lse, delta, *args, BLOCK_M, BLOCK_N, D, PRECISION, False, FROM_DS)
+    dq = _dq_range(tl.maximum(b, start), stop, dq, q, do, lse, delta, *args, BLOCK_M, BLOCK_N, D, PRECISION, True,
+                   FROM_DS)  # fmt: skip
     tl.store(dq_ptr + q_at, (dq * scale).to(dq_ptr.dtype.element_ty), mask=row_ok[:, None])
 
 
@@ -645,12 +689,28 @@ class RelativeAttention(torch.autograd.Function):
         shape, strides, dtype = ctx.bias_layout
         extent, ring, bias_strides = ctx.extent, skewed.shape[-1], skewed.stride()[:3]
         dq = dk = dv = dbias = dsinks = None
-        if ctx.needs_input_grad[0]:
+        # ``HALO_ATTN_DQ_FROM_DS``: the query gradient runs after the key gradient and reads its ``ds`` from the
+        # logits' gradient that kernel wrote, the same bits where storing it in the logits' dtype rounds as the cast to
+        # the keys' dtype does.
+        from_ds = (
+            env_flag("HALO_ATTN_DQ_FROM_DS", False)
+            and ctx.needs_input_grad[0]
+            and ctx.needs_input_grad[3]
+            and skewed.dtype in (torch.float32, k.dtype)
+        )
+        skewed_grad = None
+
+        def query_gradient():
             dq = torch.empty_like(q)
             _dq_kernel[(triton.cdiv(length, tiles["dq"][0]), batch * heads)](
-                q, k, v, skewed, first, valid, d_out, lse, delta, dq,
+                q, k, v, skewed, first, valid, d_out, lse, delta, dq, skewed if skewed_grad is None else skewed_grad,
                 length, extent, ctx.scale, heads, group, *bias_strides, **config("dq"),
+                FROM_DS=skewed_grad is not None,
             )  # fmt: skip
+            return dq
+
+        if ctx.needs_input_grad[0] and not from_ds:
+            dq = query_gradient()
         if any(ctx.needs_input_grad[1:4]):
             dk, dv = torch.empty_like(k), torch.empty_like(v)
             wants_bias = ctx.needs_input_grad[3]
@@ -678,6 +738,8 @@ class RelativeAttention(torch.autograd.Function):
                 _dkv_sum_kernel[(triton.cdiv(dk.numel(), 1024),)](
                     partials, dk, dv, dk.numel(), ctx.scale, SPLIT=split, BLOCK=1024
                 )
+            if from_ds:
+                dq = query_gradient()
             if wants_bias and ctx.skewed:
                 dbias = skewed_grad
             elif wants_bias:
