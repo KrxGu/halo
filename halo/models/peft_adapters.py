@@ -262,16 +262,18 @@ def _exact_scaled_add(scaling: float) -> bool:
 
 
 def uses_fused_lora() -> bool:
-    """``HALO_LORA_FUSED`` (off by default, ``1`` on): a vanilla LoRA linear over a frozen bias-free base runs as one
-    autograd Function (:class:`_FusedLoraLinear`) that adds the adapter's product in the base GEMM's epilogue and,
-    in backward, the adapter's input gradient in the base input-gradient GEMM's epilogue. Not bit-equal: each sum is
-    rounded to the output dtype once instead of twice."""
-    return env_flag("HALO_LORA_FUSED", False)
+    """``HALO_LORA_FUSED`` (on by default, ``0`` off): a vanilla LoRA linear over a frozen bias-free base runs as one
+    autograd Function (:class:`_FusedLoraLinear`) that, in backward, adds the adapter's input gradient in the base
+    input-gradient GEMM's epilogue; its forward is PEFT's bits unless ``HALO_LORA_FUSED_FWD=1`` also adds the adapter's
+    product in the base GEMM's epilogue. Not bit-equal: each fused sum is rounded to the output dtype once instead of
+    twice."""
+    return env_flag("HALO_LORA_FUSED", True)
 
 
 class _FusedLoraLinear(torch.autograd.Function):
-    """``x @ W.T + scaling * (x @ A.T) @ B.T`` with ``W`` frozen. Forward: ``u = x A^T``, ``l = u B^T``, then
-    ``y = addmm(l, x, W^T, beta=scaling)``: the base GEMM reads ``l`` in its epilogue, so there is no separate add.
+    """``x @ W.T + scaling * (x @ A.T) @ B.T`` with ``W`` frozen. Forward: ``u = x A^T``, ``l = u B^T``, then PEFT's
+    ``y = x W^T + scaling * l``, or under ``HALO_LORA_FUSED_FWD=1`` ``y = addmm(l, x, W^T, beta=scaling)``: the base
+    GEMM reads ``l`` in its epilogue, so there is no separate add.
     Backward: ``gu = scaling * g B`` (the scale as the GEMM's alpha, no multiply over ``g``), ``dB = scaling * g^T u``,
     ``dA = gu^T x``, ``dx = addmm(gu A, g, W)``: the adapter's input gradient is the base GEMM's C input, so autograd
     adds no second input gradient. Saves ``x`` and ``u``, as PEFT's two linears do."""
@@ -281,9 +283,9 @@ class _FusedLoraLinear(torch.autograd.Function):
         x2 = x.reshape(-1, x.shape[-1])
         u = torch.mm(x2, lora_A.t())
         lora = torch.mm(u, lora_B.t())
-        if env_flag("HALO_LORA_FUSED_FWD", True):
+        if env_flag("HALO_LORA_FUSED_FWD", False):  # ``1``: the adapter product in the base GEMM's epilogue too
             y = torch.addmm(lora, x2, weight.t(), beta=scaling)
-        else:  # PEFT's forward bit for bit (``HALO_LORA_FUSED_FWD=0``): only the backward is fused
+        else:  # PEFT's forward bit for bit (the default, ``HALO_LORA_FUSED_FWD=0``): only the backward is fused
             y = torch.add(torch.mm(x2, weight.t()), lora, alpha=scaling)
         ctx.save_for_backward(x, u, weight, lora_A, lora_B)
         ctx.scaling = scaling

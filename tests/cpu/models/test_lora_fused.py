@@ -1,5 +1,6 @@
 """``HALO_LORA_FUSED``: the fused LoRA linear (:class:`_FusedLoraLinear`) gives PEFT's output and gradients, exactly in
-fp64 up to summation order and within bf16 rounding in bf16; and the switch is off by default."""
+fp64 up to summation order and within bf16 rounding in bf16, with the forward fused (``HALO_LORA_FUSED_FWD=1``) or
+PEFT's (the default); and the switch is on by default with the forward unfused."""
 
 import pytest
 import torch
@@ -29,6 +30,12 @@ def _run(fused, x, w, a, b, dy, scaling):
     return y, x.grad, a.grad, b.grad
 
 
+@pytest.fixture(params=["0", "1"], autouse=True)
+def fused_fwd(request, monkeypatch):
+    monkeypatch.setenv("HALO_LORA_FUSED_FWD", request.param)
+    return request.param
+
+
 @pytest.mark.parametrize("scaling", [2.0, 0.75])
 def test_fused_matches_unfused_fp64(scaling):
     args = _inputs(torch.float64)
@@ -54,8 +61,13 @@ def test_no_input_grad_when_x_frozen():
     assert a.grad is not None
 
 
-def test_switch_off_by_default(monkeypatch):
+def test_switch_on_by_default_with_the_forward_unfused(monkeypatch):
     monkeypatch.delenv("HALO_LORA_FUSED", raising=False)
-    assert not uses_fused_lora()
-    monkeypatch.setenv("HALO_LORA_FUSED", "1")
+    monkeypatch.delenv("HALO_LORA_FUSED_FWD", raising=False)
     assert uses_fused_lora()
+    x, w, a, b, _ = _inputs(torch.bfloat16)
+    x2 = x.detach().reshape(-1, x.shape[-1])
+    peft = torch.add(torch.mm(x2, w.t()), torch.mm(torch.mm(x2, a.detach().t()), b.detach().t()), alpha=2.0)
+    assert torch.equal(_FusedLoraLinear.apply(x, w, a, b, 2.0).reshape(peft.shape), peft)  # PEFT's forward bits
+    monkeypatch.setenv("HALO_LORA_FUSED", "0")
+    assert not uses_fused_lora()
