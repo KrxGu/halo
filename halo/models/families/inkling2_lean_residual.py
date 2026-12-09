@@ -67,12 +67,13 @@ def _conv_sum(convolution, hidden_states, residual, dtype, conv_kwargs):
 
 def _layer_tail(self, block_residual, block_states, hidden_states, dtype, mlp_message, conv_kwargs):
     """Upstream's forward from the post-attention convolution on."""
-    hidden_states = self.post_attention_convolution(hidden_states, **conv_kwargs)
     if self.is_block_boundary:
-        residual = hidden_states = _float(hidden_states)
+        residual = hidden_states = _conv_sum(self.post_attention_convolution, hidden_states, None, torch.float32, conv_kwargs)
         block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
     else:
-        residual = hidden_states = _sum(block_residual, hidden_states, torch.float32)
+        residual = hidden_states = _conv_sum(
+            self.post_attention_convolution, hidden_states, block_residual, torch.float32, conv_kwargs
+        )
     hidden_states = self.mlp_input(block_states, hidden_states)[0]
     if mlp_message is not None:
         with grad_slots(hidden_states, mlp_message):
