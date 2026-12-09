@@ -113,6 +113,7 @@ def residual_read_findings(dtype_name: str) -> list[str]:
             for value in ("0", "1"):
                 read.query.grad = None
                 os.environ["HALO_RESID_READ_NO_UNBIND"] = value
+                os.environ["HALO_RESID_READ_SPLIT_OUT"] = "0"  # this probe checks the stacked read's unbind
                 try:
                     leaves = [t.detach().clone().requires_grad_() for t in inputs]
                     outs = family._block_attention_residual_forward(read, *leaves)
@@ -121,6 +122,7 @@ def residual_read_findings(dtype_name: str) -> list[str]:
                     runs[value] = (out.detach(), [t.grad for t in leaves], read.query.grad.clone(), outs[0].grad_fn)
                 finally:
                     os.environ.pop("HALO_RESID_READ_NO_UNBIND", None)
+                    os.environ.pop("HALO_RESID_READ_SPLIT_OUT", None)
             (want, want_grads, want_query, _), (got, got_grads, got_query, got_fn) = runs["0"], runs["1"]
             label = f"{dtype_name} queries={queries} blocks={blocks}"
             if not (
