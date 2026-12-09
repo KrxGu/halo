@@ -511,9 +511,11 @@ def _skew(src: torch.Tensor, dst: torch.Tensor, n_src: int, n_dst: int, ring: in
 
 def _tiles(device: torch.device) -> dict[str, tuple[int, int, int, int]]:
     """The tile table for ``device``'s card, read at every call."""
-    if device.type == "cuda" and _shared_memory(device.index) > _WIDE_SHARED_MEMORY:
-        return WIDE_TILES
-    return DEFAULT_TILES
+    tiles = WIDE_TILES if device.type == "cuda" and _shared_memory(device.index) > _WIDE_SHARED_MEMORY else DEFAULT_TILES
+    stages = env_int("HALO_ATTN_DQ_STAGES", 0)  # B300 sweep: the query-gradient kernel at 1 stage ran 18% faster
+    if stages:
+        tiles = {**tiles, "dq": (*tiles["dq"][:3], stages)}
+    return tiles
 
 
 @functools.cache
