@@ -85,6 +85,56 @@ def _logits_grad_kernel(grad_ptr, table_ptr, out_ptr, length, heads, ring, exten
 
 
 @triton.jit
+def _logits_fast_kernel(states_ptr, table_ptr, out_ptr, tokens, length, heads, ring, R: tl.constexpr,
+                        HEADS: tl.constexpr, COLS: tl.constexpr, TOK: tl.constexpr, PRECISION: tl.constexpr):  # fmt: skip
+    """:func:`_logits_kernel` with ``TOK`` tokens a program, and the table read aligned: ``table`` is ``[8, R, 2 * ring]``,
+    copy ``a`` the plain table moved ``a`` columns left, so a token's run (from ``shift``) starts at a multiple of 8 in
+    copy ``shift % 8`` and its loads are 16-byte vectors. The same products in the same order: bit-equal."""
+    hs, rs = tl.arange(0, HEADS), tl.arange(0, R)
+    live = (hs < heads)[:, None]
+    for t in range(TOK):
+        token = tl.program_id(0) * TOK + t
+        batch, i = token // length, token % length
+        states = tl.load(states_ptr + (token.to(tl.int64) * heads + hs[:, None]) * R + rs[None, :],
+                         mask=live & (token < tokens), other=0.0)  # fmt: skip
+        shift = ring - (i & (ring - 1))
+        base = tl.multiple_of(shift - (shift & 7), 8)
+        table_row = table_ptr + (shift & 7).to(tl.int64) * R * 2 * ring + rs[:, None] * (2 * ring) + base
+        out_row = out_ptr + (batch * heads + hs[:, None]).to(tl.int64) * length * ring + i.to(tl.int64) * ring
+        for c0 in range(0, ring, COLS):
+            cols = c0 + tl.arange(0, COLS)[None, :]
+            table = tl.load(table_row + cols)
+            logits = tl.dot(states, table, input_precision=PRECISION)
+            tl.store(out_row + cols, logits.to(out_ptr.dtype.element_ty), mask=live & (token < tokens))
+
+
+@triton.jit
+def _logits_grad_fast_kernel(grad_ptr, table_ptr, out_ptr, tokens, length, heads, ring, extent, R: tl.constexpr,
+                             HEADS: tl.constexpr, COLS: tl.constexpr, TOK: tl.constexpr,
+                             PRECISION: tl.constexpr):  # fmt: skip
+    """:func:`_logits_grad_kernel` with ``TOK`` tokens a program and the aligned table of :func:`_logits_fast_kernel`."""
+    hs, rs = tl.arange(0, HEADS), tl.arange(0, R)
+    live = (hs < heads)[:, None]
+    for t in range(TOK):
+        token = tl.program_id(0) * TOK + t
+        batch, i = token // length, token % length
+        ok = live & (token < tokens)
+        shift = ring - (i & (ring - 1))
+        base = tl.multiple_of(shift - (shift & 7), 8)
+        table_row = table_ptr + (shift & 7).to(tl.int64) * R * 2 * ring + rs[:, None] * (2 * ring) + base
+        grad_row = grad_ptr + (batch * heads + hs[:, None]).to(tl.int64) * length * ring + i.to(tl.int64) * ring
+        acc = tl.zeros([HEADS, R], tl.float32)
+        for c0 in range(0, ring, COLS):
+            cols = c0 + tl.arange(0, COLS)[None, :]
+            near = ((i - cols) & (ring - 1)) < extent
+            grad = tl.load(grad_row + cols, mask=ok & near, other=0.0)
+            table = tl.load(table_row + cols)
+            acc = tl.dot(grad, tl.trans(table), acc, input_precision=PRECISION)
+        out_at = (token.to(tl.int64) * heads + hs[:, None]) * R + rs[None, :]
+        tl.store(out_ptr + out_at, acc.to(out_ptr.dtype.element_ty), mask=ok)
+
+
+@triton.jit
 def _ring_at(bias_bh, rows, kv0, stride_bias_l, BLOCK_N: tl.constexpr):
     """Where a key tile's logits sit in the skewed copy: row ``i``, columns ``kv0 % ring`` on, side by side."""
     col = tl.multiple_of(kv0 & (stride_bias_l - 1), BLOCK_N) + tl.arange(0, BLOCK_N)
@@ -538,7 +588,7 @@ def _logits_table(proj: torch.Tensor, extent: int, ring: int, dtype: torch.dtype
     """``[d_rel, 2 * ring]``, ``proj[:, -t % ring]`` for ``t`` in ``[0, ring)`` (0 past ``extent``) twice over. Kept per
     ``proj`` and its version (a fixed weight): rebuilding it is six small launches, which at 1k tokens cost more than
     the logits kernel."""
-    key = (proj.data_ptr(), proj._version, tuple(proj.shape), dtype, proj.device)
+    key = (proj.data_ptr(), proj._version, tuple(proj.shape), dtype, proj.device, _fast_logits())
     table = _logits_tables.get(key)
     if table is None:
         if len(_logits_tables) >= 256:
@@ -550,10 +600,30 @@ def _logits_table(proj: torch.Tensor, extent: int, ring: int, dtype: torch.dtype
 def _build_logits_table(proj: torch.Tensor, extent: int, ring: int, dtype: torch.dtype) -> torch.Tensor:
     distance = (-torch.arange(ring, device=proj.device)) % ring
     table = torch.nn.functional.pad(proj.detach().to(dtype), (0, ring - extent))[:, distance]
-    return torch.cat([table, table], dim=1).contiguous()
+    table = torch.cat([table, table], dim=1).contiguous()
+    return _fast_table(table, ring) if _fast_logits() else table
+
+
+def _fast_logits() -> bool:
+    return env_flag("HALO_FAST_ATTN_LOGITS", False)
+
+
+def _fast_table(table: torch.Tensor, ring: int) -> torch.Tensor:
+    """``[8, R, 2 * ring]``: the table moved ``a`` columns left (zeros past the end) for ``a`` in 0..7."""
+    padded = torch.nn.functional.pad(table, (0, 8))
+    return torch.stack([padded[:, a : a + 2 * ring] for a in range(8)]).contiguous()
 
 
 def _logits_launch(kernel, source, table, out, tokens, length, heads, ring, *extent):
+    if table.dim() == 3:
+        tok = env_int("HALO_FAST_ATTN_LOGITS_TOK", 4)
+        fast = _logits_fast_kernel if kernel is _logits_kernel else _logits_grad_fast_kernel
+        fast[(triton.cdiv(tokens, tok),)](
+            source, table, out, tokens, length, heads, ring, *extent, R=table.shape[1],
+            HEADS=max(16, triton.next_power_of_2(heads)), COLS=env_int("HALO_FAST_ATTN_LOGITS_COLS", 128), TOK=tok,
+            PRECISION=_precision(source.dtype), num_warps=env_int("HALO_FAST_ATTN_LOGITS_WARPS", 4),
+        )  # fmt: skip
+        return
     kernel[(tokens,)](
         source, table, out, length, heads, ring, *extent, R=table.shape[0],
         HEADS=max(16, triton.next_power_of_2(heads)), COLS=128, PRECISION=_precision(source.dtype), num_warps=4,
