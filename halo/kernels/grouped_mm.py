@@ -7,6 +7,7 @@ from torch.autograd import Function
 
 from halo.env import env_flag
 from halo.kernels.grouped_mm_few_rows import FEW_ROWS_MAX_MEAN_ROWS, grouped_mm_few_rows
+from halo.kernels.grouped_mm_quack import grouped_mm_quack, uses_quack_grouped_mm
 
 # torch's grouped GEMM reads every operand's trailing stride as a multiple of this; a rank or width below it is refused
 # with a stride error at the first matmul, not at construction.
@@ -17,9 +18,11 @@ GROUPED_MM_SMALL_TILE_DIM = 128
 
 
 def _grouped_mm_rows(mat_a, mat_b, offs):
-    """Row-grouped ``F.grouped_mm`` (2D ``mat_a``, 3D ``mat_b``). Under ``HALO_GROUPED_MM_FEW_ROWS`` a bf16 call with
-    at most ``FEW_ROWS_MAX_MEAN_ROWS`` mean rows per group runs the Triton kernel: the same fp32 accumulation, not
-    bit-equal."""
+    """Row-grouped ``F.grouped_mm`` (2D ``mat_a``, 3D ``mat_b``). A call :func:`uses_quack_grouped_mm` admits runs
+    QuACK's kernel, bit-equal. Else under ``HALO_GROUPED_MM_FEW_ROWS`` a bf16 call with at most
+    ``FEW_ROWS_MAX_MEAN_ROWS`` mean rows per group runs the Triton kernel: the same fp32 accumulation, not bit-equal."""
+    if uses_quack_grouped_mm(mat_a, mat_b, offs):
+        return grouped_mm_quack(mat_a, mat_b, offs)
     if (
         offs is not None
         and mat_a.is_cuda

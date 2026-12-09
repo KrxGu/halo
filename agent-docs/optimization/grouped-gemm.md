@@ -126,6 +126,10 @@ On compute capability 9.x and 10.x, torch's bf16 grouped GEMM runs a CUTLASS ker
 
 For the forward and the input gradient the rows per group are the received rows over the local expert count (their mean, not any one expert's), which change with every receive: under EP with the routing, at `ep_size` 1 with the micro-batch's token count. The weight gradient is ragged along its contraction, so its tile follows the weight's shape alone. Other dtypes and other architectures take a per-group matmul loop that reads the offsets back to the host. CUDA loads a kernel on its first launch, so the EP warm-up runs the expert FFN on both sides of the switch before the first dispatch ([Expert Parallelism](../parallelism/expert-parallelism.md#kernels)).
 
+### QuACK at few rows per expert
+
+On SM100 (B200), a bf16 forward or input gradient with at most 256 mean rows per group, a weight at least 256 wide on both sides and 16-byte aligned operands runs QuACK's varlen-M CuTe GEMM (`halo/kernels/grouped_mm_quack.py`) instead of torch's kernel. `HALO_GROUPED_MM_QUACK=0` turns it off. Its output is bit-equal to `F.grouped_mm`'s. The tile is fixed per call, with no autotuning: a 1-SM 128×192 tile, or a 2-SM 256×256 tile for a forward with K of 2048 or more past 128 mean rows. The EP warm-up's two row counts compile both before the first dispatch. Inkling-2-Mini's four expert GEMMs at 1k, 2k and 4k tokens ×1 run 1.31×, 1.36× and 1.16× faster than torch's on a B200 (`scripts/profiling/benchmark_grouped_mm_quack.py`); at 512 rows per expert the two kernels tie. SM103 (B300) keeps torch's kernel, as QuACK 0.6.4 on CuTe DSL 4.6.2 is reported wrong there. The weight gradient and the LoRA adapters' GEMMs stay on `F.grouped_mm`.
+
 ### Detection and disabling
 
 At model load the EP MoE layer enables grouped GEMM when `use_grouped_gemm` is on and `supports_grouped_mm()` (`halo/hardware.py`) holds: CUDA is available and the compute capability is 9.0 or above. A run asking for grouped GEMM on pre-SM90 hardware gets the loop path. A failing capability read raises, because the answer picks the expert weight layout, which every rank must share.
