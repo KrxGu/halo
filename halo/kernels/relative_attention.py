@@ -511,11 +511,22 @@ def _skew(src: torch.Tensor, dst: torch.Tensor, n_src: int, n_dst: int, ring: in
 
 def _tiles(device: torch.device) -> dict[str, tuple[int, int, int, int]]:
     """The tile table for ``device``'s card, read at every call."""
-    tiles = WIDE_TILES if device.type == "cuda" and _shared_memory(device.index) > _WIDE_SHARED_MEMORY else DEFAULT_TILES
-    stages = env_int("HALO_ATTN_DQ_STAGES", 0)  # B300 sweep: the query-gradient kernel at 1 stage ran 18% faster
-    if stages:
-        tiles = {**tiles, "dq": (*tiles["dq"][:3], stages)}
-    return tiles
+    return WIDE_TILES if device.type == "cuda" and _shared_memory(device.index) > _WIDE_SHARED_MEMORY else DEFAULT_TILES
+
+
+_SINGLE_STAGE_DQ_TOKENS = 8192
+
+
+def _dq_tiles_for(tiles: dict[str, tuple[int, int, int, int]], tokens: int) -> dict[str, tuple[int, int, int, int]]:
+    """``tiles`` with the query-gradient kernel's pipeline stages set by ``HALO_ATTN_DQ_STAGES``: unset, one stage when the
+    call holds at most 8192 tokens (B300: faster by 5% at 1k tokens, slower by 3% at 32k); ``0`` never changes the stages; ``n`` > 0
+    always runs ``n`` stages. The stages change no arithmetic, so the results are bit for bit the same."""
+    stages = env_int("HALO_ATTN_DQ_STAGES", None)
+    if stages is None:
+        stages = 1 if tokens <= _SINGLE_STAGE_DQ_TOKENS else 0
+    if stages <= 0:
+        return tiles
+    return {**tiles, "dq": (*tiles["dq"][:3], stages)}
 
 
 @functools.cache
@@ -609,7 +620,7 @@ def _build_logits_table(proj: torch.Tensor, extent: int, ring: int, dtype: torch
 
 
 def _fast_logits() -> bool:
-    return env_flag("HALO_FAST_ATTN_LOGITS", False)
+    return env_flag("HALO_FAST_ATTN_LOGITS", True)
 
 
 def _fast_table(table: torch.Tensor, ring: int) -> torch.Tensor:
@@ -783,7 +794,7 @@ class RelativeAttention(torch.autograd.Function):
         delta = torch.empty(batch, length, heads, device=q.device, dtype=torch.float32)
         _delta_kernel[(triton.cdiv(delta.numel(), 64),)](out, d_out, delta, delta.numel(), D=dim, ROWS=64)
 
-        tiles = _tiles(q.device)
+        tiles = _dq_tiles_for(_tiles(q.device), batch * length)
 
         def config(kernel):
             bm, bn, warps, stages = tiles[kernel]

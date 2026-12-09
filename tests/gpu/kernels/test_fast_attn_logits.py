@@ -23,7 +23,7 @@ def _run(shape, env):
     proj = torch.randn(d_rel, extent, device="cuda", dtype=torch.bfloat16, generator=gen)
     for name in _KNOBS:
         os.environ.pop(name, None)
-    os.environ.update(env)
+    os.environ.update({"HALO_FAST_ATTN_LOGITS": "0", **env})
     out = skewed_relative_logits(states, proj)
     grad = torch.randn(out.shape, device="cuda", dtype=out.dtype, generator=gen)
     out.backward(grad)
@@ -31,7 +31,7 @@ def _run(shape, env):
 
 
 def _same(shape, env):
-    ref_out, ref_grad = _run(shape, {})
+    ref_out, ref_grad = _run(shape, {})  # HALO_FAST_ATTN_LOGITS=0: the default kernels
     out, grad = _run(shape, {"HALO_FAST_ATTN_LOGITS": "1", **env})
     assert torch.equal(ref_out, out), f"logits differ at {shape} {env}"
     assert torch.equal(ref_grad, grad), f"states gradient differs at {shape} {env}"

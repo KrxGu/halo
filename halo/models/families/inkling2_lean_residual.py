@@ -18,18 +18,18 @@ def uses_lean_residual() -> bool:
 
 
 def uses_fused_layer_tail() -> bool:
-    """``HALO_FUSED_LAYER_TAIL`` (off by default): the layer tail's convolutions fuse the residual sums after them."""
-    return env_flag("HALO_FUSED_LAYER_TAIL", False)
+    """``HALO_FUSED_LAYER_TAIL`` (on by default): the layer tail's convolutions fuse the residual sums after them."""
+    return env_flag("HALO_FUSED_LAYER_TAIL", True)
 
 
 def uses_fused_tail_norm() -> bool:
-    """``HALO_FUSED_LAYER_TAIL_NORM`` (off by default): the MLP message gate's mix, the norm after it and the cast to the
+    """``HALO_FUSED_LAYER_TAIL_NORM`` (on by default): the MLP message gate's mix, the norm after it and the cast to the
     run dtype run as one kernel pair."""
-    return env_flag("HALO_FUSED_LAYER_TAIL_NORM", False)
+    return env_flag("HALO_FUSED_LAYER_TAIL_NORM", True)
 
 
 def uses_fused_layer_front() -> bool:
-    return env_flag("HALO_FUSED_LAYER_FRONT", False)
+    return env_flag("HALO_FUSED_LAYER_FRONT", True)
 
 
 def front_norm_params(norm: torch.nn.Module, x: torch.Tensor, tail: bool = False):

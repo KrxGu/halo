@@ -35,9 +35,13 @@ def _model():
     return model
 
 
-def _run(model, ids, positions, on: tuple[str, ...]):
+def _run(model, ids, positions, on: tuple[str, ...] | None):
+    """``on`` None: every switch unset, so the defaults (all on)."""
     for name in SWITCHES:
-        os.environ[name] = "1" if name in on else "0"
+        if on is None:
+            os.environ.pop(name, None)
+        else:
+            os.environ[name] = "1" if name in on else "0"
     model.zero_grad(set_to_none=True)
     logits = model(input_ids=ids, position_ids=positions, use_cache=False).logits
     logits.float().square().mean(-1).sum().backward()
@@ -64,12 +68,13 @@ def run(ctx) -> dict:
     def same(on):
         calls.clear()
         got = _run(model, ids, positions, on)
-        assert bool(calls) == ("HALO_FUSED_MOE_GLUE" in on), f"fused sort+permute ran {len(calls)} times"
+        assert bool(calls) == (on is None or "HALO_FUSED_MOE_GLUE" in on), f"fused sort+permute ran {len(calls)} times"
         assert torch.equal(base[0], got[0]), "logits differ"
         assert got[1].keys() == base[1].keys()
         bad = [n for n in base[1] if not torch.equal(base[1][n], got[1][n])]
         assert not bad, f"gradients differ: {bad[:3]}"
 
+    record_check(checks, "model_equal[defaults]", lambda: same(None))
     for combo in [(s,) for s in SWITCHES] + [SWITCHES]:
         record_check(checks, f"model_equal[{'+'.join(c.removeprefix('HALO_') for c in combo)}]", lambda c=combo: same(c))
 

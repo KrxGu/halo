@@ -159,7 +159,7 @@ def _fused_chunk_loss(
     ``log_softmax`` and ``nll_loss`` the loss, and one kernel the bf16 gradient of nll, log_softmax and softcap."""
     with torch.no_grad():
         plane = torch.mm(hidden.reshape(-1, hidden.shape[-1]), padded_weight.t())
-        if env_flag("HALO_FUSED_CE_HEAD"):
+        if env_flag("HALO_FUSED_CE_HEAD", True):
             return _fused_ce_chunk_loss(hidden, plane, padded_weight, columns, cap, targets, denominator)
         logits, predicted = softcap_forward(plane, columns, cap, argmax=True)
         logp = torch.log_softmax(logits, dim=-1)

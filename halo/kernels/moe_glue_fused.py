@@ -1,4 +1,4 @@
-"""Fused MoE glue between the router output and the expert grouped GEMMs (``HALO_FUSED_MOE_GLUE``, default off).
+"""Fused MoE glue between the router output and the expert grouped GEMMs (``HALO_FUSED_MOE_GLUE``, default on).
 
 ``sort_permute`` is the expert sort and the token permute as one autograd node. The unfused path sorts (histogram,
 scan, place), then ``index_select`` re-reads ``sorted_token_idx`` and gathers every source row once per destination: each
@@ -27,7 +27,7 @@ _COPY_MIN_ROWS = 8192
 
 
 def fused_moe_glue_enabled() -> bool:
-    return env_flag("HALO_FUSED_MOE_GLUE", False)
+    return env_flag("HALO_FUSED_MOE_GLUE", True)
 
 
 # ``n_rows`` and ``n_valid`` change with every dispatch; see ``fused_glu._glu_fwd_kernel``.
