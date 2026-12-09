@@ -616,7 +616,7 @@ def _fast_table(table: torch.Tensor, ring: int) -> torch.Tensor:
 
 def _logits_launch(kernel, source, table, out, tokens, length, heads, ring, *extent):
     if table.dim() == 3:
-        tok = env_int("HALO_FAST_ATTN_LOGITS_TOK", 4)
+        tok = env_int("HALO_FAST_ATTN_LOGITS_TOK", 1)
         fast = _logits_fast_kernel if kernel is _logits_kernel else _logits_grad_fast_kernel
         fast[(triton.cdiv(tokens, tok),)](
             source, table, out, tokens, length, heads, ring, *extent, R=table.shape[1],
