@@ -24,6 +24,18 @@ def _taps(taps_ptr, dyn_ptr, t, valid, c, lag, width, dyn_stride, head, HAS_DYN:
 
 
 @triton.jit
+def _as_like(v, like_ptr):
+    """The fp32 ``v`` rounded to ``like_ptr``'s dtype and back to fp32. bf16 rounds to nearest even on the bits, as a GPU's
+    cast and torch's do (Triton's interpreter truncates), so a wider gradient meets the narrower one's value exactly."""
+    if like_ptr.dtype.element_ty == tl.bfloat16:
+        bits = v.to(tl.uint32, bitcast=True)
+        rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16
+        rounded = tl.where(v != v, 0x7FC0, rounded)
+        return (rounded.to(tl.uint32) << 16).to(tl.float32, bitcast=True)
+    return v.to(like_ptr.dtype.element_ty).to(tl.float32)
+
+
+@triton.jit
 def _fwd_kernel(
     x_ptr, taps_ptr, dyn_ptr, pos_ptr, out_ptr, res_ptr, tokens, length, width, dyn_stride, scale,
     K: tl.constexpr, BT: tl.constexpr, BC: tl.constexpr, HAS_DYN: tl.constexpr, HAS_POS: tl.constexpr,
@@ -80,7 +92,7 @@ def _bwd_kernel(
         t = (stripe * ITERS + i) * BT + tl.arange(0, BT)
         live = t < tokens
         off = t[:, None].to(tl.int64) * width + c[None, :]
-        g_raw = tl.load(g_ptr + off, mask=live[:, None] & cmask, other=0.0).to(x_ptr.dtype.element_ty).to(tl.float32)
+        g_raw = _as_like(tl.load(g_ptr + off, mask=live[:, None] & cmask, other=0.0).to(tl.float32), x_ptr)
         if WRITE_G:
             tl.store(dg_ptr + off, g_raw.to(dg_ptr.dtype.element_ty), mask=live[:, None] & cmask)
         g = g_raw / scale
@@ -90,9 +102,9 @@ def _bwd_kernel(
             if HAS_POS:
                 ahead = ahead & (tl.load(pos_ptr + t + lag, mask=ahead, other=0) >= lag)
             gl = (
-                tl.load(g_ptr + off + lag * width, mask=ahead[:, None] & cmask, other=0.0)
-                .to(x_ptr.dtype.element_ty)
-                .to(tl.float32)
+                _as_like(
+                    tl.load(g_ptr + off + lag * width, mask=ahead[:, None] & cmask, other=0.0).to(tl.float32), x_ptr
+                )
                 / scale
             )
             w = _taps(taps_ptr, dyn_ptr, t + lag, ahead, c, lag, width, dyn_stride, cb * K + lag, HAS_DYN)
@@ -117,7 +129,7 @@ def _bwd_kernel(
             if HAS_POS:
                 back = back & (tl.load(pos_ptr + t, mask=live, other=0) >= lag)
             off = t[:, None].to(tl.int64) * width + c[None, :]
-            g = tl.load(g_ptr + off, mask=back[:, None] & cmask, other=0.0).to(x_ptr.dtype.element_ty).to(tl.float32)
+            g = _as_like(tl.load(g_ptr + off, mask=back[:, None] & cmask, other=0.0).to(tl.float32), x_ptr)
             prod += g * tl.load(x_ptr + off - lag * width, mask=back[:, None] & cmask, other=0.0).to(tl.float32)
         tl.store(dtaps_ptr + (stripe * KP + lag) * width + c, tl.sum(prod, axis=0) / scale, mask=c < width)
 
