@@ -1,6 +1,6 @@
 """QuACK's varlen-M CuTe GEMM for row-grouped bf16 expert GEMMs at few rows per group, behind
 ``HALO_GROUPED_MM_QUACK`` (on). ``[rows, K]`` stacked by group times ``[G, K, N]`` (either major) at ``F.grouped_mm``'s
-int32 end offsets, on SM100 (B200) only. Bit-equal to torch's CUTLASS grouped GEMM at the expert shapes, at one fixed
+int32 end offsets, on SM100 (B200) and SM103 (B300; ``HALO_GROUPED_MM_QUACK_SM103``, on). Bit-equal to torch's CUTLASS grouped GEMM at the expert shapes, at one fixed
 tile, so nothing autotunes; past ``QUACK_MAX_MEAN_ROWS`` torch's kernel is as fast."""
 
 from __future__ import annotations
@@ -18,8 +18,10 @@ from halo.env import env_flag
 QUACK_MAX_MEAN_ROWS = 128
 # The narrowest K and N the tile serves; below it (the LoRA adapters' rank) torch's kernel runs.
 QUACK_MIN_DIM = 256
-# QuACK 0.6.4 with CuTe DSL 4.6.2 is reported wrong on SM103 (B300), so only SM100 takes it.
-QUACK_CAPABILITY = (10, 0)
+# SM100 (B200) and SM103 (B300). QuACK 0.6.4 with CuTe DSL 4.6.2 is reported wrong on SM103 on its varlen-K and
+# row-reduce paths, which this varlen-M GEMM does not take; ``HALO_GROUPED_MM_QUACK_SM103=0`` keeps torch's kernel there.
+QUACK_CAPABILITIES = ((10, 0), (10, 3))
+SM103 = (10, 3)
 
 _PLAIN_TENSOR_TYPES = (torch.Tensor, nn.Parameter)
 _QUACK_INSTALLED = importlib.util.find_spec("quack") is not None
@@ -63,9 +65,13 @@ def uses_quack_grouped_mm(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.
         and _aligned(mat_a)
         and _aligned(mat_b)
         and _QUACK_INSTALLED
-        and torch.cuda.get_device_capability(mat_a.device) == QUACK_CAPABILITY
         and env_flag("HALO_GROUPED_MM_QUACK", True)
+        and _capability_admitted(torch.cuda.get_device_capability(mat_a.device))
     )
+
+
+def _capability_admitted(capability: tuple[int, int]) -> bool:
+    return capability in QUACK_CAPABILITIES and (capability != SM103 or env_flag("HALO_GROUPED_MM_QUACK_SM103", True))
 
 
 def grouped_mm_quack(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:

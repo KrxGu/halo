@@ -187,7 +187,7 @@ class EPExpertComputeMixin:
     def _warm_expert_gemm(self, device: torch.device, dtype: torch.dtype, hidden: int) -> None:
         """Run :meth:`_grouped_expert_ffn`, forward and backward, over zero tokens at one row per local expert and at
         one past :data:`GROUPED_MM_SMALL_TILE_DIM`: torch's bf16 grouped GEMM picks a tile by mean rows per group, which
-        change with every receive, and QuACK's (on SM100) takes the one-row calls. The backward also covers the expert-bias gather, whose one-hot GEMM cuBLAS
+        change with every receive, and QuACK's (on SM10x) takes the one-row calls. The backward also covers the expert-bias gather, whose one-hot GEMM cuBLAS
         picks by receive length. The RNG is restored, since expert-LoRA dropout draws; adapters run even if the first
         forward has them off, as training does. Under the native fp8 backward each trainable bank's weight gradient
         also has a kernel for long groups, which these few rows per expert never reach."""
