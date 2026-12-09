@@ -87,8 +87,8 @@ def run(ctx) -> dict:
             record_check(checks, f"stats[{tag}]", lambda: test_row_statistics_match_log_softmax(columns, rows, scale))
             record_check(checks, f"chunk[{tag}]", lambda: test_chunk_matches_planes(columns, rows, scale))
     record_check(checks, "all_ignored", test_all_ignored_chunk_has_zero_gradient)
-    return checks
+    return {"checks": checks}
 
 
 if __name__ == "__main__":
-    raise SystemExit(run())
+    run()
