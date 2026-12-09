@@ -33,5 +33,19 @@ def test_the_kernels_match_eager_attention(check):
     assert probe_findings(_PROBE.format(check=check), _MARKER) == []
 
 
+def test_a_kept_logits_table_is_never_read_for_another_tensor_at_a_freed_address():
+    """The table kept per ``proj`` is keyed by its address and version: a ``proj`` freed and another of the same shape
+    made (version 0 again, often the same address) must get its own table, not the first one's."""
+    import torch  # noqa: PLC0415
+
+    from halo.kernels import relative_attention as ra  # noqa: PLC0415
+
+    for seed in range(20):
+        proj = torch.randn(16, 100, generator=torch.Generator().manual_seed(seed))
+        table = ra._logits_table(proj, 100, 128, torch.float32)
+        assert torch.equal(table, ra._build_logits_table(proj, 100, 128, torch.float32)), seed
+        del proj
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

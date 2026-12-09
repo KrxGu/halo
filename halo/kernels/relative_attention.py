@@ -583,7 +583,9 @@ def _ring_size(extent: int) -> int:
     return max(128, 1 << (extent - 1).bit_length())
 
 
-_logits_tables: dict[tuple, torch.Tensor] = {}
+# key -> (table, the proj it was built from). The entry holds ``proj`` so its address cannot be freed and handed to a
+# different tensor of the same shape and version, which would read this table.
+_logits_tables: dict[tuple, tuple[torch.Tensor, torch.Tensor]] = {}
 
 
 def _logits_table(proj: torch.Tensor, extent: int, ring: int, dtype: torch.dtype) -> torch.Tensor:
@@ -591,12 +593,12 @@ def _logits_table(proj: torch.Tensor, extent: int, ring: int, dtype: torch.dtype
     ``proj`` and its version (a fixed weight): rebuilding it is six small launches, which at 1k tokens cost more than
     the logits kernel."""
     key = (proj.data_ptr(), proj._version, tuple(proj.shape), dtype, proj.device, _fast_logits())
-    table = _logits_tables.get(key)
-    if table is None:
+    entry = _logits_tables.get(key)
+    if entry is None:
         if len(_logits_tables) >= 256:
             _logits_tables.clear()
-        table = _logits_tables[key] = _build_logits_table(proj, extent, ring, dtype)
-    return table
+        entry = _logits_tables[key] = (_build_logits_table(proj, extent, ring, dtype), proj.detach())
+    return entry[0]
 
 
 def _build_logits_table(proj: torch.Tensor, extent: int, ring: int, dtype: torch.dtype) -> torch.Tensor:
