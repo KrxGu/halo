@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 """Inkling 2's tensor-core router (``HALO_ROUTER_TC``) against an fp64 product and today's fp32 router at Mini's
-width: logits no further from fp64 than today's, the input gradient as today's, and the top-k choices it flips."""
+width: logits no further from fp64 than today's, the input gradient as today's (mode 2: within one bf16 rounding), and the top-k choices it flips."""
 
 import os
 
@@ -45,6 +45,10 @@ def test_logits_and_gradient(mode: str, experts: int) -> None:
     assert err <= 4 * base_err + 1e-6, f"logits off fp64 by {err} (today {base_err})"
     if mode == "1":
         assert torch.equal(grad, base_grad), "mode 1 keeps today's input gradient"
+    else:  # the exact split: one bf16 rounding of the same fp32-accumulated sum, so ties apart equal to today's
+        differ = (grad != base_grad).float().mean().item()
+        assert differ < 0.02, f"{differ:.4f} of the mode-2 input gradient differs from today's"
+        assert ((grad.float() - base_grad.float()).abs() <= torch.maximum(grad.float().abs(), base_grad.float().abs()) * 2**-7).all()
     flipped = (torch.topk(logits, TOP_K).indices.sort().values != torch.topk(base_logits, TOP_K).indices.sort().values)
     assert flipped.any(-1).float().mean().item() < 0.01, "more than 1% of rows changed their experts"
 
@@ -52,7 +56,7 @@ def test_logits_and_gradient(mode: str, experts: int) -> None:
 @gpu_test_main(exact_world_size=1, prefix="router_tc", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
-    for mode in ("1",):
+    for mode in ("1", "2"):
         for experts in EXPERTS:
             record_check(checks, f"mode{mode}[{experts}]", lambda: test_logits_and_gradient(mode, experts))
     return {"checks": checks}
