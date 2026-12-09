@@ -199,8 +199,15 @@ def _fused_ce_chunk_loss(hidden, plane, padded_weight, columns, cap, targets, de
         stop = min(start + _BACKWARD_CHUNK_ROWS, rows)
         part = chunk[: stop - start]
         loss_gradient(
-            plane[start:stop], targets[start:stop], scale, top[start:stop], log_sum[start:stop],
-            columns, cap, LABEL_IGNORE_INDEX, part,
+            plane[start:stop],
+            targets[start:stop],
+            scale,
+            top[start:stop],
+            log_sum[start:stop],
+            columns,
+            cap,
+            LABEL_IGNORE_INDEX,
+            part,
         )
         torch.mm(part, padded_weight, out=grad_hidden[start:stop])
     return loss, grad_hidden.view_as(hidden), predicted

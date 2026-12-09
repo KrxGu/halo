@@ -67,7 +67,9 @@ def test_chunk_matches_planes(columns: int, rows: int, scale: float) -> None:
     want = (*want[:2], want[2][graded])
     got = (*got[:2], got[2][graded])
     for name, a, b in zip(("loss", "grad", "argmax"), want, got, strict=True):
-        assert a.dtype == b.dtype and torch.equal(a, b), f"{name} differs: {(a.float() - b.float()).abs().max().item():.3e}"
+        assert a.dtype == b.dtype and torch.equal(a, b), (
+            f"{name} differs: {(a.float() - b.float()).abs().max().item():.3e}"
+        )
 
 
 def test_all_ignored_chunk_has_zero_gradient() -> None:
