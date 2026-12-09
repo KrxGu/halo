@@ -29,10 +29,10 @@ _CASES = (
     (2, 2, 1, 37, 16, 8, 9, (20, 17), 11),
 )
 _TILES = (
-    {"fwd": (16, 16, 4, 1), "dq": (16, 16, 4, 1), "dkv": (16, 16, 4, 1)},
-    {"fwd": (32, 16, 4, 1), "dq": (16, 32, 4, 1), "dkv": (32, 16, 4, 1)},
+    {"fwd": (16, 16, 4, 1), "fwd_v2": (16, 16, 4, 1), "dq": (16, 16, 4, 1), "dkv": (16, 16, 4, 1)},
+    {"fwd": (32, 16, 4, 1), "fwd_v2": (32, 16, 4, 1), "dq": (16, 32, 4, 1), "dkv": (32, 16, 4, 1)},
     # a key-gradient key tile wider than its query tile, as WIDE_TILES runs it
-    {"fwd": (16, 16, 4, 1), "dq": (32, 16, 4, 1), "dkv": (16, 32, 4, 1)},
+    {"fwd": (16, 16, 4, 1), "fwd_v2": (16, 16, 4, 1), "dq": (32, 16, 4, 1), "dkv": (16, 32, 4, 1)},
 )
 
 
@@ -132,19 +132,20 @@ def interpreted_skewed_logits_findings() -> list[str]:
 
 def interpreted_fwd_v2_findings() -> list[str]:
     """The forward with branch-free logits loads (``HALO_ATTN_FWD_V2``) against the dense computation, and its output
-    and every gradient bit for bit against the default forward on the same tiles."""
+    and every gradient bit for bit against the old forward (``HALO_ATTN_FWD_V2=0``) on the same tiles."""
     findings = []
     for tiles in _TILES:
         relative_attention.DEFAULT_TILES = {**tiles, "fwd_v2": tiles["fwd"]}
         for case in (*_CASES, (1, 2, 2, 70, 16, 8, None, (70,), 0)):
-            os.environ["HALO_ATTN_FWD_V2"] = "1"
             try:
+                os.environ["HALO_ATTN_FWD_V2"] = "1"
                 got, want = _attention_case(case)
+                os.environ["HALO_ATTN_FWD_V2"] = "0"
+                old, _ = _attention_case(case)
             finally:
                 os.environ.pop("HALO_ATTN_FWD_V2", None)
             findings += _gaps(got, want, 2e-4, f"at {case}, tiles {tiles}")
-            old, _ = _attention_case(case)
-            findings += [f"{name} differs from the default forward at {case}, tiles {tiles}"
+            findings += [f"{name} differs from the old forward at {case}, tiles {tiles}"
                          for name, a, b in zip(_GRADIENTS, got, old, strict=True) if not torch.equal(a, b)]  # fmt: skip
     return findings
 

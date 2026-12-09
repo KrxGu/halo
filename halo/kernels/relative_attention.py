@@ -670,7 +670,7 @@ class RelativeAttention(torch.autograd.Function):
         if kept is not None:
             out, lse = kept[0].detach(), kept[1]
         else:
-            v2 = env_flag("HALO_ATTN_FWD_V2", False)
+            v2 = env_flag("HALO_ATTN_FWD_V2", True)
             bm, bn, warps, stages = _tiles(q.device)["fwd_v2" if v2 else "fwd"]
             out = q.new_empty(batch, length, heads, dim)
             lse = torch.empty(batch, heads, length, device=q.device, dtype=torch.float32)
