@@ -17,6 +17,7 @@ from halo.kernels.grouped_mm import GROUPED_MM_SMALL_TILE_DIM
 from halo.kernels.lowp.deepgemm import warm_fp8_wgrad
 from halo.kernels.lowp.frozen_bank import FrozenExpertBank
 from halo.kernels.lowp.spec import LowpSpec
+from halo.kernels.moe_glue_fused import fused_moe_glue_enabled, sort_permute, warm_sort_permute_kernels
 from halo.kernels.moe_permute import MoEGatherPermute, MoEWeightedUnpermute, warm_permute_kernels
 from halo.kernels.moe_route_sort import RECEIVE_COUNTS_DISAGREE, sort_routing_by_expert, warm_route_sort_kernels
 from halo.models.moe.expert_layout import ExpertLayoutKind
@@ -173,6 +174,8 @@ class EPExpertComputeMixin:
                     self._warm_expert_gemm(device, dtype, hidden)
                     warm_route_sort_kernels(top_k, self.experts_per_rank, device)
                     warm_permute_kernels(_WARMUP_TOKENS, hidden, top_k, device, dtype)
+                    if fused_moe_glue_enabled() and device.type == "cuda":
+                        warm_sort_permute_kernels(top_k, self.experts_per_rank, hidden, device, dtype)
                 if dispatched:
                     gate_up = torch.zeros((_WARMUP_TOKENS, width), device=device, dtype=dtype, requires_grad=True)
                     torch.autograd.grad(self._warm_expert_activation(gate_up).sum(), gate_up)
@@ -287,6 +290,11 @@ class EPExpertComputeMixin:
         assignments; DeepEP's -1 padding is dropped (it would misalign the groups). At ``ep_size > 1`` the host-side
         counts size the sort, so it reads nothing back from the device."""
         counts = self._require_recv_counts(recv_counts) if self.ep_size > 1 else None
+        if fused_moe_glue_enabled() and tokens.is_cuda:
+            sorted_tokens, sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_permute(
+                tokens, experts, weights, self.experts_per_rank, counts
+            )
+            return sorted_tokens, offs, sorted_token_idx, sorted_weights, sorted_expert_ids, inv_map
         sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map = sort_routing_by_expert(
             experts, weights, self.experts_per_rank, counts
         )
