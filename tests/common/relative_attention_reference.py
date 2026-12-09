@@ -29,10 +29,10 @@ _CASES = (
     (2, 2, 1, 37, 16, 8, 9, (20, 17), 11),
 )
 _TILES = (
-    {"fwd": (16, 16, 4, 1), "dq": (16, 16, 4, 1), "dkv": (16, 16, 4, 1)},
-    {"fwd": (32, 16, 4, 1), "dq": (16, 32, 4, 1), "dkv": (32, 16, 4, 1)},
+    {"fwd": (16, 16, 4, 1), "fwd_v2": (16, 16, 4, 1), "dq": (16, 16, 4, 1), "dkv": (16, 16, 4, 1)},
+    {"fwd": (32, 16, 4, 1), "fwd_v2": (16, 32, 4, 1), "dq": (16, 32, 4, 1), "dkv": (32, 16, 4, 1)},
     # a key-gradient key tile wider than its query tile, as WIDE_TILES runs it
-    {"fwd": (16, 16, 4, 1), "dq": (32, 16, 4, 1), "dkv": (16, 32, 4, 1)},
+    {"fwd": (16, 16, 4, 1), "fwd_v2": (32, 16, 4, 1), "dq": (32, 16, 4, 1), "dkv": (16, 32, 4, 1)},
 )
 
 
@@ -127,6 +127,27 @@ def interpreted_skewed_logits_findings() -> list[str]:
         for skewed in ("kept", "rebuilt"):
             got, want = _attention_case(case, skewed)
             findings += _gaps(got, want, 2e-4, f"at {case}, skewed logits {skewed}")
+    return findings
+
+
+def interpreted_fwd_v2_findings() -> list[str]:
+    """The lazily rescaling forward (``HALO_ATTN_FWD_V2``) against the dense computation, in the output and every
+    gradient the backward makes from its output and normalizer: at the shipped growth bound, which these scores
+    rarely pass after the first tile, and at 0, which rescales on every tile whose maximum grows."""
+    findings = []
+    shipped = relative_attention._LAZY_GROWTH
+    os.environ["HALO_ATTN_FWD_V2"] = "1"
+    try:
+        for growth in (shipped, 0.0):
+            relative_attention._LAZY_GROWTH = growth
+            for tiles in _TILES:
+                relative_attention.DEFAULT_TILES = tiles
+                for case in _CASES:
+                    got, want = _attention_case(case)
+                    findings += _gaps(got, want, 2e-4, f"at {case}, tiles {tiles}, growth {growth}")
+    finally:
+        relative_attention._LAZY_GROWTH = shipped
+        os.environ.pop("HALO_ATTN_FWD_V2", None)
     return findings
 
 

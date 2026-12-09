@@ -20,6 +20,7 @@ print({_MARKER!r} + "|".join({{check}}()))
     "check",
     [
         "interpreted_attention_findings",
+        "interpreted_fwd_v2_findings",
         "interpreted_split_findings",
         "interpreted_skewed_logits_findings",
         "interpreted_unfilled_findings",
