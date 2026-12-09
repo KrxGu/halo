@@ -18,8 +18,9 @@ _LN2 = tl.constexpr(0.6931471805599453)
 # gives a block about 100 KB of shared memory (RTX 50 series).
 DEFAULT_TILES = {"fwd": (128, 64, 8, 2), "fwd_v2": (128, 64, 8, 2), "dq": (64, 64, 8, 2), "dkv": (16, 64, 4, 2)}
 # The tiles of a card that gives a block over 200 KB (H100, H200, B200). On one B200 the wider key-gradient tile runs
-# Inkling-2-Mini's attention forward and backward 1.4x to 1.6x faster at 1k to 16k tokens, with the same results.
-WIDE_TILES = {"fwd": (128, 64, 8, 2), "fwd_v2": (128, 64, 8, 2), "dq": (128, 64, 8, 2), "dkv": (32, 128, 8, 3)}
+# Inkling-2-Mini's attention forward and backward 1.4x to 1.6x faster at 1k to 16k tokens, with the same results. The
+# branch-free forward (``fwd_v2``) on its narrower query tile ran 1.17x to 1.42x the old forward at 1k to 32k tokens.
+WIDE_TILES = {"fwd": (128, 64, 8, 2), "fwd_v2": (64, 64, 4, 2), "dq": (128, 64, 8, 2), "dkv": (32, 128, 8, 3)}
 _WIDE_SHARED_MEMORY = 200 * 1024
 _NO_SPECIALIZE = ["length", "extent"]
 
