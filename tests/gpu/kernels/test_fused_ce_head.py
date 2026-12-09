@@ -6,7 +6,6 @@ gradient, argmax) with the switch on and off, at the vocabulary's real width wit
 import os
 
 import torch
-import torch.nn.functional as F
 
 from halo.kernels.fused_ce_head import row_statistics
 from halo.kernels.head_softcap import softcap_forward
