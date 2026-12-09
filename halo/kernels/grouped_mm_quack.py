@@ -1,7 +1,7 @@
 """QuACK's varlen-M CuTe GEMM for row-grouped bf16 expert GEMMs at few rows per group, behind
 ``HALO_GROUPED_MM_QUACK`` (on). ``[rows, K]`` stacked by group times ``[G, K, N]`` (either major) at ``F.grouped_mm``'s
-int32 end offsets, on SM100 (B200) only. Bit-equal to torch's CUTLASS grouped GEMM at the expert shapes, at a fixed
-tile per row bucket, so nothing autotunes; past ``QUACK_MAX_MEAN_ROWS`` torch's kernel is as fast."""
+int32 end offsets, on SM100 (B200) only. Bit-equal to torch's CUTLASS grouped GEMM at the expert shapes, at one fixed
+tile, so nothing autotunes; past ``QUACK_MAX_MEAN_ROWS`` torch's kernel is as fast."""
 
 from __future__ import annotations
 
@@ -12,12 +12,11 @@ from torch import nn
 
 from halo.env import env_flag
 
-# Most mean rows per group QuACK takes; at 512 (8k tokens x1 on Inkling-2-Mini) torch's grouped GEMM is as fast.
-QUACK_MAX_MEAN_ROWS = 256
-# Mean rows per group past which a wide-K N-major forward takes the 256-row, two-CTA tile. The expert warm-up's two row
-# counts (1 and 129) land one on each side, so both binaries compile at load.
-QUACK_SMALL_TILE_MAX_MEAN_ROWS = 128
-# The narrowest K and N the tiles serve; below it (the LoRA adapters' rank) torch's kernel runs.
+# Most mean rows per group QuACK takes (2k tokens x1 on Inkling-2-Mini). At 256 (4k x1) the whole step ties torch's
+# grouped GEMM on a B200, so torch keeps it: QuACK runs only where it is never slower. One tile serves every call, and
+# the expert warm-up's one-row count compiles it at load.
+QUACK_MAX_MEAN_ROWS = 128
+# The narrowest K and N the tile serves; below it (the LoRA adapters' rank) torch's kernel runs.
 QUACK_MIN_DIM = 256
 # QuACK 0.6.4 with CuTe DSL 4.6.2 is reported wrong on SM103 (B300), so only SM100 takes it.
 QUACK_CAPABILITY = (10, 0)
@@ -74,13 +73,7 @@ def grouped_mm_quack(mat_a: torch.Tensor, mat_b: torch.Tensor, offs: torch.Tenso
     ``offs[-1]`` are left unwritten."""
     from quack.gemm_interface import gemm_tuned  # noqa: PLC0415 - optional, arch-specific dependency
 
-    rows, groups = mat_a.shape[0], mat_b.shape[0]
-    wide_forward = mat_b.stride(-1) == 1 and mat_b.shape[1] >= 2048
-    if rows > QUACK_SMALL_TILE_MAX_MEAN_ROWS * groups and wide_forward:
-        config = _config(256, 256, 2, 1)
-    else:
-        config = _config(128, 192, 1, 1)
     cu_seqlens = torch.cat([offs.new_zeros(1), offs.to(torch.int32)])
-    out = torch.empty(rows, mat_b.shape[-1], device=mat_a.device, dtype=mat_a.dtype)
-    gemm_tuned.fn(mat_a, mat_b, out, cu_seqlens_m=cu_seqlens, config=config)
+    out = torch.empty(mat_a.shape[0], mat_b.shape[-1], device=mat_a.device, dtype=mat_a.dtype)
+    gemm_tuned.fn(mat_a, mat_b, out, cu_seqlens_m=cu_seqlens, config=_config(128, 192, 1, 1))
     return out

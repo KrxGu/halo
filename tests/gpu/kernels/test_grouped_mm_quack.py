@@ -12,7 +12,6 @@ from halo.kernels.grouped_mm_quack import (
     QUACK_CAPABILITY,
     QUACK_MAX_MEAN_ROWS,
     QUACK_MIN_DIM,
-    QUACK_SMALL_TILE_MAX_MEAN_ROWS,
     uses_quack_grouped_mm,
 )
 from tests.common.harness import gpu_test_main, record_check
@@ -20,8 +19,8 @@ from tests.common.rank_log import log
 
 DEV = "cuda"
 EXPERTS, HIDDEN, INTERMEDIATE = 128, 2304, 1152
-# Mean rows per expert on both sides of the tile switch and at the gate's edge.
-MEAN_ROWS = (1, 64, QUACK_SMALL_TILE_MAX_MEAN_ROWS + 1, QUACK_MAX_MEAN_ROWS)
+# Mean rows per expert: one, a few, and the gate's edge.
+MEAN_ROWS = (1, 64, QUACK_MAX_MEAN_ROWS)
 
 
 def _skewed_offsets(mean_rows: int, seed: int) -> torch.Tensor:
