@@ -27,6 +27,7 @@ from peft.tuners.lora.variants import (
 from peft.tuners.tuners_utils import BaseTunerLayer
 from peft.utils import ModulesToSaveWrapper
 
+from halo.env import env_flag
 from halo.kernels.fused_flag import uses_fewer_kernels
 from halo.models.introspection.module_tree import embedding_module, find_module_path
 
@@ -260,6 +261,67 @@ def _exact_scaled_add(scaling: float) -> bool:
     return mantissa == 0.5 and exponent >= 1
 
 
+def uses_fused_lora() -> bool:
+    """``HALO_LORA_FUSED`` (off by default, ``1`` on): a vanilla LoRA linear over a frozen bias-free base runs as one
+    autograd Function (:class:`_FusedLoraLinear`) that adds the adapter's product in the base GEMM's epilogue and,
+    in backward, the adapter's input gradient in the base input-gradient GEMM's epilogue. Not bit-equal: each sum is
+    rounded to the output dtype once instead of twice."""
+    return env_flag("HALO_LORA_FUSED", False)
+
+
+class _FusedLoraLinear(torch.autograd.Function):
+    """``x @ W.T + scaling * (x @ A.T) @ B.T`` with ``W`` frozen. Forward: ``u = x A^T``, ``l = u B^T``, then
+    ``y = addmm(l, x, W^T, beta=scaling)``: the base GEMM reads ``l`` in its epilogue, so there is no separate add.
+    Backward: ``gu = scaling * g B`` (the scale as the GEMM's alpha, no multiply over ``g``), ``dB = scaling * g^T u``,
+    ``dA = gu^T x``, ``dx = addmm(gu A, g, W)``: the adapter's input gradient is the base GEMM's C input, so autograd
+    adds no second input gradient. Saves ``x`` and ``u``, as PEFT's two linears do."""
+
+    @staticmethod
+    def forward(ctx, x, weight, lora_A, lora_B, scaling):
+        x2 = x.reshape(-1, x.shape[-1])
+        u = torch.mm(x2, lora_A.t())
+        lora = torch.mm(u, lora_B.t())
+        y = torch.addmm(lora, x2, weight.t(), beta=scaling)
+        ctx.save_for_backward(x, u, weight, lora_A, lora_B)
+        ctx.scaling = scaling
+        return y.view(*x.shape[:-1], weight.shape[0])
+
+    @staticmethod
+    def backward(ctx, grad):
+        x, u, weight, lora_A, lora_B = ctx.saved_tensors
+        scaling = ctx.scaling
+        g = grad.reshape(-1, grad.shape[-1])
+        x2 = x.reshape(-1, x.shape[-1])
+        gu = torch.addmm(u, g, lora_B, beta=0, alpha=scaling)
+        d_B = torch.addmm(lora_B, g.t(), u, beta=0, alpha=scaling) if ctx.needs_input_grad[3] else None
+        d_A = torch.mm(gu.t(), x2) if ctx.needs_input_grad[2] else None
+        d_x = None
+        if ctx.needs_input_grad[0]:
+            d_x = torch.addmm(torch.mm(gu, lora_A), g, weight).view_as(x)
+        return d_x, None, d_A, d_B, None
+
+
+def _fusable_lora(self: Linear, x: torch.Tensor, active: list[str]) -> bool:
+    if len(active) != 1 or torch.is_autocast_enabled():
+        return False
+    adapter = active[0]
+    base = self.get_base_layer()
+    if type(base) is not torch.nn.Linear or base.bias is not None or base.weight.requires_grad:
+        return False
+    if not isinstance(self.lora_dropout[adapter], torch.nn.Identity):
+        return False
+    lora_A, lora_B = self.lora_A[adapter], self.lora_B[adapter]
+    if lora_A.bias is not None or lora_B.bias is not None:
+        return False
+    tensors = (x, base.weight, lora_A.weight, lora_B.weight)
+    return (
+        x.dtype in (torch.bfloat16, torch.float32)
+        and all(type(t) is torch.Tensor or type(t) is torch.nn.Parameter for t in tensors)
+        and all(t.dtype == x.dtype and t.device == x.device for t in tensors)
+        and x.is_cuda
+    )
+
+
 def _scaled_add_forward(self: Linear, x: torch.Tensor, *args, **kwargs) -> torch.Tensor:
     """PEFT's ``Linear.forward``, with a vanilla adapter's ``result + lora_B(lora_A(x)) * scaling`` as one
     ``torch.add(result, lora, alpha=scaling)`` where :func:`_exact_scaled_add` holds and both share a bf16 or fp32
@@ -274,6 +336,12 @@ def _scaled_add_forward(self: Linear, x: torch.Tensor, *args, **kwargs) -> torch
     ):
         return _peft_linear_forward(self, x, *args, **kwargs)
     self._check_forward_args(x, *args, **kwargs)
+    if uses_fused_lora() and not args and not kwargs and _fusable_lora(self, x, active):
+        adapter = active[0]
+        return _FusedLoraLinear.apply(
+            x, self.get_base_layer().weight, self.lora_A[adapter].weight, self.lora_B[adapter].weight,
+            self.scaling[adapter],
+        )
     kwargs.pop("adapter_names", None)
     for key in VARIANT_KWARG_KEYS:
         kwargs.pop(key, None)
