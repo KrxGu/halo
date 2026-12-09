@@ -48,7 +48,17 @@ def test_logits_and_gradient(mode: str, experts: int) -> None:
     else:  # the exact split: one bf16 rounding of the same fp32-accumulated sum, so ties apart equal to today's
         differ = (grad != base_grad).float().mean().item()
         assert differ < 0.02, f"{differ:.4f} of the mode-2 input gradient differs from today's"
-        assert ((grad.float() - base_grad.float()).abs() <= torch.maximum(grad.float().abs(), base_grad.float().abs()) * 2**-7).all()
+        # Elementwise relative bounds fail where the sum cancels to near zero: there the fp32 order error is relative
+        # to |g| @ |w|, not to the result. Bound the error beyond one bf16 rounding of the fp64 product by the fp32
+        # sum's (experts * 2^-24 of |g| @ |w|), and no worse than today's.
+        exact_grad = g.double() @ w.double()
+        scale = (g.abs().double() @ w.abs().double()).clamp_min(1e-30)
+
+        def beyond(t):
+            return (((t.double() - exact_grad).abs() - exact_grad.abs() * 2.0**-8).clamp_min(0) / scale).max().item()
+
+        got, today = beyond(grad), beyond(base_grad)
+        assert got <= max(2 * today, experts * 2.0**-24), f"mode-2 grad error {got} beyond one rounding (today {today})"
     flipped = (torch.topk(logits, TOP_K).indices.sort().values != torch.topk(base_logits, TOP_K).indices.sort().values)
     assert flipped.any(-1).float().mean().item() < 0.01, "more than 1% of rows changed their experts"
 
