@@ -14,8 +14,6 @@ from halo.env import env_flag, env_int
 
 _LOG2E = tl.constexpr(1.4426950408889634)
 _LN2 = tl.constexpr(0.6931471805599453)
-# How far (base 2) a row's maximum may grow past the one its terms were scaled by before the lazy forward rescales.
-_LAZY_GROWTH = tl.constexpr(8.0)
 # (query tile, key tile, warps, stages) of the forward, query-gradient and key-gradient kernels, sized for a card that
 # gives a block about 100 KB of shared memory (RTX 50 series).
 DEFAULT_TILES = {"fwd": (128, 64, 8, 2), "fwd_v2": (128, 64, 8, 2), "dq": (64, 64, 8, 2), "dkv": (16, 64, 4, 2)}
@@ -131,37 +129,38 @@ def _key_ranges(first_ptr, q0, length, BLOCK_M: tl.constexpr, BLOCK_N: tl.conste
 @triton.jit
 def _forward_tiles(lo, hi, m_i, l_i, acc, q, k_ptr, v_ptr, kv_row, rows, first_q, valid_ptr, bias_bh, stride_bias_l,
                    length, extent, qk_scale, q0, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr,
-                   PRECISION: tl.constexpr, MASKED: tl.constexpr, LAZY: tl.constexpr):  # fmt: skip
-    """The online softmax over key tiles ``[lo, hi)``. Under ``LAZY`` a tile moves the running maximum, and rescales
-    the accumulator, only when some row's maximum grew by more than :data:`_LAZY_GROWTH` (base 2): the terms stay
-    under ``2 ** _LAZY_GROWTH`` and the result is the same softmax, rounded differently."""
+                   PRECISION: tl.constexpr, MASKED: tl.constexpr, BIAS: tl.constexpr = -1):  # fmt: skip
+    """The online softmax over key tiles ``[lo, hi)``. ``BIAS`` -1 reads the logits as :func:`_scores` does, behind
+    branches on the tile's distance; 1 reads them in every tile with one masked load and no branch, which the loop's
+    pipeline can prefetch, and 0 reads none (the caller keeps such tiles wholly past ``extent``). The scores are the
+    same bits either way."""
     dims = tl.arange(0, D)
     for kv0 in range(lo, hi, BLOCK_N):
         kv_idx = kv0 + tl.arange(0, BLOCK_N)
         kv_ok = kv_idx < length
         k = tl.load(k_ptr + (kv_row + kv_idx[:, None]) * D + dims[None, :], mask=kv_ok[:, None], other=0.0)
         v = tl.load(v_ptr + (kv_row + kv_idx[:, None]) * D + dims[None, :], mask=kv_ok[:, None], other=0.0)
-        scores, _ = _scores(q, k, rows, kv_idx, first_q, valid_ptr, bias_bh, stride_bias_l, length, extent, qk_scale,
-                            q0, kv0, BLOCK_M, BLOCK_N, PRECISION, MASKED)  # fmt: skip
-        if LAZY:
-            m_tile = tl.max(scores, 1)
-            if tl.max(tl.where(m_tile > m_i, m_tile - m_i, 0.0), 0) > _LAZY_GROWTH:
-                m_new = tl.maximum(m_i, m_tile)
-                alpha = tl.exp2(m_i - tl.where(m_new == float("-inf"), 0.0, m_new))
-                l_i = l_i * alpha
-                acc = acc * alpha[:, None]
-                m_i = m_new
-            p = tl.exp2(scores - tl.where(m_i == float("-inf"), 0.0, m_i)[:, None])
-            l_i += tl.sum(p, 1)
-            acc = tl.dot(p.to(v.dtype), v, acc, input_precision=PRECISION)
+        if BIAS == -1:
+            scores, _ = _scores(q, k, rows, kv_idx, first_q, valid_ptr, bias_bh, stride_bias_l, length, extent,
+                                qk_scale, q0, kv0, BLOCK_M, BLOCK_N, PRECISION, MASKED)  # fmt: skip
         else:
-            m_new = tl.maximum(m_i, tl.max(scores, 1))
-            m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
-            p = tl.exp2(scores - m_safe[:, None])
-            alpha = tl.exp2(m_i - m_safe)
-            l_i = l_i * alpha + tl.sum(p, 1)
-            acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v, input_precision=PRECISION)
-            m_i = m_new
+            scores = tl.dot(q, tl.trans(k), input_precision=PRECISION) * qk_scale
+            distance = rows[:, None] - kv_idx[None, :]
+            allowed = (tl.load(valid_ptr + kv_idx, mask=kv_ok, other=0) > 0)[None, :]
+            if MASKED:
+                allowed = (distance >= 0) & (kv_idx[None, :] >= first_q[:, None]) & allowed
+            if BIAS == 1:
+                bias_mask = (distance < extent) & allowed if MASKED else distance < extent
+                bias = tl.load(_ring_at(bias_bh, rows, kv0, stride_bias_l, BLOCK_N), mask=bias_mask, other=0.0)
+                scores += bias.to(tl.float32) * _LOG2E
+            scores = tl.where(allowed, scores, float("-inf"))
+        m_new = tl.maximum(m_i, tl.max(scores, 1))
+        m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
+        p = tl.exp2(scores - m_safe[:, None])
+        alpha = tl.exp2(m_i - m_safe)
+        l_i = l_i * alpha + tl.sum(p, 1)
+        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v, input_precision=PRECISION)
+        m_i = m_new
     return m_i, l_i, acc
 
 
@@ -169,7 +168,7 @@ def _forward_tiles(lo, hi, m_i, l_i, acc, q, k_ptr, v_ptr, kv_row, rows, first_q
 def _forward_kernel(
     q_ptr, k_ptr, v_ptr, bias_ptr, first_ptr, valid_ptr, sinks_ptr, out_ptr, lse_ptr,
     length, extent, scale, heads, group, stride_bias_b, stride_bias_h, stride_bias_l,
-    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr, PRECISION: tl.constexpr, LAZY: tl.constexpr,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr, PRECISION: tl.constexpr, BRANCHLESS: tl.constexpr,
 ):  # fmt: skip
     pid_m, bh = tl.num_programs(0) - 1 - tl.program_id(0), tl.program_id(1)  # the longest rows launch first
     batch, head = bh // heads, bh % heads
@@ -188,11 +187,21 @@ def _forward_kernel(
     start, a, b, stop = _key_ranges(first_ptr + batch * length, q0, length, BLOCK_M, BLOCK_N)
     args = (q, k_ptr, v_ptr, kv_row, rows, first_q, valid_ptr + batch * length, bias_bh, stride_bias_l, length, extent,
             scale * _LOG2E, q0)  # fmt: skip
-    m_i, l_i, acc = _forward_tiles(start, a, m_i, l_i, acc, *args, BLOCK_M, BLOCK_N, D, PRECISION, True, LAZY)
-    m_i, l_i, acc = _forward_tiles(a, b, m_i, l_i, acc, *args, BLOCK_M, BLOCK_N, D, PRECISION, False, LAZY)
-    m_i, l_i, acc = _forward_tiles(
-        tl.maximum(b, start), stop, m_i, l_i, acc, *args, BLOCK_M, BLOCK_N, D, PRECISION, True, LAZY
-    )
+    if BRANCHLESS:  # the clean range in two: tiles wholly past ``extent`` read no logits, the nearer ones all do
+        near = (tl.maximum(q0 - extent - BLOCK_N + 2, 0) + BLOCK_N - 1) // BLOCK_N * BLOCK_N
+        near = tl.minimum(tl.maximum(near, a), b)
+        m_i, l_i, acc = _forward_tiles(start, a, m_i, l_i, acc, *args, BLOCK_M, BLOCK_N, D, PRECISION, True, 1)
+        m_i, l_i, acc = _forward_tiles(a, near, m_i, l_i, acc, *args, BLOCK_M, BLOCK_N, D, PRECISION, False, 0)
+        m_i, l_i, acc = _forward_tiles(near, b, m_i, l_i, acc, *args, BLOCK_M, BLOCK_N, D, PRECISION, False, 1)
+        m_i, l_i, acc = _forward_tiles(
+            tl.maximum(b, start), stop, m_i, l_i, acc, *args, BLOCK_M, BLOCK_N, D, PRECISION, True, 1
+        )
+    else:
+        m_i, l_i, acc = _forward_tiles(start, a, m_i, l_i, acc, *args, BLOCK_M, BLOCK_N, D, PRECISION, True)
+        m_i, l_i, acc = _forward_tiles(a, b, m_i, l_i, acc, *args, BLOCK_M, BLOCK_N, D, PRECISION, False)
+        m_i, l_i, acc = _forward_tiles(
+            tl.maximum(b, start), stop, m_i, l_i, acc, *args, BLOCK_M, BLOCK_N, D, PRECISION, True
+        )
     # the sink joins the normalizer: a key of logit ``sink`` that carries no value
     sink = tl.load(sinks_ptr + q_row + rows, mask=row_ok, other=0.0).to(tl.float32) * _LOG2E
     top = tl.maximum(m_i, sink)
@@ -660,14 +669,14 @@ class RelativeAttention(torch.autograd.Function):
         if kept is not None:
             out, lse = kept[0].detach(), kept[1]
         else:
-            lazy = env_flag("HALO_ATTN_FWD_V2", False)
-            bm, bn, warps, stages = _tiles(q.device)["fwd_v2" if lazy else "fwd"]
+            v2 = env_flag("HALO_ATTN_FWD_V2", False)
+            bm, bn, warps, stages = _tiles(q.device)["fwd_v2" if v2 else "fwd"]
             out = q.new_empty(batch, length, heads, dim)
             lse = torch.empty(batch, heads, length, device=q.device, dtype=torch.float32)
             _forward_kernel[(triton.cdiv(length, bm), batch * heads)](
                 q, k, v, skewed, first, valid, sinks, out, lse,
                 length, extent, scale, heads, heads // k.shape[1], *skewed.stride()[:3],
-                BLOCK_M=bm, BLOCK_N=bn, D=dim, PRECISION=_precision(q.dtype), LAZY=lazy, num_warps=warps,
+                BLOCK_M=bm, BLOCK_N=bn, D=dim, PRECISION=_precision(q.dtype), BRANCHLESS=v2, num_warps=warps,
                 num_stages=stages,
             )  # fmt: skip
             if keep is not None:
