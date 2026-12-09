@@ -433,6 +433,19 @@ def _document_row(convolution, taps) -> torch.Tensor | None:
     return convolution.document_positions[0] if taps else None
 
 
+def fused_static_convolution(convolution, hidden_states, cache=None, conv_mask=None, cache_offset=0, **kwargs):
+    """``(taps, scale, positions)`` for a layer's static short convolution when the fused kernel runs it (the call
+    :func:`_short_convolution_forward` would route there), else ``None``. For a caller that fuses what follows the
+    convolution into the kernel: it must then do what the module's call would, here ``short_conv(hidden_states, taps,
+    scale, positions=positions)``."""
+    weight = convolution.conv1d.weight
+    if hasattr(weight, "to_local") or not _fuses_convolution(hidden_states, cache, conv_mask, kwargs):
+        return None
+    taps = () if cache is not None else _layer_crossing_taps(convolution, hidden_states)
+    taps_weight = weight.squeeze(1).float().flip(-1).t()
+    return taps_weight, math.sqrt(convolution.conv_kernel_size + 1), _document_row(convolution, taps)
+
+
 def _short_convolution_forward(upstream):
     """On a packed row, the upstream convolution less the taps that reach into the previous document; a row holding
     one document runs the upstream forward."""

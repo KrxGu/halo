@@ -17,6 +17,11 @@ def uses_lean_residual() -> bool:
     return env_flag("HALO_LEAN_RESIDUAL", True)
 
 
+def uses_fused_layer_tail() -> bool:
+    """``HALO_FUSED_LAYER_TAIL`` (off by default): the layer tail's convolutions fuse the residual sums after them."""
+    return env_flag("HALO_FUSED_LAYER_TAIL", False)
+
+
 def _sum(a: torch.Tensor, b: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
     """``(a.float() + b.float()).to(dtype)``."""
     if fused_flag(a, b):
@@ -44,21 +49,37 @@ def _float(x: torch.Tensor) -> torch.Tensor:
     return x.float()
 
 
+def _conv_sum(convolution, hidden_states, residual, dtype, conv_kwargs):
+    """``_sum(residual, convolution(hidden_states, **conv_kwargs), dtype)``, the convolution and the sum in one kernel
+    where both would run as kernels (``residual`` None: the convolution's output cast to ``dtype``)."""
+    if uses_fused_layer_tail() and fused_flag(hidden_states, *(() if residual is None else (residual,))):
+        from halo.models.families.inkling2 import fused_static_convolution  # noqa: PLC0415 - circular at load
+
+        fused = fused_static_convolution(convolution, hidden_states, **conv_kwargs)
+        if fused is not None and (residual is None or residual.shape == hidden_states.shape):
+            from halo.kernels.inkling2_layer_tail import conv_residual_sum  # noqa: PLC0415 - Triton may be missing
+
+            taps, scale, positions = fused
+            return conv_residual_sum(hidden_states, taps, scale, residual, dtype, positions)
+    hidden_states = convolution(hidden_states, **conv_kwargs)
+    return _float(hidden_states) if residual is None else _sum(residual, hidden_states, dtype)
+
+
 def _layer_tail(self, block_residual, block_states, hidden_states, dtype, mlp_message, conv_kwargs):
     """Upstream's forward from the post-attention convolution on."""
-    hidden_states = self.post_attention_convolution(hidden_states, **conv_kwargs)
     if self.is_block_boundary:
-        residual = hidden_states = _float(hidden_states)
+        residual = hidden_states = _conv_sum(self.post_attention_convolution, hidden_states, None, torch.float32, conv_kwargs)
         block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
     else:
-        residual = hidden_states = _sum(block_residual, hidden_states, torch.float32)
+        residual = hidden_states = _conv_sum(
+            self.post_attention_convolution, hidden_states, block_residual, torch.float32, conv_kwargs
+        )
     hidden_states = self.mlp_input(block_states, hidden_states)[0]
     if mlp_message is not None:
         with grad_slots(hidden_states, mlp_message):
             hidden_states = self.mlp_message_gate(hidden_states, mlp_message)
     hidden_states = self.mlp(_to(self.post_attention_layernorm(hidden_states), dtype))
-    hidden_states = self.post_mlp_convolution(hidden_states, **conv_kwargs)
-    return _sum(residual, hidden_states, dtype)
+    return _conv_sum(self.post_mlp_convolution, hidden_states, residual, dtype, conv_kwargs)
 
 
 def _sliding_forward(
