@@ -150,10 +150,11 @@ def _fuses_gate(hidden_states, message) -> bool:
     return fused_flag(message, hidden_states) and hidden_states.shape == message.shape
 
 
-def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor, front=None) -> torch.Tensor:
+def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor, front=None, tail: bool = False
+) -> torch.Tensor:
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
     inputs against the weights it pins to fp32, which the run dtype casts. With ``front=(norm, dtype)`` (the layer's
-    input norm and run dtype) it returns ``norm(mix).to(dtype)``, in one kernel where the front fuses."""
+    norm and run dtype; ``tail`` for the layer tail's, whose switch differs) it returns ``norm(mix).to(dtype)``, in one kernel where the front fuses."""
     if _fuses_gate(hidden_states, message):
         from halo.kernels.inkling2_message_gate import GateInput, gate_mix  # noqa: PLC0415 - Triton may be missing
 
@@ -167,7 +168,7 @@ def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tens
             gate_hidden_states = gate_hidden_states.float()
         forget = self.forget_gate_proj(gate_hidden_states.to(self.forget_gate_proj.weight.dtype))
         gain = self.message_gate_proj(gate_hidden_states.to(self.message_gate_proj.weight.dtype))
-        params = front_norm_params(*front[:1], hidden_states) if front is not None else None
+        params = front_norm_params(front[0], hidden_states, tail) if front is not None else None
         if params is not None:
             from halo.kernels.inkling2_layer_front import gate_norm_cast  # noqa: PLC0415 - Triton may be missing
 

@@ -22,14 +22,20 @@ def uses_fused_layer_tail() -> bool:
     return env_flag("HALO_FUSED_LAYER_TAIL", False)
 
 
+def uses_fused_tail_norm() -> bool:
+    """``HALO_FUSED_LAYER_TAIL_NORM`` (off by default): the MLP message gate's mix, the norm after it and the cast to the
+    run dtype run as one kernel pair."""
+    return env_flag("HALO_FUSED_LAYER_TAIL_NORM", False)
+
+
 def uses_fused_layer_front() -> bool:
     return env_flag("HALO_FUSED_LAYER_FRONT", False)
 
 
-def front_norm_params(norm: torch.nn.Module, x: torch.Tensor):
+def front_norm_params(norm: torch.nn.Module, x: torch.Tensor, tail: bool = False):
     """``(weight, eps)`` where the layer-front kernels may run ``norm`` on the fp32 state ``x``, else ``None``: the switch
-    is on, ``norm`` runs torch's rms norm with a frozen plain weight of ``x``'s width, and the kernels hold that width."""
-    if not uses_fused_layer_front() or x.dtype != torch.float32 or not hasattr(norm, "weight"):
+    (the tail's ``HALO_FUSED_LAYER_TAIL_NORM`` with ``tail``, else the front's) is on, ``norm`` runs torch's rms norm with a frozen plain weight of ``x``'s width, and the kernels hold that width."""
+    if not (uses_fused_tail_norm() if tail else uses_fused_layer_front()) or x.dtype != torch.float32 or not hasattr(norm, "weight"):
         return None
     forward = norm.forward
     native = getattr(getattr(forward, "func", forward), "__name__", "") == "native_rms_norm_forward"
@@ -112,10 +118,16 @@ def _layer_tail(self, block_residual, block_states, hidden_states, dtype, mlp_me
             self.post_attention_convolution, hidden_states, block_residual, torch.float32, conv_kwargs
         )
     hidden_states = self.mlp_input(block_states, hidden_states)[0]
-    if mlp_message is not None:
+    norm = self.post_attention_layernorm
+    if mlp_message is not None and uses_fused_tail_norm():
         with grad_slots(hidden_states, mlp_message):
-            hidden_states = self.mlp_message_gate(hidden_states, mlp_message)
-    hidden_states = self.mlp(to_dtype(self.post_attention_layernorm(hidden_states), dtype))
+            hidden_states = self.mlp_message_gate(hidden_states, mlp_message, front=(norm, dtype), tail=True)
+    else:
+        if mlp_message is not None:
+            with grad_slots(hidden_states, mlp_message):
+                hidden_states = self.mlp_message_gate(hidden_states, mlp_message)
+        hidden_states = to_dtype(norm(hidden_states), dtype)
+    hidden_states = self.mlp(hidden_states)
     return _conv_sum(self.post_mlp_convolution, hidden_states, residual, dtype, conv_kwargs)
 
 
