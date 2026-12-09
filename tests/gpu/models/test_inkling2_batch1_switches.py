@@ -1,7 +1,7 @@
 #!/usr/bin/env python
-"""The layer-rewrite switches HALO_FUSED_LAYER_TAIL, HALO_FUSED_MOE_GLUE and HALO_FUSED_CE_HEAD together: the tiny looped
+"""The layer-rewrite switches HALO_FUSED_LAYER_TAIL, HALO_FUSED_MOE_GLUE, HALO_FUSED_CE_HEAD and HALO_FUSED_LAYER_FRONT together: the tiny looped
 Inkling-2 on the GPU (bf16, LoRA, expert-parallel layers on one rank, reentrant checkpointing, a packed row) gives
-torch.equal logits and gradients with all three on as with all three off, and with each alone."""
+torch.equal logits and gradients with all on as with all off, and with each alone."""
 
 import os
 
@@ -15,7 +15,7 @@ from tests.common.inkling2 import excite_messages
 from tests.common.parallelism import single_process_ep_config
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
-SWITCHES = ("HALO_FUSED_LAYER_TAIL", "HALO_FUSED_MOE_GLUE", "HALO_FUSED_CE_HEAD")
+SWITCHES = ("HALO_FUSED_LAYER_TAIL", "HALO_FUSED_MOE_GLUE", "HALO_FUSED_CE_HEAD", "HALO_FUSED_LAYER_FRONT")
 SMALL = {"num_hidden_layers": 6, "loop_layer_index_start": 2, "loop_layer_index_end": 4}
 
 
