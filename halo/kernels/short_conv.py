@@ -49,7 +49,17 @@ def _fwd_kernel(
     y = (acc / scale).to(x_ptr.dtype.element_ty).to(tl.float32)
     if HAS_RES:
         y = tl.load(res_ptr + off, mask=live[:, None] & cmask, other=0.0).to(tl.float32) + y
-    tl.store(out_ptr + off, y.to(out_ptr.dtype.element_ty), mask=live[:, None] & cmask)
+        if out_ptr.dtype.element_ty == tl.bfloat16:  # round to nearest even on the bits, as residual_sum's kernel does
+            bits = y.to(tl.uint32, bitcast=True)
+            rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16
+            rounded = tl.where(y != y, 0x7FC0, rounded)
+            tl.store(
+                out_ptr + off, rounded.to(tl.uint16).to(tl.bfloat16, bitcast=True), mask=live[:, None] & cmask
+            )
+        else:
+            tl.store(out_ptr + off, y.to(out_ptr.dtype.element_ty), mask=live[:, None] & cmask)
+    else:
+        tl.store(out_ptr + off, y.to(out_ptr.dtype.element_ty), mask=live[:, None] & cmask)
 
 
 @triton.jit
