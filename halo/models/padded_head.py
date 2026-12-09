@@ -11,6 +11,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.env import env_flag
+from halo.kernels.fused_ce_head import loss_gradient, row_statistics
 from halo.kernels.head_softcap import softcap_backward, softcap_forward, softcap_loss_backward
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
@@ -158,6 +159,8 @@ def _fused_chunk_loss(
     ``log_softmax`` and ``nll_loss`` the loss, and one kernel the bf16 gradient of nll, log_softmax and softcap."""
     with torch.no_grad():
         plane = torch.mm(hidden.reshape(-1, hidden.shape[-1]), padded_weight.t())
+        if env_flag("HALO_FUSED_CE_HEAD"):
+            return _fused_ce_chunk_loss(hidden, plane, padded_weight, columns, cap, targets, denominator)
         logits, predicted = softcap_forward(plane, columns, cap, argmax=True)
         logp = torch.log_softmax(logits, dim=-1)
         del logits
@@ -175,6 +178,31 @@ def _fused_chunk_loss(
                 plane[start:stop], logp[start:stop], targets[start:stop], scale, cap, LABEL_IGNORE_INDEX, part
             )
             torch.mm(part, padded_weight, out=grad_hidden[start:stop])
+    return loss, grad_hidden.view_as(hidden), predicted
+
+
+def _fused_ce_chunk_loss(hidden, plane, padded_weight, columns, cap, targets, denominator):
+    """:func:`_fused_chunk_loss` with ``HALO_FUSED_CE_HEAD``: no fp32 logits or log-probability plane. The kernels
+    return each row's log-probability at its target; ``nll_loss`` over those (one column, target 0 for a graded row)
+    sums them in aten's order, so the loss is the one the full planes give."""
+    top, log_sum, predicted, logp_target = row_statistics(plane, targets, columns, cap, LABEL_IGNORE_INDEX)
+    graded = targets != LABEL_IGNORE_INDEX
+    picked = torch.where(graded, 0, LABEL_IGNORE_INDEX)
+    loss = F.nll_loss(logp_target.unsqueeze(1), picked, ignore_index=LABEL_IGNORE_INDEX, reduction="sum") / denominator
+    scale = _gradient_scale(loss, denominator)
+    rows = plane.shape[0]
+    grad_hidden = torch.empty(rows, padded_weight.shape[1], dtype=hidden.dtype, device=hidden.device)
+    chunk = torch.empty(
+        min(rows, _BACKWARD_CHUNK_ROWS), padded_weight.shape[0], dtype=padded_weight.dtype, device=hidden.device
+    )
+    for start in range(0, rows, _BACKWARD_CHUNK_ROWS):
+        stop = min(start + _BACKWARD_CHUNK_ROWS, rows)
+        part = chunk[: stop - start]
+        loss_gradient(
+            plane[start:stop], targets[start:stop], scale, top[start:stop], log_sum[start:stop],
+            columns, cap, LABEL_IGNORE_INDEX, part,
+        )
+        torch.mm(part, padded_weight, out=grad_hidden[start:stop])
     return loss, grad_hidden.view_as(hidden), predicted
 
 
