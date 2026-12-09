@@ -94,7 +94,7 @@ def _block_read_pair(block_states):
     from halo.kernels.inkling2_residual_read import BlockGradPair  # noqa: PLC0415 - Triton may be missing
 
     if not (
-        env_flag("HALO_RESID_READ_DBLOCK_ACCUM")
+        env_flag("HALO_RESID_READ_DBLOCK_ACCUM", True)
         and block_states.requires_grad
         and torch.is_grad_enabled()
         and in_backward_pass()

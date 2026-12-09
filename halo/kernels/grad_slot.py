@@ -25,7 +25,7 @@ _SLOTS: contextvars.ContextVar[dict[int, tuple[torch.Tensor, GradSlot]] | None] 
 
 
 def uses_gate_grad_accum() -> bool:
-    return env_flag("HALO_GATE_GRAD_ACCUM", False)
+    return env_flag("HALO_GATE_GRAD_ACCUM", True)
 
 
 class GradSlot:

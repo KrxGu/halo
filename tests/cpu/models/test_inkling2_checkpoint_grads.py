@@ -165,9 +165,11 @@ def test_the_model_gradients_are_bit_equal(unchecked):
     assert probe_findings(_PROBE.format(unchecked=unchecked), _MARKER) == []
 
 
-def test_the_switches_are_off_by_default(monkeypatch):
+def test_the_switches_are_on_by_default(monkeypatch):
     for name in _SWITCHES:
         monkeypatch.delenv(name, raising=False)
+    assert gc_module.uses_checkpoint_grad_capture()
+    monkeypatch.setenv("HALO_CKPT_AUTOGRAD_GRAD", "0")
     assert not gc_module.uses_checkpoint_grad_capture()
 
 

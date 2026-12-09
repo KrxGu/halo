@@ -115,7 +115,7 @@ def counts_toward_expert_load() -> bool:
 
 def uses_checkpoint_grad_capture() -> bool:
     """``HALO_CKPT_AUTOGRAD_GRAD``: a reentrant checkpoint takes its inputs' gradients as autograd hands them over."""
-    return env_flag("HALO_CKPT_AUTOGRAD_GRAD")
+    return env_flag("HALO_CKPT_AUTOGRAD_GRAD", True)
 
 
 class _CapturingCheckpointFunction(torch_checkpoint.CheckpointFunction):

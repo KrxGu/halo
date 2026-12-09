@@ -33,11 +33,11 @@ print({_MARKER!r} + "|".join({{check}}({{args}})))
 _SMALL_MODEL = {"num_hidden_layers": 6, "loop_layer_index_start": 2, "loop_layer_index_end": 4}
 
 
-def test_the_switch_is_off_by_default(monkeypatch):
+def test_the_switch_is_on_by_default(monkeypatch):
     monkeypatch.delenv(SWITCH, raising=False)
-    assert not uses_gate_grad_accum()
-    monkeypatch.setenv(SWITCH, "1")
     assert uses_gate_grad_accum()
+    monkeypatch.setenv(SWITCH, "0")
+    assert not uses_gate_grad_accum()
 
 
 def _bool_masks() -> None:

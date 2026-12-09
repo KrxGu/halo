@@ -391,4 +391,4 @@ class AttentionResidualReadSplit(torch.autograd.Function):
 
 def split_read_enabled() -> bool:
     """``HALO_RESID_READ_SPLIT_OUT``: the three- and four-query reads return one output per query."""
-    return env_flag("HALO_RESID_READ_SPLIT_OUT")
+    return env_flag("HALO_RESID_READ_SPLIT_OUT", True)
