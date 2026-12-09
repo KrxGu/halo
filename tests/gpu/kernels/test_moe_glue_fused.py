@@ -10,7 +10,7 @@ from halo.kernels.moe_route_sort import sort_routing_by_expert
 from tests.common.harness import gpu_test_main, record_check
 
 # (tokens, top_k, local experts, hidden, fraction of slots routed to a non-local id)
-CASES = ((517, 8, 32, 2304, 0.0), (64, 4, 16, 100, 0.0), (33, 6, 8, 1025, 0.0), (1, 8, 32, 2304, 0.0), (700, 8, 32, 704, 0.3))
+CASES = ((517, 8, 32, 2304, 0.0), (64, 4, 16, 100, 0.0), (33, 6, 8, 1025, 0.0), (1, 8, 32, 2304, 0.0), (700, 8, 32, 704, 0.3), (9000, 8, 32, 2304, 0.0), (9001, 6, 16, 1025, 0.0))
 
 
 def _unfused(tokens, experts, weights, n_local, counts):

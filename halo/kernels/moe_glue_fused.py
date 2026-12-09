@@ -22,6 +22,8 @@ from halo.kernels.moe_route_sort import launch_counting_sort
 # Rows of one copy tile, columns per program.
 _COPY_ROWS = 4
 _COPY_BLOCK_H = 1024
+# Below this many tokens the gathered rows still sit in L2 and ``index_select`` wins (RTX: 4096 tokens 0.135 vs 0.156 ms).
+_COPY_MIN_ROWS = 8192
 
 
 def fused_moe_glue_enabled() -> bool:
@@ -95,7 +97,10 @@ class _SortPermute(torch.autograd.Function):
         dest, sorted_token_idx, sorted_weights, sorted_expert_ids, offs, inv_map, n_valid = launch_counting_sort(
             experts, weights, num_local_experts, counts
         )
-        sorted_tokens = permute_rows(tokens, dest, n_valid, experts.shape[1])
+        if tokens.shape[0] < _COPY_MIN_ROWS:
+            sorted_tokens = tokens.index_select(0, sorted_token_idx)
+        else:
+            sorted_tokens = permute_rows(tokens, dest, n_valid, experts.shape[1])
         ctx.save_for_backward(dest if ctx.needs_input_grad[1] else None, inv_map if ctx.needs_input_grad[0] else None)
         ctx.weights_shape = weights.shape
         ctx.mark_non_differentiable(sorted_token_idx, sorted_expert_ids, offs, inv_map)
