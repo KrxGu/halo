@@ -62,8 +62,10 @@ def test_off_cuda_every_mode_runs_todays_fp32_router(monkeypatch, value):
     assert torch.equal(got, router_logits_fp32(x, w))
 
 
-def test_unknown_modes_are_off(monkeypatch):
+def test_unknown_modes_are_off_and_unset_is_mode_2(monkeypatch):
     monkeypatch.setenv("HALO_ROUTER_TC", "7")
     assert router_tc_mode() == 0
-    monkeypatch.delenv("HALO_ROUTER_TC")
+    monkeypatch.setenv("HALO_ROUTER_TC", "0")
     assert router_tc_mode() == 0
+    monkeypatch.delenv("HALO_ROUTER_TC")
+    assert router_tc_mode() == 2

@@ -1,4 +1,4 @@
-"""Inkling 2's fp32 router logits on the tensor cores (``HALO_ROUTER_TC``, default 0 = off).
+"""Inkling 2's fp32 router logits on the tensor cores (``HALO_ROUTER_TC``, default 2; ``0`` turns it off).
 
 Today the router upcasts its bf16 input and bf16 weight and runs an fp32 CUDA-core GEMM. A product of two bf16 values
 is exact in fp32, so a bf16 tensor-core GEMM accumulating in fp32 computes the same products with the same fp32
@@ -25,9 +25,9 @@ from halo.env import env_int
 
 
 def router_tc_mode() -> int:
-    """``HALO_ROUTER_TC`` read at call time: 0 (off), 1 (forward on the tensor cores), 2 (and the exact-split
-    input-gradient kernel)."""
-    mode = env_int("HALO_ROUTER_TC", 0)
+    """``HALO_ROUTER_TC`` read at call time: 0 (off), 1 (forward on the tensor cores), 2 (the default: and the
+    exact-split input-gradient kernel). Any other value is off."""
+    mode = env_int("HALO_ROUTER_TC", 2)
     return mode if mode in (0, 1, 2) else 0
 
 
