@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""The layer-rewrite switches HALO_FUSED_LAYER_TAIL, HALO_FUSED_MOE_GLUE, HALO_FUSED_CE_HEAD, HALO_FUSED_LAYER_FRONT and HALO_FUSED_LAYER_TAIL_NORM together: the tiny looped
+"""The layer-rewrite switches HALO_FUSED_LAYER_TAIL, HALO_FUSED_MOE_GLUE, HALO_FUSED_CE_HEAD, HALO_FUSED_LAYER_FRONT and HALO_FUSED_LAYER_TAIL_NORM, HALO_FAST_ATTN_LOGITS and HALO_ATTN_DQ_STAGES=1 together: the tiny looped
 Inkling-2 on the GPU (bf16, LoRA, expert-parallel layers on one rank, reentrant checkpointing, a packed row) gives
 torch.equal logits and gradients with all on as with all off, and with each alone."""
 
@@ -15,7 +15,9 @@ from tests.common.inkling2 import excite_messages
 from tests.common.parallelism import single_process_ep_config
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
-SWITCHES = ("HALO_FUSED_LAYER_TAIL", "HALO_FUSED_MOE_GLUE", "HALO_FUSED_CE_HEAD", "HALO_FUSED_LAYER_FRONT", "HALO_FUSED_LAYER_TAIL_NORM")
+SWITCHES = (
+    "HALO_FUSED_LAYER_TAIL", "HALO_FUSED_MOE_GLUE", "HALO_FUSED_CE_HEAD", "HALO_FUSED_LAYER_FRONT", "HALO_FUSED_LAYER_TAIL_NORM",
+    "HALO_FAST_ATTN_LOGITS", "HALO_ATTN_DQ_STAGES")
 SMALL = {"num_hidden_layers": 6, "loop_layer_index_start": 2, "loop_layer_index_end": 4}
 
 
@@ -69,7 +71,7 @@ def run(ctx) -> dict:
         assert not bad, f"gradients differ: {bad[:3]}"
 
     for combo in [(s,) for s in SWITCHES] + [SWITCHES]:
-        record_check(checks, f"model_equal[{'+'.join(c[11:] for c in combo)}]", lambda c=combo: same(c))
+        record_check(checks, f"model_equal[{'+'.join(c.removeprefix('HALO_') for c in combo)}]", lambda c=combo: same(c))
 
     return {"checks": checks}
 
