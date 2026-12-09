@@ -62,6 +62,10 @@ def test_chunk_matches_planes(columns: int, rows: int, scale: float) -> None:
         got = _fused_chunk_loss(hidden, weight, columns, CAP, targets, denominator)
     finally:
         os.environ.pop(KNOB)
+    graded = targets != LABEL_IGNORE_INDEX
+    # An ignored row's argmax is never read (the correct count masks it), so the fused path leaves it 0.
+    want = (*want[:2], want[2][graded])
+    got = (*got[:2], got[2][graded])
     for name, a, b in zip(("loss", "grad", "argmax"), want, got):
         assert a.dtype == b.dtype and torch.equal(a, b), f"{name} differs: {(a.float() - b.float()).abs().max().item():.3e}"
 
