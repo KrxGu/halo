@@ -281,7 +281,10 @@ class _FusedLoraLinear(torch.autograd.Function):
         x2 = x.reshape(-1, x.shape[-1])
         u = torch.mm(x2, lora_A.t())
         lora = torch.mm(u, lora_B.t())
-        y = torch.addmm(lora, x2, weight.t(), beta=scaling)
+        if env_flag("HALO_LORA_FUSED_FWD", True):
+            y = torch.addmm(lora, x2, weight.t(), beta=scaling)
+        else:  # PEFT's forward bit for bit (``HALO_LORA_FUSED_FWD=0``): only the backward is fused
+            y = torch.add(torch.mm(x2, weight.t()), lora, alpha=scaling)
         ctx.save_for_backward(x, u, weight, lora_A, lora_B)
         ctx.scaling = scaling
         return y.view(*x.shape[:-1], weight.shape[0])
