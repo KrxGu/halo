@@ -24,7 +24,7 @@ def _model():
     torch.manual_seed(0)
     model = tiny_family_model(TINY_MOE_FAMILIES["inkling2_loop_text"], overrides=SMALL)
     excite_messages(model)
-    model = apply_ep_layers(model, single_process_ep_config())
+    model = apply_ep_layers(model, single_process_ep_config(use_grouped_gemm=True))
     target = r".*self_attn\.(q_proj|k_proj|v_proj|o_proj)\.linear"
     model = get_peft_model(model, LoraConfig(r=4, lora_alpha=8, target_modules=target, init_lora_weights=False))
     model = model.to("cuda", torch.bfloat16)
@@ -53,8 +53,16 @@ def run(ctx) -> dict:
     base = _run(model, ids, positions, ())
     assert base[1], "no gradients"
 
+    from halo.distributed.expert_parallel.moe_layer import compute
+
+    calls = []
+    real = compute.sort_permute
+    compute.sort_permute = lambda *a, **k: (calls.append(1), real(*a, **k))[1]
+
     def same(on):
+        calls.clear()
         got = _run(model, ids, positions, on)
+        assert bool(calls) == ("HALO_FUSED_MOE_GLUE" in on), f"fused sort+permute ran {len(calls)} times"
         assert torch.equal(base[0], got[0]), "logits differ"
         assert got[1].keys() == base[1].keys()
         bad = [n for n in base[1] if not torch.equal(base[1][n], got[1][n])]
