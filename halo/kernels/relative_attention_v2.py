@@ -82,9 +82,16 @@ def warp_specialized(device: torch.device) -> bool:
     return torch.cuda.get_device_capability(device)[0] == 10
 
 
-def forward_v2(q, k, v, skewed, first, valid, sinks, out, lse, extent, scale, block_m=128, block_n=128, warps=4,
-               stages=3, ws=None):  # fmt: skip
+def _config(device: torch.device) -> dict:
+    """Tiles per card: a block with over 200 KB of shared memory (B300) takes 128 x 128 tiles, three stages deep."""
+    if torch.cuda.get_device_properties(device).shared_memory_per_block_optin > 200 * 1024:
+        return dict(block_m=128, block_n=128, warps=4, stages=3)
+    return dict(block_m=64, block_n=64, warps=4, stages=2)
+
+
+def forward_v2(q, k, v, skewed, first, valid, sinks, out, lse, extent, scale, ws=None, **tiles):
     """Run the v2 forward into ``out`` ``[B, L, H, D]`` and ``lse`` ``[B, H, L]``. ``sinks`` ``[B, H, L]``."""
+    block_m, block_n, warps, stages = {**_config(q.device), **tiles}.values()
     batch, heads, length, dim = q.shape
     kv_heads = k.shape[1]
     ring = skewed.shape[-1]
