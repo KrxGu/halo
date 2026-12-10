@@ -15,7 +15,8 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--out", default="attn_v2.json")
 ap.add_argument("--shape", default="3x16384")
 ap.add_argument("--window", type=int, default=1024, help="0 = full attention layer")
-ap.add_argument("--budget", type=float, default=150.0)
+ap.add_argument("--budget", type=float, default=170.0)
+ap.add_argument("--no-small", action="store_true", help="skip the random-shape correctness checks")
 ap.add_argument("--iters", type=int, default=3)
 ap.add_argument("--small", action="store_true", default=os.environ.get("ATTN_V2_SMALL") == "1")
 ap.add_argument("--fwd-only", action="store_true", default=os.environ.get("ATTN_V2_FWD_ONLY") == "1", help="forward only (no backward), real shape")
@@ -124,27 +125,54 @@ if args.fwd_only:
 report = {"device": torch.cuda.get_device_name(), "cases": {}}
 small = [(1, 256, 64, 24, 8), (2, 1000, 0, 24, 8), (1, 2048, 1024, 24, 8), (2, 777, 300, 8, 8), (3, 4096, 1024, 24, 8)]
 worst = (0.0, 0.0)
-for i, (b, n, w, hh, kk) in enumerate(small):
-    d = make(b, n, w, seed=i, heads=hh, kv=kk)
-    r = both(d, False)
-    names = ("out", "dq", "dk", "dv", "dstates")
-    for nm, x, y in zip(names, r["v2"][1], r["current"][1]):
-        assert torch.isfinite(x.float()).all(), (b, n, w, nm, "nonfinite")
-    ab, rl = delta(r["v2"][1], r["current"][1])
-    worst = (max(worst[0], ab), max(worst[1], rl))
-    print(f"small {b}x{n} window {w} heads {hh}/{kk}: max_abs {ab:.2e} max_rel {rl:.2e}", flush=True)
+if not args.no_small:
+    for i, (b, n, w, hh, kk) in enumerate(small):
+        d = make(b, n, w, seed=i, heads=hh, kv=kk)
+        r = both(d, False)
+        names = ("out", "dq", "dk", "dv", "dstates")
+        for nm, x, y in zip(names, r["v2"][1], r["current"][1]):
+            assert torch.isfinite(x.float()).all(), (b, n, w, nm, "nonfinite")
+        for nm, x, y in zip(names, r["v2"][1], r["current"][1]):
+            xf, yf = x.float(), y.float()
+            print(f"    {nm:8} max_abs {(xf - yf).abs().max().item():.2e} max_rel {((xf - yf).norm() / yf.norm().clamp(min=1e-12)).item():.2e}")
+        ab, rl = delta(r["v2"][1], r["current"][1])
+        worst = (max(worst[0], ab), max(worst[1], rl))
+        print(f"small {b}x{n} window {w} heads {hh}/{kk}: max_abs {ab:.2e} max_rel {rl:.2e}", flush=True)
 report["small_worst"] = worst
+# (forward tile, dkv tile, dq tile) per combo, each "bm,bn,stages"; one combo = one profiled forward + backward
+COMBOS = [("128,64,3", "64,64,2", "128,128,3"), ("128,64,4", "32,128,2", "128,64,3"), ("128,64,2", "64,64,3", "64,128,3"),
+          ("128,64,3", "32,64,3", "128,64,4")]
 if not args.small:
     batch, length = (int(x) for x in args.shape.split("x"))
     d = make(batch, length, args.window)
-    r = both(d, True)
-    (t0, res0), (t1, res1) = r["current"], r["v2"]
-    ab, rl = delta(res1, res0)
-    print(f"real {args.shape} window {args.window}: out/grad max_abs {ab:.2e} max_rel {rl:.2e}")
-    for n in NAMES:
-        if n in t0 or n in t1:
-            print(f"  {n:22} current {t0.get(n, 0):7.3f} ms   v2 {t1.get(n, 0):7.3f} ms")
-    report["real"] = {"shape": args.shape, "window": args.window, "current": t0, "v2": t1, "max_abs": ab, "max_rel": rl}
+    os.environ["HALO_ATTN_V2"] = "0"
+    ra._logits_tables.clear()
+    t0, res0 = measure(d)
+    lg0 = t0.get("_logits_fast_kernel", 0) + t0.get("_logits_kernel", 0)
+    print(f"real {args.shape} window {args.window}, CURRENT per call: forward {t0.get('_forward_kernel', 0):.3f} dkv {t0.get('_dkv_kernel', 0):.3f} "
+          f"dq {t0.get('_dq_kernel', 0):.3f} logits {lg0:.3f} ms", flush=True)
+    report["real"] = {"shape": args.shape, "window": args.window, "current": t0, "combos": {}}
+    os.environ["HALO_ATTN_V2"] = "1"
+    for fwd_t, dkv_t, dq_t in COMBOS:
+        os.environ["HALO_ATTN_V2_TILE"] = fwd_t
+        os.environ["HALO_ATTN_V2_BWD_TILE"] = f"dkv={dkv_t};dq={dq_t}"
+        ra._logits_tables.clear()
+        label = f"fwd {fwd_t} | dkv {dkv_t} | dq {dq_t}"
+        try:
+            t1, res1 = measure(d)
+        except Exception as ex:  # noqa: BLE001  one config failing must not stop the others
+            print(f"v2 [{label}] FAILED: {type(ex).__name__}: {str(ex)[:200]}", flush=True)
+            report["real"]["combos"][label] = {"error": str(ex)[:200]}
+            continue
+        ab, rl = delta(res1, res0)
+        print(f"v2 [{label}]  max_abs {ab:.2e} max_rel {rl:.2e}", flush=True)
+        for n, key in (("forward", "_forward"), ("dkv", "_dkv"), ("dq", "_dq")):
+            a, b = t0.get(key + "_kernel", 0), t1.get(key + "_v2_kernel", 0)
+            print(f"    {n:8} current {a:7.3f}  v2 {b:7.3f}  delta {b - a:+7.3f} ms ({(b / a - 1) * 100 if a else 0:+.0f}%)")
+        report["real"]["combos"][label] = {"times": t1, "max_abs": ab, "max_rel": rl}
+        if time.time() - T0 > args.budget:
+            print("budget reached, stopping", flush=True)
+            break
 report["elapsed_s"] = round(time.time() - T0, 1)
 json.dump(report, open(args.out, "w"), indent=1)
 print("elapsed", report["elapsed_s"])

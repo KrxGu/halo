@@ -228,9 +228,19 @@ def _desc(t, rows, cols, block):
 
 
 def _backward_config(device: torch.device) -> dict:
-    if torch.cuda.get_device_properties(device).shared_memory_per_block_optin > 200 * 1024:
-        return dict(dkv=(64, 128, 4, 2), dq=(128, 128, 4, 3))
-    return dict(dkv=(32, 64, 4, 2), dq=(64, 64, 4, 2))
+    """Tiles per card. The B300's tensor memory is 512 columns: dk and dv hold 128 each, the scores and dp one column per
+    query row of the tile, so (64, 128) needs 576 and does not launch; (64, 64) needs exactly 512."""
+    cfg = (
+        dict(dkv=(64, 64, 4, 2), dq=(128, 128, 4, 3))
+        if torch.cuda.get_device_properties(device).shared_memory_per_block_optin > 200 * 1024
+        else dict(dkv=(32, 64, 4, 2), dq=(64, 64, 4, 2))
+    )
+    forced = os.environ.get("HALO_ATTN_V2_BWD_TILE")  # "dkv=bm,bn,stages;dq=bm,bn,stages" (benchmarks)
+    for part in forced.split(";") if forced else ():
+        name, vals = part.split("=")
+        bm, bn, st = (int(x) for x in vals.split(","))
+        cfg[name] = (bm, bn, 4, st)
+    return cfg
 
 
 def dkv_v2(q, k, v, skewed, first, last, valid, d_out, lse, delta, dk, dv, dbias, extent, scale, ws=None, tile=None):
