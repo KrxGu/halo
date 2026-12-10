@@ -108,7 +108,11 @@ if args.fwd_only:
     for tile in (None, "128,128,2", "128,64,4"):
         if tile:
             os.environ["HALO_ATTN_V2_TILE"] = tile
-        r = both(d, True)
+        try:
+            r = both(d, True)
+        except Exception as ex:  # noqa: BLE001
+            print("tile", tile, "failed:", type(ex).__name__, str(ex)[:120])
+            continue
         (t0, res0), (t1, res1) = r["current"], r["v2"]
         lg = t0.get("_logits_fast_kernel", 0) + t0.get("_logits_kernel", 0)
         ab, rl = delta(res1, res0)
