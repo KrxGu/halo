@@ -13,7 +13,7 @@ from tests.common.harness import gpu_test_main, record_check
 
 H, KV, D, E, R = 24, 8, 128, 1024, 16
 # (batch, length, window (0 = full layer), heads, kv heads): length a multiple of 128 takes the v2 backward on window layers
-SHAPES = ((1, 1024, 256, 24, 8), (2, 2048, 1024, 24, 8), (1, 4096, 1024, 24, 8), (2, 1000, 0, 24, 8), (2, 777, 300, 8, 8), (1, 2048, 0, 24, 8))
+SHAPES = ((1, 1024, 256, 24, 8), (2, 2048, 1024, 24, 8), (1, 4096, 1024, 24, 8), (2, 1000, 0, 24, 8), (2, 777, 300, 8, 8), (1, 2048, 0, 24, 8), (1, 4096, 0, 24, 8), (2, 8192, 0, 24, 8))
 REL_BOUND = 5e-4
 
 
