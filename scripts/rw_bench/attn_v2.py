@@ -31,7 +31,7 @@ from halo.models.attention.inkling2_relative_flex import _row_reach  # noqa: E40
 
 H, KV, D, E, R = 24, 8, 128, 1024, 16
 DEV, DT = torch.device("cuda"), torch.bfloat16
-NAMES = ("_forward_kernel", "_forward_v2_kernel", "_dkv_kernel", "_dkv_v2_kernel", "_dq_kernel", "_dq_v2_kernel", "_logits_fast_kernel", "_logits_kernel")
+NAMES = ("_forward_kernel", "_forward_v2_kernel", "_dkv_kernel", "_dkv_v2_kernel", "_dq_kernel", "_dq_v2_kernel", "_dq_full_v2_kernel", "_logits_fast_kernel", "_logits_kernel")
 
 
 def make(batch, length, window, seed=0, heads=H, kv=KV, padded=True):
@@ -140,7 +140,9 @@ if not args.no_small:
         print(f"small {b}x{n} window {w} heads {hh}/{kk}: max_abs {ab:.2e} max_rel {rl:.2e}", flush=True)
 report["small_worst"] = worst
 # (forward tile, dkv tile, dq tile) per combo, each "bm,bn,stages"; one combo = one profiled forward + backward
-COMBOS = [("128,64,3", "64,64,2", "128,128,3"), ("128,64,4", "32,128,2", "128,64,3"), ("128,64,2", "64,64,3", "64,128,3"),
+FULL_COMBOS = [("128,64,2", "64,64,3", "128,64,2"), ("128,64,2", "64,64,2", "128,64,3"), ("128,64,2", "32,64,3", "64,64,3"),
+               ("128,64,2", "32,128,2", "128,64,4")]
+COMBOS = FULL_COMBOS if args.window == 0 else [("128,64,3", "64,64,2", "128,128,3"), ("128,64,4", "32,128,2", "128,64,3"), ("128,64,2", "64,64,3", "64,128,3"),
           ("128,64,3", "32,64,3", "128,64,4")]
 if not args.small:
     batch, length = (int(x) for x in args.shape.split("x"))
@@ -155,7 +157,7 @@ if not args.small:
     os.environ["HALO_ATTN_V2"] = "1"
     for fwd_t, dkv_t, dq_t in COMBOS:
         os.environ["HALO_ATTN_V2_TILE"] = fwd_t
-        os.environ["HALO_ATTN_V2_BWD_TILE"] = f"dkv={dkv_t};dq={dq_t}"
+        os.environ["HALO_ATTN_V2_BWD_TILE"] = f"dkv={dkv_t};dq_full={dq_t}" if args.window == 0 else f"dkv={dkv_t};dq={dq_t}"
         ra._logits_tables.clear()
         label = f"fwd {fwd_t} | dkv {dkv_t} | dq {dq_t}"
         try:
@@ -167,7 +169,7 @@ if not args.small:
         ab, rl = delta(res1, res0)
         print(f"v2 [{label}]  max_abs {ab:.2e} max_rel {rl:.2e}", flush=True)
         for n, key in (("forward", "_forward"), ("dkv", "_dkv"), ("dq", "_dq")):
-            a, b = t0.get(key + "_kernel", 0), t1.get(key + "_v2_kernel", 0)
+            a, b = t0.get(key + "_kernel", 0), t1.get(key + "_v2_kernel", 0) + (t1.get("_dq_full_v2_kernel", 0) if n == "dq" else 0)
             print(f"    {n:8} current {a:7.3f}  v2 {b:7.3f}  delta {b - a:+7.3f} ms ({(b / a - 1) * 100 if a else 0:+.0f}%)")
         report["real"]["combos"][label] = {"times": t1, "max_abs": ab, "max_rel": rl}
         if time.time() - T0 > args.budget:

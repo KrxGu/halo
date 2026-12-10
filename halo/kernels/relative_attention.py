@@ -822,6 +822,7 @@ class RelativeAttention(torch.autograd.Function):
             from_ds
             and all(ctx.needs_input_grad[:4])
             and env_flag("HALO_ATTN_V2")
+            and env_flag("HALO_ATTN_V2_BWD", True)  # off: the v2 forward with the default backward (bisecting)
             and relative_attention_v2.supported_backward(q, k, skewed, ctx.window, ctx.extent)
         )
 
