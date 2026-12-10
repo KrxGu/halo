@@ -271,7 +271,7 @@ def _backward_config(device: torch.device) -> dict:
     """Tiles per card. The B300's tensor memory is 512 columns: dk and dv hold 128 each, the scores and dp one column per
     query row of the tile, so (64, 128) needs 576 and does not launch; (64, 64) needs exactly 512."""
     cfg = (
-        dict(dkv=(64, 64, 4, 3), dq=(128, 128, 4, 3), dq_full=(128, 64, 4, 2))
+        dict(dkv=(64, 64, 4, 3), dq=(128, 128, 4, 3), dq_full=(128, 64, 4, 3))
         if torch.cuda.get_device_properties(device).shared_memory_per_block_optin > 200 * 1024
         else dict(dkv=(32, 64, 4, 2), dq=(64, 64, 4, 2), dq_full=(64, 64, 4, 2))
     )
