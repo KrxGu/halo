@@ -211,15 +211,55 @@ def _dq_v2_kernel(
     tl.store(dq_ptr + (q_row + rows[:, None]).to(tl.int64) * D + dims[None, :], (dq * scale).to(dq_ptr.dtype.element_ty))
 
 
+@triton.jit(do_not_specialize=["length", "extent"])
+def _dq_full_v2_kernel(
+    q_desc, do_desc, k_desc, v_desc, b_desc, first_ptr, valid_ptr, lse_ptr, delta_ptr, dq_ptr,
+    length, extent, scale, heads, group, ring_mask,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr, STAGES: tl.constexpr, WS: tl.constexpr,
+):  # fmt: skip
+    """The query gradient of a full-attention layer: a query reaches keys beyond the logits' extent, whose ``ds`` the
+    key-gradient kernel does not store, so the scores are computed again (the forward's loop with the backward's maths)."""
+    pid_m, bh = tl.num_programs(0) - 1 - tl.program_id(0), tl.program_id(1)  # the longest rows launch first
+    batch, head = bh // heads, bh % heads
+    kv_row = (batch * (heads // group) + head // group) * length
+    q_row = bh * length
+    q0 = pid_m * BLOCK_M
+    rows = q0 + tl.arange(0, BLOCK_M)
+    q = q_desc.load([q_row + q0, 0])
+    do = do_desc.load([batch * length + q0, head * D])
+    lse = tl.load(lse_ptr + q_row + rows) * _LOG2E
+    delta = tl.load(delta_ptr + (batch * length + rows) * heads + head)
+    first_q = tl.load(first_ptr + batch * length + rows)
+    start = tl.load(first_ptr + batch * length + q0) // BLOCK_N * BLOCK_N
+    stop = tl.minimum(q0 + BLOCK_M, length)
+    qk_scale = scale * _LOG2E
+    dq = tl.zeros([BLOCK_M, D], tl.float32)
+    for kv0 in tl.range(start, stop, BLOCK_N, warp_specialize=WS, num_stages=STAGES):
+        k = k_desc.load([kv_row + kv0, 0])
+        v = v_desc.load([kv_row + kv0, 0])
+        bias = b_desc.load([q_row + q0, kv0 & ring_mask])
+        kv_idx = kv0 + tl.arange(0, BLOCK_N)
+        scores = tl.dot(q, tl.trans(k)) * qk_scale
+        distance = rows[:, None] - kv_idx[None, :]
+        ok = tl.load(valid_ptr + batch * length + kv_idx) > 0
+        allowed = (distance >= 0) & (kv_idx[None, :] >= first_q[:, None]) & ok[None, :]
+        scores += tl.where(distance < extent, bias.to(tl.float32) * _LOG2E, 0.0)
+        p = tl.exp2(tl.where(allowed, scores, float("-inf")) - lse[:, None])
+        dp = tl.dot(do, tl.trans(v))
+        ds = p * (dp - delta[:, None])
+        dq = tl.dot(ds.to(k.dtype), k, dq)
+    dims = tl.arange(0, D)
+    tl.store(dq_ptr + (q_row + rows[:, None]).to(tl.int64) * D + dims[None, :], (dq * scale).to(dq_ptr.dtype.element_ty))
+
+
 def supported_backward(q, k, skewed, window, extent) -> bool:
     """Whether the v2 backward takes these: the forward's cases, every length a multiple of the 128-row tile (the
-    kernels write whole tiles), a window within the logits' extent."""
+    kernels write whole tiles). A window within the logits' extent takes the query-gradient kernel that reads ``ds``;
+    a full layer (or a wider window) the one that recomputes the scores."""
     return (
         supported(q, skewed)
         and q.shape[2] % 128 == 0
         and k.dtype == skewed.dtype
-        and window is not None
-        and window <= extent
     )
 
 
@@ -231,9 +271,9 @@ def _backward_config(device: torch.device) -> dict:
     """Tiles per card. The B300's tensor memory is 512 columns: dk and dv hold 128 each, the scores and dp one column per
     query row of the tile, so (64, 128) needs 576 and does not launch; (64, 64) needs exactly 512."""
     cfg = (
-        dict(dkv=(64, 64, 4, 3), dq=(128, 128, 4, 3))
+        dict(dkv=(64, 64, 4, 3), dq=(128, 128, 4, 3), dq_full=(128, 64, 4, 2))
         if torch.cuda.get_device_properties(device).shared_memory_per_block_optin > 200 * 1024
-        else dict(dkv=(32, 64, 4, 2), dq=(64, 64, 4, 2))
+        else dict(dkv=(32, 64, 4, 2), dq=(64, 64, 4, 2), dq_full=(64, 64, 4, 2))
     )
     forced = os.environ.get("HALO_ATTN_V2_BWD_TILE")  # "dkv=bm,bn,stages;dq=bm,bn,stages" (benchmarks)
     for part in forced.split(";") if forced else ():
@@ -259,6 +299,23 @@ def dkv_v2(q, k, v, skewed, first, last, valid, d_out, lse, delta, dk, dv, dbias
         length, extent, scale, heads, heads // kv_heads, *skewed.stride()[:3], ring - 1,
         BLOCK_M=bm, BLOCK_N=bn, D=dim, STAGES=stages, WS=ws, DBIAS=True, num_warps=warps, num_stages=stages,
     )  # fmt: skip
+
+
+def dq_full_v2(q, k, v, skewed, first, valid, d_out, lse, delta, extent, scale, ws=None, tile=None):
+    batch, heads, length, dim = q.shape
+    kv_heads = k.shape[1]
+    ring = skewed.shape[-1]
+    bm, bn, warps, stages = tile or _backward_config(q.device)["dq_full"]
+    ws = warp_specialized(q.device) if ws is None else ws
+    dq = torch.empty_like(q)
+    _dq_full_v2_kernel[(length // bm, batch * heads)](
+        _desc(q, batch * heads * length, dim, [bm, dim]), _desc(d_out, batch * length, heads * dim, [bm, dim]),
+        _desc(k, batch * kv_heads * length, dim, [bn, dim]), _desc(v, batch * kv_heads * length, dim, [bn, dim]),
+        _desc(skewed, batch * heads * length, ring, [bm, bn]), first, valid, lse, delta, dq,
+        length, extent, scale, heads, heads // kv_heads, ring - 1,
+        BLOCK_M=bm, BLOCK_N=bn, D=dim, STAGES=stages, WS=ws, num_warps=warps, num_stages=stages,
+    )  # fmt: skip
+    return dq
 
 
 def dq_v2(q, k, ds, first, valid, extent, scale, ws=None, tile=None):

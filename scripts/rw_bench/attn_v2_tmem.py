@@ -55,6 +55,15 @@ def dq(arch, bm, bn, st, warps, ws=True):
     return compile_one(v2._dq_v2_kernel, sig, const, arch, warps)
 
 
+def dq_full(arch, bm, bn, st, warps, ws=True):
+    sig = dict(q_desc=td(bm), do_desc=td(bm), k_desc=td(bn), v_desc=td(bn), b_desc=tdb(bm, bn), first_ptr="*i32", valid_ptr="*i32",
+               lse_ptr="*fp32", delta_ptr="*fp32", dq_ptr="*bf16", length="i32", extent="i32", scale="fp32", heads="i32", group="i32",
+               ring_mask="i32", BLOCK_M="constexpr", BLOCK_N="constexpr", D="constexpr", STAGES="constexpr", WS="constexpr")
+    const = dict(BLOCK_M=bm, BLOCK_N=bn, D=D, STAGES=st, WS=ws)
+    return compile_one(v2._dq_full_v2_kernel, sig, const, arch, warps)
+
+
+DQF = [(128, 64, 2), (128, 64, 3), (128, 128, 2), (64, 64, 3), (64, 128, 2), (128, 64, 4)]
 FWD = [(128, 64, 3), (128, 64, 4), (128, 128, 2), (128, 64, 2)]
 DKV = [(64, 128, 2), (64, 64, 2), (64, 64, 3), (128, 64, 2), (32, 128, 2), (64, 128, 1), (32, 64, 3), (128, 128, 2)]
 DQ = [(128, 128, 3), (128, 64, 3), (128, 64, 4), (64, 128, 3), (64, 64, 3)]
@@ -65,7 +74,7 @@ if __name__ == "__main__":
     ap.add_argument("--warps", type=int, default=4)
     ap.add_argument("--ws", type=int, default=1)
     a = ap.parse_args()
-    for name, fn, cfgs in (("fwd", fwd, FWD), ("dkv", dkv, DKV), ("dq", dq, DQ)):
+    for name, fn, cfgs in (("fwd", fwd, FWD), ("dkv", dkv, DKV), ("dq", dq, DQ), ("dq_full", dq_full, DQF)):
         for bm, bn, st in cfgs:
             try:
                 tm, sh, sp = fn(a.arch, bm, bn, st, a.warps, bool(a.ws))

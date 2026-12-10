@@ -854,7 +854,10 @@ class RelativeAttention(torch.autograd.Function):
             if v2_backward:
                 relative_attention_v2.dkv_v2(q, k, v, skewed, first, last, valid, d_out, lse, delta, dk, dv, skewed_grad,
                                              extent, ctx.scale)  # fmt: skip
-                dq = relative_attention_v2.dq_v2(q, k, skewed_grad, first, valid, extent, ctx.scale)
+                if ctx.window is not None and ctx.window <= extent:  # every pair a query reaches has its ds stored
+                    dq = relative_attention_v2.dq_v2(q, k, skewed_grad, first, valid, extent, ctx.scale)
+                else:
+                    dq = relative_attention_v2.dq_full_v2(q, k, v, skewed, first, valid, d_out, lse, delta, extent, ctx.scale)
                 if ctx.skewed:
                     dbias = skewed_grad
                 else:
