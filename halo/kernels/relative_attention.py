@@ -11,7 +11,6 @@ import triton
 import triton.language as tl
 
 from halo.env import env_flag, env_int
-from halo.kernels import relative_attention_v2
 
 _LOG2E = tl.constexpr(1.4426950408889634)
 _LN2 = tl.constexpr(0.6931471805599453)
@@ -888,3 +887,6 @@ class RelativeAttention(torch.autograd.Function):
                 _skew(skewed_grad, dbias, ring, extent, ring)
         dsinks = sink_gradient()
         return dq, dk, dv, dbias, dsinks, None, None, None, None, None, None, None, None
+
+
+from halo.kernels import relative_attention_v2  # noqa: E402 - it imports this module's helpers
