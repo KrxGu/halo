@@ -30,7 +30,7 @@ from halo.models.attention.inkling2_relative_flex import _row_reach  # noqa: E40
 
 H, KV, D, E, R = 24, 8, 128, 1024, 16
 DEV, DT = torch.device("cuda"), torch.bfloat16
-NAMES = ("_forward_kernel", "_forward_v2_kernel", "_dkv_kernel", "_dq_kernel", "_logits_fast_kernel", "_logits_kernel")
+NAMES = ("_forward_kernel", "_forward_v2_kernel", "_dkv_kernel", "_dkv_v2_kernel", "_dq_kernel", "_dq_v2_kernel", "_logits_fast_kernel", "_logits_kernel")
 
 
 def make(batch, length, window, seed=0, heads=H, kv=KV, padded=True):
