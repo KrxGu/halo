@@ -18,6 +18,7 @@ ap.add_argument("--window", type=int, default=1024, help="0 = full attention lay
 ap.add_argument("--budget", type=float, default=150.0)
 ap.add_argument("--iters", type=int, default=3)
 ap.add_argument("--small", action="store_true")
+ap.add_argument("--fwd-only", action="store_true", help="forward only (no backward), real shape")
 args = ap.parse_args()
 os.environ.setdefault("TRITON_CACHE_DIR", tempfile.mkdtemp(prefix="attn_v2_triton_"))
 
@@ -61,6 +62,8 @@ def run(d):
     window = d["window"] or None
     logits = ra.skewed_relative_logits(st, d["proj"])
     out = ra.RelativeAttention.apply(q, k, v, logits, d["sinks"], first, last, vld, D**-0.5, None, E, None, window)
+    if args.fwd_only:
+        return (out.detach(),)
     out.backward(d["gout"])
     return out.detach(), q.grad, k.grad, v.grad, st.grad
 
@@ -97,6 +100,19 @@ def both(d, timing):
         out[label] = measure(d) if timing else (None, run(d))
     return out
 
+
+if args.fwd_only:
+    args.small = True
+    batch, length = (int(x) for x in args.shape.split("x"))
+    d = make(batch, length, args.window)
+    r = both(d, True)
+    (t0, res0), (t1, res1) = r["current"], r["v2"]
+    lg = t0.get("_logits_fast_kernel", 0) + t0.get("_logits_kernel", 0)
+    ab, rl = delta(res1, res0)
+    print(f"forward {args.shape} window {args.window}: out max_abs {ab:.2e} max_rel {rl:.2e}")
+    print(f"  current: forward {t0.get('_forward_kernel', 0):.3f} ms + logits {lg:.3f} ms")
+    print(f"  v2     : forward {t1.get('_forward_v2_kernel', 0):.3f} ms + logits {t1.get('_logits_fast_kernel', 0) + t1.get('_logits_kernel', 0):.3f} ms")
+    raise SystemExit
 
 report = {"device": torch.cuda.get_device_name(), "cases": {}}
 small = [(1, 256, 64, 24, 8), (2, 1000, 0, 24, 8), (1, 2048, 1024, 24, 8), (2, 777, 300, 8, 8), (3, 4096, 1024, 24, 8)]
