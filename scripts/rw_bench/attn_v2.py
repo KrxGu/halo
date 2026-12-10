@@ -50,6 +50,7 @@ def make(batch, length, window, seed=0, heads=H, kv=KV, padded=True):
     d = dict(q=rnd(batch, heads, length, D), k=rnd(batch, kv, length, D), v=rnd(batch, kv, length, D),
              states=rnd(batch, length, heads, R), proj=rnd(R, E) * 0.1, sinks=rnd(batch, heads, length, 1),
              gout=rnd(batch, length, heads, D))
+    d["window"] = window
     d["reach"] = _row_reach(pos.to(DEV), valid.to(DEV), window or None, batch, length)
     return d
 
@@ -57,8 +58,9 @@ def make(batch, length, window, seed=0, heads=H, kv=KV, padded=True):
 def run(d):
     q, k, v, st = (d[n].detach().clone().requires_grad_() for n in ("q", "k", "v", "states"))
     first, last, vld = d["reach"]
+    window = d["window"] or None
     logits = ra.skewed_relative_logits(st, d["proj"])
-    out = ra.RelativeAttention.apply(q, k, v, logits, d["sinks"], first, last, vld, D**-0.5, None, E, None)
+    out = ra.RelativeAttention.apply(q, k, v, logits, d["sinks"], first, last, vld, D**-0.5, None, E, None, window)
     out.backward(d["gout"])
     return out.detach(), q.grad, k.grad, v.grad, st.grad
 

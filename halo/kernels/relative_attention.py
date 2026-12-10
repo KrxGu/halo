@@ -735,7 +735,8 @@ class RelativeAttention(torch.autograd.Function):
     place since (its version moved) is not taken; the kernel runs again."""
 
     @staticmethod
-    def forward(ctx, q, k, v, bias, sinks, first, last, valid, scale, rebuild=None, skewed_extent=None, keep=None):
+    def forward(ctx, q, k, v, bias, sinks, first, last, valid, scale, rebuild=None, skewed_extent=None, keep=None,
+                window=None):
         batch, heads, length, dim = q.shape
         kept = None if keep is None else keep.pop(_KEPT, None)
         if kept is not None and (kept[0]._version != kept[2] or kept[0].shape != (batch, length, heads, dim)):
@@ -776,7 +777,7 @@ class RelativeAttention(torch.autograd.Function):
         ctx.rebuilds = rebuild is not None
         ctx.save_for_backward(q, k, v, None if ctx.rebuilds else skewed, sinks, first, last, valid, out, lse, *(rebuild or ()))
         ctx.scale, ctx.bias_layout = scale, (bias.shape, bias.stride(), bias.dtype)
-        ctx.extent, ctx.skewed = extent, skewed_extent is not None
+        ctx.extent, ctx.skewed, ctx.window = extent, skewed_extent is not None, window
         return out
 
     @staticmethod
@@ -818,6 +819,17 @@ class RelativeAttention(torch.autograd.Function):
             and skewed.dtype in (torch.float32, k.dtype)
         )
         skewed_grad = None
+        v2_backward = (
+            from_ds
+            and all(ctx.needs_input_grad[:4])
+            and env_flag("HALO_ATTN_V2")
+            and relative_attention_v2.supported_backward(q, k, skewed, ctx.window, ctx.extent)
+        )
+
+        def sink_gradient():  # the sink's share of each row is exp(sink - lse), and its logit carries no value
+            if not ctx.needs_input_grad[4]:
+                return None
+            return (-torch.exp(sinks.float() - lse) * delta.transpose(1, 2)).to(sinks.dtype).unsqueeze(-1)
 
         def query_gradient():
             dq = torch.empty_like(q)
@@ -840,6 +852,16 @@ class RelativeAttention(torch.autograd.Function):
                 skewed_grad = torch.empty_like(skewed)
             else:
                 skewed_grad = torch.zeros_like(skewed)
+            if v2_backward:
+                relative_attention_v2.dkv_v2(q, k, v, skewed, first, last, valid, d_out, lse, delta, dk, dv, skewed_grad,
+                                             extent, ctx.scale)  # fmt: skip
+                dq = relative_attention_v2.dq_v2(q, k, skewed_grad, first, valid, extent, ctx.scale)
+                if ctx.skewed:
+                    dbias = skewed_grad
+                else:
+                    dbias = torch.empty_strided(shape, strides, dtype=dtype, device=q.device)
+                    _skew(skewed_grad, dbias, ring, extent, ring)
+                return dq, dk, dv, dbias, sink_gradient(), None, None, None, None, None, None, None, None
             rows = batch * k.shape[1]
             key_tiles = triton.cdiv(length, tiles["dkv"][1])
             split = _dkv_split(q.device, key_tiles * rows, triton.cdiv(length, tiles["dkv"][0]))
@@ -864,6 +886,5 @@ class RelativeAttention(torch.autograd.Function):
             elif wants_bias:
                 dbias = torch.empty_strided(shape, strides, dtype=dtype, device=q.device)
                 _skew(skewed_grad, dbias, ring, extent, ring)
-        if ctx.needs_input_grad[4]:  # the sink's share of each row is exp(sink - lse), and its logit carries no value
-            dsinks = (-torch.exp(sinks.float() - lse) * delta.transpose(1, 2)).to(sinks.dtype).unsqueeze(-1)
-        return dq, dk, dv, dbias, dsinks, None, None, None, None, None, None, None
+        dsinks = sink_gradient()
+        return dq, dk, dv, dbias, dsinks, None, None, None, None, None, None, None, None

@@ -290,6 +290,7 @@ def inkling2_relative_flex_attention(
             getattr(position_bias, "relative_logits_source", None),
             skewed_extent,
             _kept_attention_slot(module),
+            sliding_window,
         )
         return out, None
     block_masks = _row_block_masks(position_ids, attention_mask, sliding_window, batch, length)
