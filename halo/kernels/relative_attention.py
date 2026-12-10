@@ -11,6 +11,7 @@ import triton
 import triton.language as tl
 
 from halo.env import env_flag, env_int
+from halo.kernels import relative_attention_v2
 
 _LOG2E = tl.constexpr(1.4426950408889634)
 _LN2 = tl.constexpr(0.6931471805599453)
@@ -759,12 +760,15 @@ class RelativeAttention(torch.autograd.Function):
             bm, bn, warps, stages = _tiles(q.device)["fwd_v2" if v2 else "fwd"]
             out = q.new_empty(batch, length, heads, dim)
             lse = torch.empty(batch, heads, length, device=q.device, dtype=torch.float32)
-            _forward_kernel[(triton.cdiv(length, bm), batch * heads)](
-                q, k, v, skewed, first, valid, sinks, out, lse,
-                length, extent, scale, heads, heads // k.shape[1], *skewed.stride()[:3],
-                BLOCK_M=bm, BLOCK_N=bn, D=dim, PRECISION=_precision(q.dtype), BRANCHLESS=v2, num_warps=warps,
-                num_stages=stages,
-            )  # fmt: skip
+            if env_flag("HALO_ATTN_V2") and relative_attention_v2.supported(q, skewed):
+                relative_attention_v2.forward_v2(q, k, v, skewed, first, valid, sinks, out, lse, extent, scale)
+            else:
+                _forward_kernel[(triton.cdiv(length, bm), batch * heads)](
+                    q, k, v, skewed, first, valid, sinks, out, lse,
+                    length, extent, scale, heads, heads // k.shape[1], *skewed.stride()[:3],
+                    BLOCK_M=bm, BLOCK_N=bn, D=dim, PRECISION=_precision(q.dtype), BRANCHLESS=v2, num_warps=warps,
+                    num_stages=stages,
+                )  # fmt: skip
             if keep is not None:
                 keep[_KEPT] = (out, lse, out._version)
         # The skewed copy stands for the logits, ``[B, H, L, ring]``: 48 KB a token at 24 heads. ``rebuild`` is the

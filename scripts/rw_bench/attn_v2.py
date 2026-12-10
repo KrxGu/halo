@@ -1,0 +1,125 @@
+#!/usr/bin/env python
+"""HALO_ATTN_V2 against the current attention kernels on Inkling-2-Mini's layers: per-kernel device ms and the max abs /
+rel differences of the outputs and gradients. ~2 min on a B300.
+``python scripts/rw_bench/attn_v2.py [--shape 3x16384] [--window 1024|0] [--budget 150] [--small]``
+``--small`` runs only the random-shape correctness checks (any CUDA card)."""
+
+import argparse
+import json
+import os
+import tempfile
+import time
+
+T0 = time.time()
+ap = argparse.ArgumentParser()
+ap.add_argument("--out", default="attn_v2.json")
+ap.add_argument("--shape", default="3x16384")
+ap.add_argument("--window", type=int, default=1024, help="0 = full attention layer")
+ap.add_argument("--budget", type=float, default=150.0)
+ap.add_argument("--iters", type=int, default=3)
+ap.add_argument("--small", action="store_true")
+args = ap.parse_args()
+os.environ.setdefault("TRITON_CACHE_DIR", tempfile.mkdtemp(prefix="attn_v2_triton_"))
+
+import torch  # noqa: E402
+from torch.profiler import ProfilerActivity, profile  # noqa: E402
+
+from halo.kernels import relative_attention as ra  # noqa: E402
+from halo.models.attention.inkling2_relative_flex import _row_reach  # noqa: E402
+
+H, KV, D, E, R = 24, 8, 128, 1024, 16
+DEV, DT = torch.device("cuda"), torch.bfloat16
+NAMES = ("_forward_kernel", "_forward_v2_kernel", "_dkv_kernel", "_dq_kernel", "_logits_fast_kernel", "_logits_kernel")
+
+
+def make(batch, length, window, seed=0, heads=H, kv=KV, padded=True):
+    g = torch.Generator(DEV).manual_seed(seed)
+    rnd = lambda *s: torch.randn(*s, device=DEV, dtype=DT, generator=g)  # noqa: E731
+    pos = torch.zeros(batch, length, dtype=torch.long)
+    valid = torch.ones(batch, length, dtype=torch.long)
+    cap = length - max(length // 25, 1) if padded else length
+    for b in range(batch):
+        at = 0
+        while at < cap:
+            n = min(int(torch.randint(max(min(300, cap // 3), 1), max(length // 2, 2), (1,))), cap - at)
+            pos[b, at : at + n] = torch.arange(n)
+            at += n
+        if padded:
+            pos[b, cap:] = torch.arange(length - cap)
+            valid[b, cap:] = 0
+    d = dict(q=rnd(batch, heads, length, D), k=rnd(batch, kv, length, D), v=rnd(batch, kv, length, D),
+             states=rnd(batch, length, heads, R), proj=rnd(R, E) * 0.1, sinks=rnd(batch, heads, length, 1),
+             gout=rnd(batch, length, heads, D))
+    d["reach"] = _row_reach(pos.to(DEV), valid.to(DEV), window or None, batch, length)
+    return d
+
+
+def run(d):
+    q, k, v, st = (d[n].detach().clone().requires_grad_() for n in ("q", "k", "v", "states"))
+    first, last, vld = d["reach"]
+    logits = ra.skewed_relative_logits(st, d["proj"])
+    out = ra.RelativeAttention.apply(q, k, v, logits, d["sinks"], first, last, vld, D**-0.5, None, E, None)
+    out.backward(d["gout"])
+    return out.detach(), q.grad, k.grad, v.grad, st.grad
+
+
+def delta(a, b):
+    worst_abs = max((x.float() - y.float()).abs().max().item() for x, y in zip(a, b))
+    worst_rel = max(((x.float() - y.float()).norm() / y.float().norm().clamp(min=1e-12)).item() for x, y in zip(a, b))
+    return worst_abs, worst_rel
+
+
+def measure(d):
+    for _ in range(2):
+        res = run(d)
+    torch.cuda.synchronize()
+    with profile(activities=[ProfilerActivity.CUDA]) as prof:
+        for _ in range(args.iters):
+            res = run(d)
+        torch.cuda.synchronize()
+    times = {}
+    for ev in prof.key_averages():
+        total = getattr(ev, "self_device_time_total", None)
+        total = ev.self_cuda_time_total if total is None else total
+        for name in NAMES:
+            if ev.key == name or ev.key.startswith(name + "_"):
+                times[name] = times.get(name, 0.0) + total / 1000.0 / args.iters
+    return times, res
+
+
+def both(d, timing):
+    out = {}
+    for label, flag in (("current", "0"), ("v2", "1")):
+        os.environ["HALO_ATTN_V2"] = flag
+        ra._logits_tables.clear()
+        out[label] = measure(d) if timing else (None, run(d))
+    return out
+
+
+report = {"device": torch.cuda.get_device_name(), "cases": {}}
+small = [(1, 256, 64, 24, 8), (2, 1000, 0, 24, 8), (1, 2048, 1024, 24, 8), (2, 777, 300, 8, 8), (3, 4096, 1024, 24, 8)]
+worst = (0.0, 0.0)
+for i, (b, n, w, hh, kk) in enumerate(small):
+    d = make(b, n, w, seed=i, heads=hh, kv=kk)
+    r = both(d, False)
+    names = ("out", "dq", "dk", "dv", "dstates")
+    for nm, x, y in zip(names, r["v2"][1], r["current"][1]):
+        assert torch.isfinite(x.float()).all(), (b, n, w, nm, "nonfinite")
+    ab, rl = delta(r["v2"][1], r["current"][1])
+    worst = (max(worst[0], ab), max(worst[1], rl))
+    print(f"small {b}x{n} window {w} heads {hh}/{kk}: max_abs {ab:.2e} max_rel {rl:.2e}", flush=True)
+report["small_worst"] = worst
+if not args.small:
+    batch, length = (int(x) for x in args.shape.split("x"))
+    d = make(batch, length, args.window)
+    r = both(d, True)
+    (t0, res0), (t1, res1) = r["current"], r["v2"]
+    ab, rl = delta(res1, res0)
+    print(f"real {args.shape} window {args.window}: out/grad max_abs {ab:.2e} max_rel {rl:.2e}")
+    for n in NAMES:
+        if n in t0 or n in t1:
+            print(f"  {n:22} current {t0.get(n, 0):7.3f} ms   v2 {t1.get(n, 0):7.3f} ms")
+    report["real"] = {"shape": args.shape, "window": args.window, "current": t0, "v2": t1, "max_abs": ab, "max_rel": rl}
+report["elapsed_s"] = round(time.time() - T0, 1)
+json.dump(report, open(args.out, "w"), indent=1)
+print("elapsed", report["elapsed_s"])

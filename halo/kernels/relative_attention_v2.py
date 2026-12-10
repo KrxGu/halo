@@ -1,0 +1,100 @@
+"""``HALO_ATTN_V2``: Inkling 2's relative attention rebuilt on Blackwell's features through Triton: TMA tensor
+descriptors for the queries, keys, values and the skewed relative logits (one aligned tile each, loaded by a producer
+warp), 128-row query tiles so every dot runs on tcgen05, and ``tl.range(warp_specialize=True)`` on the key loop on
+sm_100/sm_103. The same math as :mod:`halo.kernels.relative_attention` (bf16 operands, fp32 accumulation, base-2
+online softmax with the sink joining the normalizer); the sums run in the same key-tile order, so results match the old
+kernels up to the dots' internal accumulation order."""
+
+import torch
+import triton
+import triton.language as tl
+from triton.tools.tensor_descriptor import TensorDescriptor
+
+_LOG2E = tl.constexpr(1.4426950408889634)
+_LN2 = tl.constexpr(0.6931471805599453)
+
+
+@triton.jit(do_not_specialize=["length", "extent"])
+def _forward_v2_kernel(
+    q_desc, k_desc, v_desc, b_desc, first_ptr, valid_ptr, sinks_ptr, out_ptr, lse_ptr,
+    length, extent, scale, heads, group, ring_mask,
+    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr, STAGES: tl.constexpr, WS: tl.constexpr,
+):  # fmt: skip
+    pid_m, bh = tl.num_programs(0) - 1 - tl.program_id(0), tl.program_id(1)  # the longest rows launch first
+    batch, head = bh // heads, bh % heads
+    kv_row = (batch * (heads // group) + head // group) * length
+    q_row = bh * length
+    q0 = pid_m * BLOCK_M
+    rows = q0 + tl.arange(0, BLOCK_M)
+    dims = tl.arange(0, D)
+    row_ok = rows < length
+    q = q_desc.load([q_row + q0, 0])
+    first_q = tl.load(first_ptr + batch * length + rows, mask=row_ok, other=length)
+    valid_ptr = valid_ptr + batch * length
+    m_i = tl.full([BLOCK_M], float("-inf"), tl.float32)
+    l_i = tl.zeros([BLOCK_M], tl.float32)
+    acc = tl.zeros([BLOCK_M, D], tl.float32)
+    start = tl.load(first_ptr + batch * length + q0) // BLOCK_N * BLOCK_N
+    stop = tl.minimum(q0 + BLOCK_M, length)
+    qk_scale = scale * _LOG2E
+    for kv0 in tl.range(start, stop, BLOCK_N, warp_specialize=WS, num_stages=STAGES):
+        k = k_desc.load([kv_row + kv0, 0])
+        v = v_desc.load([kv_row + kv0, 0])
+        bias = b_desc.load([q_row + q0, kv0 & ring_mask])
+        kv_idx = kv0 + tl.arange(0, BLOCK_N)
+        scores = tl.dot(q, tl.trans(k)) * qk_scale
+        distance = rows[:, None] - kv_idx[None, :]
+        ok = tl.load(valid_ptr + kv_idx, mask=kv_idx < length, other=0) > 0
+        allowed = (distance >= 0) & (kv_idx[None, :] >= first_q[:, None]) & ok[None, :]
+        scores += tl.where(distance < extent, bias.to(tl.float32) * _LOG2E, 0.0)
+        scores = tl.where(allowed, scores, float("-inf"))
+        m_new = tl.maximum(m_i, tl.max(scores, 1))
+        m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
+        p = tl.exp2(scores - m_safe[:, None])
+        alpha = tl.exp2(m_i - m_safe)
+        l_i = l_i * alpha + tl.sum(p, 1)
+        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+        m_i = m_new
+    # the sink joins the normalizer: a key of logit ``sink`` that carries no value
+    sink = tl.load(sinks_ptr + q_row + rows, mask=row_ok, other=0.0).to(tl.float32) * _LOG2E
+    top = tl.maximum(m_i, sink)
+    alpha = tl.exp2(m_i - top)
+    total = l_i * alpha + tl.exp2(sink - top)
+    out = acc * (alpha / total)[:, None]
+    out_at = ((batch * length + rows[:, None]).to(tl.int64) * heads + head) * D + dims[None, :]
+    tl.store(out_ptr + out_at, out.to(out_ptr.dtype.element_ty), mask=row_ok[:, None])
+    tl.store(lse_ptr + q_row + rows, (top + tl.log2(total)) * _LN2, mask=row_ok)
+
+
+def supported(q: torch.Tensor, skewed: torch.Tensor, block_n: int = 128) -> bool:
+    """Whether the v2 forward takes these: bf16/fp16 on CUDA, ``D`` a multiple of 16, a skewed ring of at least the key tile."""
+    return (
+        q.is_cuda
+        and q.dtype in (torch.bfloat16, torch.float16)
+        and skewed.dtype == q.dtype
+        and skewed.is_contiguous()
+        and skewed.shape[-1] >= block_n
+        and q.shape[-1] % 16 == 0
+    )
+
+
+def warp_specialized(device: torch.device) -> bool:
+    return torch.cuda.get_device_capability(device)[0] == 10
+
+
+def forward_v2(q, k, v, skewed, first, valid, sinks, out, lse, extent, scale, block_m=128, block_n=128, warps=4,
+               stages=3, ws=None):  # fmt: skip
+    """Run the v2 forward into ``out`` ``[B, L, H, D]`` and ``lse`` ``[B, H, L]``. ``sinks`` ``[B, H, L]``."""
+    batch, heads, length, dim = q.shape
+    kv_heads = k.shape[1]
+    ring = skewed.shape[-1]
+    ws = warp_specialized(q.device) if ws is None else ws
+    q_desc = TensorDescriptor.from_tensor(q.view(batch * heads * length, dim), [block_m, dim])
+    k_desc = TensorDescriptor.from_tensor(k.view(batch * kv_heads * length, dim), [block_n, dim])
+    v_desc = TensorDescriptor.from_tensor(v.view(batch * kv_heads * length, dim), [block_n, dim])
+    b_desc = TensorDescriptor.from_tensor(skewed.view(batch * heads * length, ring), [block_m, block_n])
+    _forward_v2_kernel[(triton.cdiv(length, block_m), batch * heads)](
+        q_desc, k_desc, v_desc, b_desc, first, valid, sinks, out, lse,
+        length, extent, scale, heads, heads // kv_heads, ring - 1,
+        BLOCK_M=block_m, BLOCK_N=block_n, D=dim, STAGES=stages, WS=ws, num_warps=warps, num_stages=stages,
+    )  # fmt: skip
