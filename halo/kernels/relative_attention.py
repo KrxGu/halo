@@ -760,7 +760,7 @@ class RelativeAttention(torch.autograd.Function):
             bm, bn, warps, stages = _tiles(q.device)["fwd_v2" if v2 else "fwd"]
             out = q.new_empty(batch, length, heads, dim)
             lse = torch.empty(batch, heads, length, device=q.device, dtype=torch.float32)
-            if env_flag("HALO_ATTN_V2") and relative_attention_v2.supported(q, skewed):
+            if env_flag("HALO_ATTN_V2", True) and relative_attention_v2.supported(q, skewed):
                 relative_attention_v2.forward_v2(q, k, v, skewed, first, valid, sinks, out, lse, extent, scale)
             else:
                 _forward_kernel[(triton.cdiv(length, bm), batch * heads)](
@@ -821,7 +821,7 @@ class RelativeAttention(torch.autograd.Function):
         v2_backward = (
             from_ds
             and all(ctx.needs_input_grad[:4])
-            and env_flag("HALO_ATTN_V2")
+            and env_flag("HALO_ATTN_V2", True)
             and env_flag("HALO_ATTN_V2_BWD", True)  # off: the v2 forward with the default backward (bisecting)
             and relative_attention_v2.supported_backward(q, k, skewed, ctx.window, ctx.extent)
         )

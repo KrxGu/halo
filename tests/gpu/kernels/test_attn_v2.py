@@ -1,5 +1,5 @@
 #!/usr/bin/env python
-"""``HALO_ATTN_V2`` (the Triton TMA / warp-specialized attention) against the default kernels: the output and every gradient
+"""``HALO_ATTN_V2`` (default on; the Triton TMA / warp-specialized attention) against the default kernels: the output and every gradient
 (q, k, v, the logits' states) agree to bf16 accumulation-order noise, on window layers (v2 forward and backward), a full
 layer (v2 forward, default backward) and ragged lengths (default fallback). Not bit-equal, so the bound is a relative L2 gap."""
 

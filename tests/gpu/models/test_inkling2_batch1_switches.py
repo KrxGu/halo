@@ -17,7 +17,7 @@ from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 SWITCHES = (
     "HALO_FUSED_LAYER_TAIL", "HALO_FUSED_MOE_GLUE", "HALO_FUSED_CE_HEAD", "HALO_FUSED_LAYER_FRONT", "HALO_FUSED_LAYER_TAIL_NORM",
-    "HALO_FAST_ATTN_LOGITS", "HALO_ATTN_DQ_STAGES")
+    "HALO_FAST_ATTN_LOGITS", "HALO_ATTN_DQ_STAGES", "HALO_ATTN_V2")
 SMALL = {"num_hidden_layers": 6, "loop_layer_index_start": 2, "loop_layer_index_end": 4}
 
 
