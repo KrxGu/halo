@@ -5,6 +5,8 @@ sm_100/sm_103. The same math as :mod:`halo.kernels.relative_attention` (bf16 ope
 online softmax with the sink joining the normalizer); the sums run in the same key-tile order, so results match the old
 kernels up to the dots' internal accumulation order."""
 
+import os
+
 import torch
 import triton
 import triton.language as tl
@@ -86,8 +88,12 @@ def warp_specialized(device: torch.device) -> bool:
 
 def _config(device: torch.device) -> dict:
     """Tiles per card: a block with over 200 KB of shared memory (B300) takes 128 x 128 tiles, three stages deep."""
+    forced = os.environ.get("HALO_ATTN_V2_TILE")  # "block_m,block_n,stages" (benchmarks)
+    if forced:
+        bm, bn, st = (int(x) for x in forced.split(","))
+        return dict(block_m=bm, block_n=bn, warps=4, stages=st)
     if torch.cuda.get_device_properties(device).shared_memory_per_block_optin > 200 * 1024:
-        return dict(block_m=128, block_n=128, warps=4, stages=3)
+        return dict(block_m=128, block_n=64, warps=4, stages=3)  # 182 KB; 128 x 128 fits only at two stages
     return dict(block_m=64, block_n=64, warps=4, stages=2)
 
 

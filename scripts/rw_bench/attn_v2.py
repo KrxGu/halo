@@ -105,13 +105,16 @@ if args.fwd_only:
     args.small = True
     batch, length = (int(x) for x in args.shape.split("x"))
     d = make(batch, length, args.window)
-    r = both(d, True)
-    (t0, res0), (t1, res1) = r["current"], r["v2"]
-    lg = t0.get("_logits_fast_kernel", 0) + t0.get("_logits_kernel", 0)
-    ab, rl = delta(res1, res0)
-    print(f"forward {args.shape} window {args.window}: out max_abs {ab:.2e} max_rel {rl:.2e}")
-    print(f"  current: forward {t0.get('_forward_kernel', 0):.3f} ms + logits {lg:.3f} ms")
-    print(f"  v2     : forward {t1.get('_forward_v2_kernel', 0):.3f} ms + logits {t1.get('_logits_fast_kernel', 0) + t1.get('_logits_kernel', 0):.3f} ms")
+    for tile in (None, "128,128,2", "128,64,4"):
+        if tile:
+            os.environ["HALO_ATTN_V2_TILE"] = tile
+        r = both(d, True)
+        (t0, res0), (t1, res1) = r["current"], r["v2"]
+        lg = t0.get("_logits_fast_kernel", 0) + t0.get("_logits_kernel", 0)
+        ab, rl = delta(res1, res0)
+        print(f"forward {args.shape} window {args.window} v2 tile {tile or 'default (128,64,3)'}: out max_abs {ab:.2e} max_rel {rl:.2e}")
+        print(f"  current: forward {t0.get('_forward_kernel', 0):.3f} ms + logits {lg:.3f} ms")
+        print(f"  v2     : forward {t1.get('_forward_v2_kernel', 0):.3f} ms + logits {t1.get('_logits_fast_kernel', 0) + t1.get('_logits_kernel', 0):.3f} ms", flush=True)
     raise SystemExit
 
 report = {"device": torch.cuda.get_device_name(), "cases": {}}
