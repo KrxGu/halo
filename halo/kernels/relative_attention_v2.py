@@ -93,7 +93,7 @@ def _config(device: torch.device) -> dict:
         bm, bn, st = (int(x) for x in forced.split(","))
         return dict(block_m=bm, block_n=bn, warps=4, stages=st)
     if torch.cuda.get_device_properties(device).shared_memory_per_block_optin > 200 * 1024:
-        return dict(block_m=128, block_n=64, warps=4, stages=3)  # 182 KB; 128 x 128 fits only at two stages
+        return dict(block_m=128, block_n=64, warps=4, stages=2)  # B300: 2.46 ms vs 2.63 (3 stages); 128 x 128 is slower
     return dict(block_m=64, block_n=64, warps=4, stages=2)
 
 
@@ -231,7 +231,7 @@ def _backward_config(device: torch.device) -> dict:
     """Tiles per card. The B300's tensor memory is 512 columns: dk and dv hold 128 each, the scores and dp one column per
     query row of the tile, so (64, 128) needs 576 and does not launch; (64, 64) needs exactly 512."""
     cfg = (
-        dict(dkv=(64, 64, 4, 2), dq=(128, 128, 4, 3))
+        dict(dkv=(64, 64, 4, 3), dq=(128, 128, 4, 3))
         if torch.cuda.get_device_properties(device).shared_memory_per_block_optin > 200 * 1024
         else dict(dkv=(32, 64, 4, 2), dq=(64, 64, 4, 2))
     )
