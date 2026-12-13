@@ -31,10 +31,10 @@ track: "opt-inkling"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: "Fused native parquet decode and tokenization for raw-text bakes: a prebuilt Rust extension and gigatoken, ids checked exact, HF fallback everywhere"
+title: "Inkling-2-Mini LoRA SFT step 4.5x faster on one B300: Triton relative attention, fused layer and MoE glue kernels, skipped recompute; plus 13.8x tokenization"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "A raw-text bake of a local parquet file no longer goes through one Python tokenizer call per document. halo/data/pipeline/fused_text.py decodes the text column on Rust threads (native/fused_tokenize, committed prebuilt as halo/_native/fused_tokenize.so) while the gigatoken encoder is built and probed, encodes the whole column from one buffer, and assembles the truncated ids with their EOS in Rust, as Arrow columns; it declines, and the ordinary load and map run, for every file shape or tokenizer it cannot prove id-exact. That ordinary path is itself batched: whole batches go through gigatoken (probe against the HF ids, HF fallback on any mismatch) or the fast tokenizer's encode_batch_fast, empty documents are dropped in the same map (build_text_batch_processor in halo/data/pipeline/text_rows.py), and map workers forked from the parent take the map callable by sha256 digest instead of unpickling it (_PickledOnceCallable in halo/data/pipeline/coordinated_map.py). Packing runs on threads in memory when the documents fit, by a native best-fit-decreasing pack (native/fused_tokenize/src/pack.rs) that yields TRL's bins, TRL's own packer taking what it cannot. A local data file is also decoded in a forked child while the tokenizer loads (prefetching_data_file in halo/data/sources/loading.py)."
+description: "Every Inkling-2-Mini layer piece that ran as several eager PyTorch ops runs as one or a few Triton kernels, the attention runs on the tensor cores, and the step stops recomputing what fits in memory. Attention: the relative-position attention that ran as torch flex_attention runs on Triton kernels (halo/kernels/relative_attention.py, and on Blackwell relative_attention_v2.py with TMA descriptors, 128-row tiles and warp specialization for the forward, key/value gradient and query gradient). Layers: the message gate, input norm and cast (inkling2_layer_front.py), the post-MLP convolution, residual sum and norm (inkling2_layer_tail.py, inkling2_residual_sum.py), the attention-residual read (inkling2_residual_read.py), the softcapped SwiGLU, short convolution, L2 clip and unweighted RMS norm each run as one kernel per direction. MoE: the router logits and input gradient run on the tensor cores (router_tc.py), the expert sort and token permute are one kernel (moe_glue_fused.py), and the expert GEMMs run on QuACK's grouped GEMM on B200/B300 (grouped_mm_quack.py). LoRA's backward adds the adapter term in the base GEMM's epilogue (peft_adapters.py). Head: the softcap and cross-entropy statistics and gradient are fused (head_softcap.py, fused_ce_head.py), over a vocabulary padded to a multiple of 64 (padded_head.py). Step: on one GPU, a layer whose saved activations fit in the measured free memory is not recomputed in the backward (halo/models/skip_recompute.py), kept attention outputs replace the recompute's attention forward, and layers can run as CUDA graphs (layer_cuda_graphs.py); a step that runs out of memory is redone fully checkpointed. All of it is on by default (switches in agent-docs/reference/configuration-reference.md turn each piece off) and falls back to the old path on CPU, other dtypes and unsupported shapes. The same branch also carries a CPU change: raw-text parquet bakes decode and tokenize in a prebuilt Rust extension with gigatoken (halo/data/pipeline/fused_text.py, native/fused_tokenize), measured 13.8x on the tokenization row; see notes."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +54,11 @@ base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: "python scripts/benchmarks/reference/compare.py measure inkling2-small-tokenization-cpu16 --root /tmp/halo-ref"       # ONE command that reproduces your result
-  config: "scripts/benchmarks/reference/configs/preparation-fineweb-edu.yaml"        # path of the configuration it uses, if any
+  command: "python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 4096x1"       # ONE command that reproduces your result
+  config: "scripts/benchmarks/reference/configs/inkling2-mini-sft-lora-1gpu.yaml"        # path of the configuration it uses, if any
   gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: 2        # how long the command takes on that hardware
+  hardware: "B300"      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
+  minutes: 10        # how long the command takes on that hardware
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,25 +68,79 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: text-tokens per second over the whole pinned text sample, on 16 pinned CPUs
-  unit: text-tokens/s
-  repeats: 5
-  seed: null
-  baseline: 4071262.0
-  value: 56308882.5
-  conditions: 'reference row inkling2-small-tokenization-cpu16 (scripts/benchmarks/reference/rows.yaml), CPU only, 16 map
-    workers on CPUs 0-15, a cold run of the whole sample per launch, one discarded warm-up launch per side, 5 interleaved
-    repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 13.8308 (+1283.08%): the geometric mean of the speedups
-    of the 1 points both sides fit, a point within noise counted as 1.0 (none). Not measured: none. Checks passed on every
-    repeat: inputs, batch_digests, cold_launches, whole_launch. Seconds from launch to exit, the median base/head and the
-    head''s warm-up launch: whole sample 44.2/18.7, 18.4. Seconds the head''s median saves in the clock and from launch to
-    exit: whole sample 25.2/25.5. The head''s warm-up launch in the clock over its measured median: whole sample 0.99. CPU
-    seconds in the clock per pinned CPU and second, the median base/head: whole sample 0.73/0.22 by process tree, 0.73/0.22
-    by cgroup.'
+  metric: tokens per second per GPU, geometric mean over the reference row's points
+  unit: tokens/s/GPU
+  repeats: 3
+  seed: 42
+  baseline: 3523.6
+  value: 15848.8
+  conditions: 'reference row inkling2-mini-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
+    warm-up launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 4.4979 (+349.79%):
+    the geometric mean of the speedups of the 11 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
+    none. Checks passed on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated
+    GiB, base/head: seq 1k, batch 1 53.6/59.9; seq 1k, largest batch that fits (32) 189.0/257.7; seq 2k, batch 1 58.0/70.6;
+    seq 2k, largest batch that fits (16) 189.0/257.7; seq 4k, batch 1 66.7/90.9; seq 4k, largest batch that fits (12) 258.9/255.6;
+    seq 8k, batch 1 84.2/131.1; seq 8k, largest batch that fits (6) 258.9/255.6; seq 16k, batch 1 119.1/211.9; seq 16k, largest
+    batch that fits (3) 258.9/255.6; seq 32k, batch 1 189.0/257.7; seq 32k, largest batch that fits (1) 189.0/257.7. Median
+    seconds from launch to the end of step 1, base/head: seq 1k, batch 1 34.0/31.6; seq 1k, largest batch that fits (32) 45.4/34.3;
+    seq 2k, batch 1 34.2/30.5; seq 2k, largest batch that fits (16) 43.8/34.0; seq 4k, batch 1 35.9/30.4; seq 4k, largest
+    batch that fits (12) 48.7/33.4; seq 8k, batch 1 37.0/31.1; seq 8k, largest batch that fits (6) 49.1/34.8; seq 16k, batch
+    1 39.6/32.5; seq 16k, largest batch that fits (3) 49.7/34.3; seq 32k, batch 1 43.9/34.0; seq 32k, largest batch that fits
+    (1) 43.9/34.0. Median seconds from launch to the start of the measured window, base/head: seq 1k, batch 1 35.9/35.8; seq
+    1k, largest batch that fits (32) 84.1/41.7; seq 2k, batch 1 36.5/35.8; seq 2k, largest batch that fits (16) 78.2/41.7;
+    seq 4k, batch 1 40.1/37.0; seq 4k, largest batch that fits (12) 100.5/45.1; seq 8k, batch 1 45.4/41.0; seq 8k, largest
+    batch that fits (6) 100.7/47.2; seq 16k, batch 1 57.3/50.3; seq 16k, largest batch that fits (3) 104.3/47.5; seq 32k,
+    batch 1 84.5/43.9; seq 32k, largest batch that fits (1) 84.5/43.9. Step-1 gradient norm, the base''s median and range
+    and the head''s median, printed and not judged: seq 1k, batch 1 0.8 (0.8 to 0.8)/0.5; seq 1k, largest batch that fits
+    (32) 0.2 (0.2 to 0.2)/0.2; seq 2k, batch 1 0.4 (0.4 to 0.4)/0.4; seq 2k, largest batch that fits (16) 0.2 (0.2 to 0.2)/0.2;
+    seq 4k, batch 1 0.3 (0.3 to 0.3)/0.3; seq 4k, largest batch that fits (12) 0.2 (0.2 to 0.2)/0.2; seq 8k, batch 1 0.2 (0.2
+    to 0.2)/0.2; seq 8k, largest batch that fits (6) 0.2 (0.2 to 0.2)/0.2; seq 16k, batch 1 0.2 (0.2 to 0.2)/0.2; seq 16k,
+    largest batch that fits (3) 0.2 (0.2 to 0.2)/0.2; seq 32k, batch 1 0.2 (0.2 to 0.2)/0.2; seq 32k, largest batch that fits
+    (1) 0.2 (0.2 to 0.2)/0.2. The update record, printed and not judged: the fewest parameters an optimizer step ran over
+    while they held a gradient, base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq
+    1k, batch 1 240/240, as the first base repeat; seq 1k, largest batch that fits (32) 240/240, as the first base repeat;
+    seq 2k, batch 1 240/240, as the first base repeat; seq 2k, largest batch that fits (16) 240/240, as the first base repeat;
+    seq 4k, batch 1 240/240, as the first base repeat; seq 4k, largest batch that fits (12) 240/240, as the first base repeat;
+    seq 8k, batch 1 240/240, as the first base repeat; seq 8k, largest batch that fits (6) 240/240, as the first base repeat;
+    seq 16k, batch 1 240/240, as the first base repeat; seq 16k, largest batch that fits (3) 240/240, as the first base repeat;
+    seq 32k, batch 1 240/240, as the first base repeat; seq 32k, largest batch that fits (1) 240/240, as the first base repeat.'
   points:
-  - label: whole sample
-    baseline: 4071262.0
-    value: 56308882.5
+  - label: seq 1k, batch 1
+    baseline: 2232.7
+    value: 9180.9
+  - label: seq 1k, largest batch that fits (32)
+    baseline: 3375.7
+    value: 19975.7
+  - label: seq 2k, batch 1
+    baseline: 3481.4
+    value: 12752.0
+  - label: seq 2k, largest batch that fits (16)
+    baseline: 3821.6
+    value: 19446.8
+  - label: seq 4k, batch 1
+    baseline: 3901.7
+    value: 16118.2
+  - label: seq 4k, largest batch that fits (12)
+    baseline: 3892.9
+    value: 17763.0
+  - label: seq 8k, batch 1
+    baseline: 3935.7
+    value: 17640.5
+  - label: seq 8k, largest batch that fits (6)
+    baseline: 3917.8
+    value: 17043.9
+  - label: seq 16k, batch 1
+    baseline: 3707.4
+    value: 17626.5
+  - label: seq 16k, largest batch that fits (3)
+    baseline: 3694.0
+    value: 15810.6
+  - label: seq 32k, batch 1
+    baseline: 3232.6
+    value: 14525.6
+  - label: seq 32k, largest batch that fits (1)
+    baseline: 3232.6
+    value: 14525.6
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -96,12 +150,12 @@ optimization:
   # A reference row gives it (README, "Measuring an optimization").
   # You are compared with submissions of the same category. Mistral Small 4 and Nemotron have no online RL in Halo
   # yet: for them async-rl means offline RL (offline GRPO) and weight-sync means weight loading only.
-  category: "tokenization"
+  category: "sft-step-time"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: "HuggingFaceFW/fineweb-edu"
-  subset: "sample-10BT"
-  dataset_reason: ""
+  dataset: "HuggingFaceH4/ultrachat_200k"
+  subset: "train_sft"
+  dataset_reason: "The SFT step-time row trains on the data of the recipe it derives from (UltraChat 200k, train_sft), which FineWeb raw text cannot replace. The tokenization result in notes is on FineWeb-Edu sample-10BT."
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -156,17 +210,17 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: ["gigatoken 0.9.0 (MIT), https://github.com/marcelroed/gigatoken: the exact-id text encoder, from the Halo image; the probe with HF fallback, the fused decode, the batch map and the measurements are ours", "Rust crates compiled into halo/_native/fused_tokenize.so, from crates.io at the versions in native/fused_tokenize/Cargo.lock: pyo3 0.29 and rayon 1.12 (MIT OR Apache-2.0), numpy 0.29 (rust-numpy, BSD-2-Clause), snap 1.1 (BSD-3-Clause), zstd 0.13 (MIT, with the zstd C library built in, BSD-3-Clause), memmap2 0.9 (MIT OR Apache-2.0), memchr 2.8 (Unlicense OR MIT), and their dependencies, among them gigatoken's own (icu: Unicode-3.0; target-lexicon: Apache-2.0 with the LLVM exception); the lock file lists every crate"]       # anyone else's published work you reused. You only get credit for what you add on top.
+builds_on: ["QuACK (quack-kernels 0.6.4, Apache-2.0, Dao-AILab, https://github.com/Dao-AILab/quack), from the Halo 1.3.0 image: its grouped GEMM runs the MoE expert GEMMs (forward and input gradient) on B200/B300; the dispatch, its limits and the measurements are ours", "NVIDIA CUTLASS DSL (nvidia-cutlass-dsl 4.6.2, NVIDIA license), from the Halo 1.3.0 image, as QuACK's backend", "Triton (MIT), from the Halo 1.3.0 image: tensor descriptors (TMA) and warp-specialized loops in the attention kernels; every kernel is ours", "FlashAttention (Tri Dao et al., BSD-3-Clause): the attention kernels follow its tiled online-softmax algorithm; no code is copied", "gigatoken 0.9.0 (MIT), https://github.com/marcelroed/gigatoken: the exact-id text encoder, from the Halo image; the probe with HF fallback, the fused decode, the batch map and the measurements are ours", "Rust crates compiled into halo/_native/fused_tokenize.so, from crates.io at the versions in native/fused_tokenize/Cargo.lock: pyo3 0.29, rayon 1.12, serde_json 1 and unicode-normalization-alignments 0.1.12 (MIT OR Apache-2.0), numpy 0.29 (rust-numpy, BSD-2-Clause), snap 1.1 (BSD-3-Clause), zstd 0.13 (MIT, with the zstd C library built in, BSD-3-Clause), memmap2 0.9 (MIT OR Apache-2.0), memchr 2.8 (Unlicense OR MIT), and their dependencies, among them gigatoken's own (icu: Unicode-3.0; target-lexicon: Apache-2.0 with the LLVM exception); the lock file lists every crate"]       # anyone else's published work you reused. You only get credit for what you add on top.
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: ["competition/artifacts/text-tokenize-batch/result-tokenization.json"]       # paths with logs, traces or profiles
-agents: [{name: "Claude Code", model: "claude-sonnet-5-5"}]          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: "The same change was measured in the same way on the data-processing row inkling2-small-data-processing-cpu16: 3,441.9 to 36,710.7 rows/s, 10.666x, all checks ok. One submission holds one category. The other 7 models' tokenization and data-processing rows were run once per side at the same commit: every digest equals the base's, and the speedups are 8.1x to 21.8x on tokenization and 7.5x to 16.8x on data processing. Measured on a Google Cloud n4-standard-32 (Intel Xeon Platinum 8581C) in the Halo 1.3.0 image, so no GPU type applies. run.minutes is the measure command from an empty cache, downloads included (101 s). The encoder behind tokenizer_backend hf is replaced by gigatoken only after a probe finds its ids equal to the HF ones, and the digests match the base on every row. Test note: tests/cpu/data/test_coordinated_op_not_main_first.py::test_unwrapped_coordinated_map_completes_on_every_rank fails the same way on the base. TODO (humans): trajectories, writeup, final_review."           # free form: anything else the judges should know
-limitations: "Text mode only: chat rows are untouched. The fused path needs one process (WORLD_SIZE 1), no test split, a local parquet file whose string column is snappy, zstd or uncompressed (data page v1; any number of row groups), a fast tokenizer gigatoken encodes exactly and the prebuilt library, which is x86_64 Linux built against the Halo 1.3.0 image's Python; otherwise it logs why and the batched map runs, and without gigatoken or after a probe mismatch that map runs on HF. If halo/_native/fused_tokenize.so cannot load, a warning is logged and the Python path runs, several times slower. The fork-inherited map callable needs the fork start method (other start methods send the bytes as before). Measured only on the CPU preparation rows, not on a GPU node."     # free form: where it does not help, what it costs, what you did not test
+artifacts: ["competition/artifacts/sft-step-time/result.json", "competition/artifacts/text-tokenize-batch/result-tokenization.json"]       # paths with logs, traces or profiles
+agents: [{name: "Claude Code", model: "claude-opus-5-5"}, {name: "Claude Code", model: "claude-sonnet-5-5"}]          # coding agents used: - {name: "Claude Code", model: "..."}
+notes: "NOT BIT-EQUAL TO THE BASE. The base ran Inkling-2-Mini's attention on torch flex_attention and every layer piece on eager ops; this submission runs them on new Triton kernels, which change the order of floating-point sums. Same precision throughout (bf16 weights and activations, fp32 accumulation and statistics as in the base); no quantization, no lower precision. Not bit-identical to the base (tolerance-tested): the attention forward and backward (v1 and v2 kernels; the v2 tests bound the relative gap to the v1 kernels at 5e-4, the v1 tests to an fp32 reference at 2e-4), the key/value-gradient split, the skewed-logits kernel, the router on the tensor cores (HALO_ROUTER_TC=2: logits in another fp32 sum order, so a near-tie in the top-k can pick another expert; under 2% of input-gradient entries differ in the test), the fused LoRA backward (one rounding instead of two), the softcapped SwiGLU, attention-residual read, message gate, short convolution, L2 clip and norm kernels, the padded head GEMM, the graded chunked head loss, and the skipped recompute (some gradients summed in another order). Claimed bit-equal to the same code with their switch off (torch.equal tests, on the GPU where noted in the tests): the QuACK grouped GEMM, the MoE glue, the layer front, tail and tail norm, lean residual sums and copies, fast upcast, fewer kernels, block chunks, the fast attention logits, dq stages, kept attention outputs, the fused CE head, the packed SwiGLU gradient and the gate gradient slots. Behaviour that depends on the card: which layers skip their recompute is planned from the first steps' measured peak memory, leaving headroom, and whether layers run as CUDA graphs is chosen by a timed trial; attention tiles, the key/value split and the logits kernel are chosen by shared memory, SM count and L2 size; QuACK and the warp-specialized attention run only on sm_100/sm_103. The kit's checks (finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean) passed on every repeat at all 12 points. Peak memory rises at batch 1 (for example 16k x1: 119.1 to 211.9 GiB) because activations are kept instead of recomputed; the largest-batch points run the batch the kit found for the base. The result was measured on commit b183d313; the commits after it on this branch change only docs, code comments, the GPU test registry and the manifest, and remove private benchmark scripts. SECOND OPTIMIZATION, other category (tokenization and data processing, CPU): raw-text parquet bakes are fused (halo/data/pipeline/fused_text.py, native/fused_tokenize prebuilt as halo/_native/fused_tokenize.so, gigatoken behind an id probe with HF fallback, batched map, in-memory native pack). Measured on a Google Cloud n4-standard-32 in the Halo 1.3.0 image, 5 interleaved repeats per side against the same base: tokenization row inkling2-small-tokenization-cpu16 4,071,262.0 to 56,308,882.5 text-tokens/s (13.831x), data-processing row inkling2-small-data-processing-cpu16 3,441.9 to 36,710.7 rows/s (10.666x), all checks ok, digests equal to the base's (it is id-exact); its result.json is competition/artifacts/text-tokenize-batch/result-tokenization.json. That CPU measurement was taken at an earlier commit of this branch: the tokenization code has not changed since, and the GPU commits do not touch the data path. The other 7 models' tokenization and data-processing rows, one run per side: 8.1x to 21.8x and 7.5x to 16.8x. run.minutes is an estimate: one launch takes about 1 minute on a warm cache; the model download from an empty HF cache was not timed. Test note: tests/cpu/data/test_coordinated_op_not_main_first.py::test_unwrapped_coordinated_map_completes_on_every_rank fails the same way on the base."           # free form: anything else the judges should know
+limitations: "Measured only on the inkling2-mini-sft-lora-1gpu row on a B300 (one GPU, LoRA, bf16). The skipped recompute, kept attention and layer CUDA graphs act only on one process (world size 1); multi-GPU runs keep the base's recompute. The v2 attention and QuACK GEMMs need sm_100/sm_103 (B200/B300), bf16 and head dim 128, and the v2 backward a length that is a multiple of 128; elsewhere the v1 Triton kernels and torch's grouped GEMM run. Memory at batch 1 rises up to about 1.8x because activations are kept, which a run sharing the GPU with other work would feel. Not tested on H100/H200 or RTX PRO 6000 for step time, nor on other Inkling-2 sizes. Tokenization: text mode only (chat rows are untouched); the fused path needs one process, no test split, a local parquet file whose string column is snappy, zstd or uncompressed, a tokenizer gigatoken encodes exactly and the prebuilt x86_64 Linux library; otherwise the batched map runs, on HF when gigatoken is absent or a probe differs."     # free form: where it does not help, what it costs, what you did not test
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {model: "thinkingmachines/Inkling-2-Mini", reference_row: "inkling2-small-tokenization-cpu16"}         # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra: {model: "thinkingmachines/Inkling-2-Mini", reference_row: "inkling2-mini-sft-lora-1gpu"}         # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}

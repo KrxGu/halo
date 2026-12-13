@@ -7,42 +7,78 @@ update this file in the same commit as the manifest, and state no number here th
 
 - Track: opt-inkling
 - Model: thinkingmachines/Inkling-2-Mini
-- Category (optimization tracks): tokenization
-- Reference row (optimization tracks): inkling2-small-tokenization-cpu16 (Inkling-2-Mini shares Small's tokenizer)
+- Category (optimization tracks): sft-step-time
+- Reference row (optimization tracks): inkling2-mini-sft-lora-1gpu
 - Best-use tracks: none
-- Team lead: TODO (humans)
-- Branch of the public fork that holds the final code: TODO (humans; private branch is submit/text-tokenize-batch)
+- Team lead: @KrxGu
+- Branch of the public fork that holds the final code: TODO (humans)
 
 ## What changed and why
 
-A raw-text bake of a local parquet file is fused. `halo/data/pipeline/fused_text.py` decodes the text column on Rust threads (`native/fused_tokenize`, committed prebuilt as `halo/_native/fused_tokenize.so`) while the gigatoken encoder is built and probed, encodes the whole column from one buffer, and assembles the truncated ids with their EOS in Rust (int32 ids when every id fits, else int64; int64 attention mask). It declines, and the ordinary path runs, for any file shape or tokenizer it cannot prove id-exact.
+Inkling-2-Mini's LoRA SFT step ran most of each layer as eager PyTorch ops and its attention on torch flex_attention. This branch runs them on Triton kernels and stops recomputing what fits in memory.
 
-The ordinary path is batched too: whole batches go through gigatoken (`resolve_text_ids_encoder`, `halo/model_loading/tokenizer_backend.py`; a probe compares ids with the HF tokenizer and falls back to HF on any mismatch) or the fast tokenizer's `encode_batch_fast`, and empty documents are dropped in the same map (`build_text_batch_processor`, `halo/data/pipeline/text_rows.py`). Under the fork start method, `_PickledOnceCallable` (`halo/data/pipeline/coordinated_map.py`) hands workers the parent's callable by sha256 digest. Packing runs on threads in memory when the documents fit, by a native best-fit-decreasing pack (`native/fused_tokenize/src/pack.rs`) that gives TRL's bins, TRL's own packer taking what it cannot. A local data file is decoded in a forked child while the tokenizer loads (`prefetching_data_file`, `halo/data/sources/loading.py`). Tests: `tests/cpu/data/` (`test_fused_text.py`, `test_text_batch_tokenization.py`, `test_fork_inherited_map_callable.py`, `test_prefetch_data_file.py`, `test_pack_dataset_coordinated.py`).
+- **Attention** runs on Triton (`halo/kernels/relative_attention.py`). On Blackwell, `relative_attention_v2.py` adds TMA descriptors, 128-row tiles and warp specialization for the forward, key/value gradient and query gradient.
+- **Layers:** the message gate, norms, casts, convolutions, residual sums, attention-residual read, softcapped SwiGLU and L2 clip each run as one kernel per direction (`halo/kernels/inkling2_*.py`, `softcapped_swiglu.py`, `short_conv.py`, `l2_clip.py`, `unweighted_rms_norm.py`).
+- **MoE:** the router runs on the tensor cores (`router_tc.py`). The expert sort and permute are one kernel (`moe_glue_fused.py`). The expert GEMMs run on QuACK's grouped GEMM on B200/B300 (`grouped_mm_quack.py`).
+- **LoRA's backward** adds the adapter term in the base GEMM's epilogue (`halo/models/peft_adapters.py`).
+- **Head:** the softcap and cross-entropy are fused (`head_softcap.py`, `fused_ce_head.py`), over a vocabulary padded to a multiple of 64 (`padded_head.py`).
+- **Step:** on one GPU, a layer whose saved activations fit in the measured free memory skips its recompute (`halo/models/skip_recompute.py`). Kept attention outputs replace the recompute's attention forward. Layers can run as CUDA graphs (`layer_cuda_graphs.py`). A step that runs out of memory is redone fully checkpointed.
+
+Everything is on by default. Each piece has a switch to turn it off, listed in `agent-docs/reference/configuration-reference.md`, and falls back to the old path where unsupported.
+
+**Not bit-equal to the base.** The new kernels change the order of floating-point sums, at the same precision: bf16 values, fp32 accumulation and no quantization. `notes` in the manifest lists which pieces are tolerance-tested and which are bit-equal to their switch-off path. It also lists which choices depend on the card's memory and timing. The kit's loss checks passed at every point.
+
+**A second optimization, in another category (CPU):** raw-text parquet bakes decode and tokenize in a prebuilt Rust extension with gigatoken. That code is in `halo/data/pipeline/fused_text.py` and `native/fused_tokenize`. Its ids are checked exact against HF, with an HF fallback. The numbers are in Result.
 
 ## Result
 
-Both reference rows (CPU only, 16 pinned CPUs), base db5cca3f2 against this branch in one job per row, 5 interleaved repeats per side after one discarded warm-up launch each. All checks passed on every repeat (inputs, batch_digests, cold_launches, whole_launch):
+**Main row:** inkling2-mini-sft-lora-1gpu on one B300, base db5cca3f2 against commit b183d313, measured in one job.
 
-- Tokenization (submitted category): 4,071,262.0 to 56,308,882.5 text-tokens/s, 13.831x.
-- Data processing (same change, not the submitted category): 3,441.9 to 36,710.7 rows/s, 10.666x. Held in `notes`.
+- 3 interleaved repeats per side after one discarded warm-up launch each, at all 12 points (1k to 32k tokens, batch 1 and the largest batch that fits).
+- Geometric mean 3,523.6 to 15,848.8 tokens/s/GPU: **4.498x**.
+- Per point, 3.663x (2k x1) to 5.917x (1k x32).
+- Every check passed on every repeat: finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean.
+- `result.json`: `competition/artifacts/sft-step-time/result.json`.
+- Peak memory at batch 1 rises because activations are kept, for example 16k x1 from 119.1 to 211.9 GiB.
 
-The tokenization `result.json` is `competition/artifacts/text-tokenize-batch/result-tokenization.json`.
+**Second optimization:** 16 pinned CPUs on a Google Cloud n4-standard-32, 5 repeats per side, digests equal to the base's.
+
+- Tokenization row inkling2-small-tokenization-cpu16: 4,071,262.0 to 56,308,882.5 text-tokens/s (13.831x). Its `result.json` is `competition/artifacts/text-tokenize-batch/result-tokenization.json`.
+- Data-processing row inkling2-small-data-processing-cpu16: 3,441.9 to 36,710.7 rows/s (10.666x).
 
 ## How to reproduce
 
 ```bash
-python scripts/benchmarks/reference/compare.py measure inkling2-small-tokenization-cpu16 --root /tmp/halo-ref
+python scripts/benchmarks/reference/compare.py measure inkling2-mini-sft-lora-1gpu --point 4096x1
 ```
 
-CPU only, no GPU. Runs on 16 CPUs. From an empty cache, with the downloads, it took 101 s. The command needs no build: the extension is committed. To rebuild it from `native/fused_tokenize/` after a source change, run `bash native/build.sh` in the Halo image (it installs a minimal Rust toolchain, builds generic x86_64 with `--locked`, strips, and writes `halo/_native/BUILD` with the rustc version, source commit and sha256).
+The command runs on one B300 in the Halo 1.3.0 image.
+
+To measure the whole row against the base:
+
+```bash
+python scripts/benchmarks/reference/compare.py run inkling2-mini-sft-lora-1gpu --base db5cca3f2f529557a50dc9c76d116469dfbbdb32 --repeats 3
+```
+
+Then run `compare.py report <dir>`.
+
+The CPU rows: `compare.py measure inkling2-small-tokenization-cpu16`. Rebuilding the native extension: `bash native/build.sh` in the image.
 
 ## What it builds on
 
-gigatoken 0.9.0 (MIT, github.com/marcelroed/gigatoken) for the encoding itself. The prebuilt library compiles in these Rust crates from crates.io, at the versions in `native/fused_tokenize/Cargo.lock`: pyo3 0.29 and rayon 1.12 (MIT OR Apache-2.0), numpy 0.29 (rust-numpy, BSD-2-Clause), snap 1.1 (BSD-3-Clause), zstd 0.13 (MIT, with the zstd C library built in, BSD-3-Clause), memmap2 0.9 (MIT OR Apache-2.0), memchr 2.8 (Unlicense OR MIT) and their dependencies, among them gigatoken's own (icu: Unicode-3.0; target-lexicon: Apache-2.0 with the LLVM exception). The lock file lists every crate. The probe with HF fallback, the fused decode, the batch map, the fork-inherited callable, the in-memory pack and the measurements are ours.
+- **QuACK** 0.6.4 (Apache-2.0) for the grouped expert GEMM, with **NVIDIA CUTLASS DSL** 4.6.2 as its backend.
+- **Triton** (MIT) for every kernel, including its TMA descriptors and warp specialization.
+- **FlashAttention**'s tiled online-softmax algorithm (BSD-3-Clause). No code is copied.
+- **gigatoken** 0.9.0 (MIT) for exact-id encoding.
+- **Rust crates** pinned in `native/fused_tokenize/Cargo.lock`.
+
+All of these except the crates come from the Halo 1.3.0 image. The kernels, the dispatch and fallbacks, the recompute planner and the measurements are ours.
 
 ## Limits
 
-Text mode only; chat-formatted rows are unchanged. The fused path needs one process, no test split, a local parquet file whose string column is snappy, zstd or uncompressed (data page v1; any number of row groups), a tokenizer gigatoken encodes exactly, and the prebuilt library (x86_64 Linux, built against the Halo 1.3.0 image's Python); otherwise the batched map runs, on HF when gigatoken is absent or a probe differs. If the library cannot load, a warning is logged and the Python path runs, several times slower. Not measured on a GPU row. Trajectories: TODO (humans).
+- **Step time:** measured only on this row on a B300. The skipped recompute, kept attention and layer graphs act only on one process. The v2 attention and QuACK need sm_100 or sm_103, bf16 and head dim 128, with v1 Triton kernels and torch's grouped GEMM elsewhere. Batch-1 memory rises up to about 1.8x. Not tested on other GPUs or other Inkling-2 sizes.
+- **Tokenization:** text mode only, and the fused path only on the shapes it can prove id-exact. Otherwise the batched map runs.
+- **Trajectories:** TODO (humans).
 
 ## Acknowledgment
 
