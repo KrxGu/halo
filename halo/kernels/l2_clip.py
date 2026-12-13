@@ -92,9 +92,7 @@ def _bwd_kernel(
     if HAS_SCALE:
         tl.store(dscale_ptr + (block * heads + head) * D + cols, tl.sum(ds * x, axis=0))
         ds = ds * scale
-    tl.store(
-        dx_ptr + _at(token, head, cols, length, dx_b, dx_t, dx_h), ds.to(dx_ptr.dtype.element_ty), mask=live
-    )
+    tl.store(dx_ptr + _at(token, head, cols, length, dx_b, dx_t, dx_h), ds.to(dx_ptr.dtype.element_ty), mask=live)
 
 
 class _L2Clip(torch.autograd.Function):

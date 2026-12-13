@@ -11,7 +11,6 @@ import torch
 from peft import LoraConfig, get_peft_model
 
 import halo.models.families.inkling2_lean_residual as lean_residual
-
 from halo.kernels.fused_flag import uses_fast_upcast
 from halo.kernels.inkling2_residual_sum import residual_sum
 from halo.kernels.upcast import upcast_to

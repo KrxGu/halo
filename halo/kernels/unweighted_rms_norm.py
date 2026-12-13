@@ -51,9 +51,7 @@ def _fwd_kernel(
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
     in_col = cols < hidden
-    x = tl.load(
-        x_ptr + _row_at(row, heads, length, x_b, x_t, x_h) + cols, mask=in_col, other=0.0
-    ).to(tl.float32)
+    x = tl.load(x_ptr + _row_at(row, heads, length, x_b, x_t, x_h) + cols, mask=in_col, other=0.0).to(tl.float32)
     rstd = tl.rsqrt(tl.sum(x * x, axis=0) / hidden + eps)
     tl.store(rstd_ptr + row, rstd)
     tl.store(
@@ -72,12 +70,8 @@ def _bwd_kernel(
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK)
     in_col = cols < hidden
-    grad = tl.load(
-        grad_ptr + _row_at(row, heads, length, g_b, g_t, g_h) + cols, mask=in_col, other=0.0
-    ).to(tl.float32)
-    x = tl.load(
-        x_ptr + _row_at(row, heads, length, x_b, x_t, x_h) + cols, mask=in_col, other=0.0
-    ).to(tl.float32)
+    grad = tl.load(grad_ptr + _row_at(row, heads, length, g_b, g_t, g_h) + cols, mask=in_col, other=0.0).to(tl.float32)
+    x = tl.load(x_ptr + _row_at(row, heads, length, x_b, x_t, x_h) + cols, mask=in_col, other=0.0).to(tl.float32)
     rstd = tl.load(rstd_ptr + row)
     dx = rstd * grad - x * (rstd * rstd * rstd * tl.sum(grad * x, axis=0) / hidden)
     tl.store(

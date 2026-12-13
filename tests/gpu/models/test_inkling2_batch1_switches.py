@@ -8,6 +8,7 @@ import os
 import torch
 from peft import LoraConfig, get_peft_model
 
+from halo.distributed.expert_parallel.moe_layer import compute
 from halo.distributed.expert_parallel.parallelize import apply_ep_layers
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.harness import gpu_test_main, record_check
@@ -16,8 +17,15 @@ from tests.common.parallelism import single_process_ep_config
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 
 SWITCHES = (
-    "HALO_FUSED_LAYER_TAIL", "HALO_FUSED_MOE_GLUE", "HALO_FUSED_CE_HEAD", "HALO_FUSED_LAYER_FRONT", "HALO_FUSED_LAYER_TAIL_NORM",
-    "HALO_FAST_ATTN_LOGITS", "HALO_ATTN_DQ_STAGES", "HALO_ATTN_V2")
+    "HALO_FUSED_LAYER_TAIL",
+    "HALO_FUSED_MOE_GLUE",
+    "HALO_FUSED_CE_HEAD",
+    "HALO_FUSED_LAYER_FRONT",
+    "HALO_FUSED_LAYER_TAIL_NORM",
+    "HALO_FAST_ATTN_LOGITS",
+    "HALO_ATTN_DQ_STAGES",
+    "HALO_ATTN_V2",
+)
 SMALL = {"num_hidden_layers": 6, "loop_layer_index_start": 2, "loop_layer_index_end": 4}
 
 
@@ -59,8 +67,6 @@ def run(ctx) -> dict:
     base = _run(model, ids, positions, ())
     assert base[1], "no gradients"
 
-    from halo.distributed.expert_parallel.moe_layer import compute
-
     calls = []
     real = compute.sort_permute
     compute.sort_permute = lambda *a, **k: (calls.append(1), real(*a, **k))[1]
@@ -76,7 +82,9 @@ def run(ctx) -> dict:
 
     record_check(checks, "model_equal[defaults]", lambda: same(None))
     for combo in [(s,) for s in SWITCHES] + [SWITCHES]:
-        record_check(checks, f"model_equal[{'+'.join(c.removeprefix('HALO_') for c in combo)}]", lambda c=combo: same(c))
+        record_check(
+            checks, f"model_equal[{'+'.join(c.removeprefix('HALO_') for c in combo)}]", lambda c=combo: same(c)
+        )
 
     return {"checks": checks}
 

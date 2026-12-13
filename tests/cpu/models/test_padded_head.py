@@ -8,7 +8,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 from halo.models import padded_head
-from halo.models.padded_head import _PaddedHeadLinear, _padded_weight, install_padded_head, padded_width
+from halo.models.padded_head import _padded_weight, _PaddedHeadLinear, install_padded_head, padded_width
 
 _COLUMNS, _WIDTH, _ROWS = 70, 16, 23
 

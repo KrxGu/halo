@@ -35,8 +35,13 @@ def _config(tile_m: int, tile_n: int, cluster_m: int, cluster_n: int):
     key = (tile_m, tile_n, cluster_m, cluster_n)
     if key not in _configs:
         _configs[key] = GemmConfig(
-            tile_m=tile_m, tile_n=tile_n, cluster_m=cluster_m, cluster_n=cluster_n, pingpong=False,
-            is_dynamic_persistent=True, device_capacity=10,
+            tile_m=tile_m,
+            tile_n=tile_n,
+            cluster_m=cluster_m,
+            cluster_n=cluster_n,
+            pingpong=False,
+            is_dynamic_persistent=True,
+            device_capacity=10,
         )
     return _configs[key]
 

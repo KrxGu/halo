@@ -15,8 +15,9 @@ _SWITCHES = ("HALO_FUSED_LAYER_TAIL_NORM", "HALO_FUSED_LAYER_TAIL", "HALO_FUSED_
 
 
 def _run(checkpointed: bool, switches: dict[str, str]):
-    import halo.kernels.inkling2_layer_front as front  # noqa: PLC0415 - GPU test only
     from peft import LoraConfig, get_peft_model  # noqa: PLC0415
+
+    import halo.kernels.inkling2_layer_front as front  # noqa: PLC0415 - GPU test only
     from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS  # noqa: PLC0415
     from halo.model_loading.liger.fused_modules import apply_fused_modules_to_model  # noqa: PLC0415
     from halo.models.families.inkling2 import apply_inkling2_patches  # noqa: PLC0415

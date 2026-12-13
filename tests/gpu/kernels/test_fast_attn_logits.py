@@ -12,7 +12,12 @@ from tests.common.harness import gpu_test_main, record_check
 # (batch, length, heads, d_rel, extent): window-1024 layers at the real heads, a ragged length, a short row.
 SHAPES = ((1, 1024, 32, 16, 1024), (2, 777, 16, 16, 300), (1, 130, 8, 32, 129), (3, 2048, 32, 16, 1024))
 LAUNCHES = ({}, {"HALO_FAST_ATTN_LOGITS_TOK": "4"}, {"HALO_FAST_ATTN_LOGITS_COLS": "64"})
-_KNOBS = ("HALO_FAST_ATTN_LOGITS", "HALO_FAST_ATTN_LOGITS_TOK", "HALO_FAST_ATTN_LOGITS_COLS", "HALO_FAST_ATTN_LOGITS_WARPS")
+_KNOBS = (
+    "HALO_FAST_ATTN_LOGITS",
+    "HALO_FAST_ATTN_LOGITS_TOK",
+    "HALO_FAST_ATTN_LOGITS_COLS",
+    "HALO_FAST_ATTN_LOGITS_WARPS",
+)
 
 
 def _run(shape, env):

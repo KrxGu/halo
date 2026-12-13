@@ -16,8 +16,8 @@ from trl.data_utils import pack_dataset
 
 from halo.data.pipeline import coordinated_map
 from halo.data.pipeline.coordinated_map import _TRL_PACKERS, coordinated_pack
-from halo.data.pipeline.native_library import load_native
 from halo.data.pipeline.map_cache_key import _RENDER_LIBRARY_VERSIONS, rank_stable_dataset_id, stamp_cache_key
+from halo.data.pipeline.native_library import load_native
 from halo.data.preprocessed.metadata import _PackingStrategy
 
 # Not a multiple of the 1000-row batch, so any contiguous worker split lands inside a batch.

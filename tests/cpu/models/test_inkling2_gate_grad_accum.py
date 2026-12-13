@@ -148,11 +148,17 @@ def model_findings(dtype_name: str, checkpointed: bool, mutant: bool = False) ->
         found.append(f"{label}: logits differ")
     if not off[1] or len(off[1]) != len(on[1]):
         found.append(f"{label}: {len(off[1])} adapter gradients off, {len(on[1])} on")
-    found += [f"{label}: adapter gradient {i} differs" for i, (a, b) in enumerate(zip(off[1], on[1])) if not torch.equal(a, b)]
+    found += [
+        f"{label}: adapter gradient {i} differs"
+        for i, (a, b) in enumerate(zip(off[1], on[1], strict=False))
+        if not torch.equal(a, b)
+    ]
     if len(off[2]) != len(on[2]) or len(off[2]) < 10:
         found.append(f"{label}: {len(off[2])} slotted gradients off, {len(on[2])} on")
-    differ = [i for i, (a, b) in enumerate(zip(off[2], on[2])) if not torch.equal(a, b)]
-    signs = [i for i, (a, b) in enumerate(zip(off[2], on[2])) if not torch.equal(a.signbit(), b.signbit())]
+    differ = [i for i, (a, b) in enumerate(zip(off[2], on[2], strict=False)) if not torch.equal(a, b)]
+    signs = [
+        i for i, (a, b) in enumerate(zip(off[2], on[2], strict=False)) if not torch.equal(a.signbit(), b.signbit())
+    ]
     if mutant:
         return [] if differ else [f"{label}: summing in reverse order changed no gradient"]
     if differ:

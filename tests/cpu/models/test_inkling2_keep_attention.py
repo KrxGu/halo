@@ -33,7 +33,6 @@ print({_MARKER!r} + "|".join({{check}}()))
 @contextmanager
 def _kernel_calls():
     """Attention kernels launched, by kernel name, over the block."""
-
     launched, run = Counter(), InterpretedFunction.run
 
     def counting(self, *args, **kwargs):
@@ -105,13 +104,14 @@ def model_findings() -> list[str]:
         findings.append(f"loss {want_loss.item()} off, {got_loss.item()} on")
     if want.keys() != got.keys() or not any("relative_position_bias" in n for n in got):
         findings.append(f"gradient sets differ: {sorted(want.keys() ^ got.keys())}")
-    findings += [f"{name} differs" for name in sorted(want.keys() & got.keys()) if not torch.equal(want[name], got[name])]
+    findings += [
+        f"{name} differs" for name in sorted(want.keys() & got.keys()) if not torch.equal(want[name], got[name])
+    ]
     return findings
 
 
 def changed_output_findings() -> list[str]:
     """A kept output changed in place since its first forward is not reused: the forward kernel runs again."""
-
     torch.manual_seed(0)
     batch, heads, length, dim, extent = 1, 2, 24, 16, 8
     q, k, v = (torch.randn(batch, heads, length, dim) for _ in range(3))

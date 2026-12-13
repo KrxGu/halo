@@ -373,7 +373,9 @@ def _dkv_tiles(lo, hi, dk, dv, k, v, kv_idx, kv0, q_ptr, do_ptr, lse_ptr, delta_
         row_ok = rows < length
         q_at = (q_row + rows[:, None]) * D + dims[None, :]
         q = tl.load(q_ptr + q_at, mask=row_ok[:, None], other=0.0)
-        do = tl.load(do_ptr + rows[:, None].to(tl.int64) * (heads * D) + dims[None, :], mask=row_ok[:, None], other=0.0)
+        do = tl.load(
+            do_ptr + rows[:, None].to(tl.int64) * (heads * D) + dims[None, :], mask=row_ok[:, None], other=0.0
+        )
         lse = tl.load(lse_ptr + q_row + rows, mask=row_ok, other=0.0) * _LOG2E
         delta = tl.load(delta_ptr + rows.to(tl.int64) * heads, mask=row_ok, other=0.0)
         first_q = tl.load(first_ptr + rows, mask=row_ok, other=length)
@@ -437,7 +439,9 @@ def _dkv_kernel(
     start = kv0 // BLOCK_M * BLOCK_M
     stop = tl.load(last_ptr + batch * length + tl.minimum(kv0 + BLOCK_N - 1, length - 1)) + 1
     # query tiles every query of which is past every key of the tile and reaches the tile's first key
-    clean_end = tl.where(kv0 + BLOCK_N <= length, (tl.load(last_ptr + batch * length + kv0) + 1) // BLOCK_M * BLOCK_M, 0)
+    clean_end = tl.where(
+        kv0 + BLOCK_N <= length, (tl.load(last_ptr + batch * length + kv0) + 1) // BLOCK_M * BLOCK_M, 0
+    )
     a = tl.minimum((kv0 + BLOCK_N - 1 + BLOCK_M - 1) // BLOCK_M * BLOCK_M, clean_end)
     b = tl.maximum(clean_end, start)
     for g in range(group):
@@ -511,7 +515,9 @@ def _skew(src: torch.Tensor, dst: torch.Tensor, n_src: int, n_dst: int, ring: in
 
 def _tiles(device: torch.device) -> dict[str, tuple[int, int, int, int]]:
     """The tile table for ``device``'s card, read at every call."""
-    return WIDE_TILES if device.type == "cuda" and _shared_memory(device.index) > _WIDE_SHARED_MEMORY else DEFAULT_TILES
+    return (
+        WIDE_TILES if device.type == "cuda" and _shared_memory(device.index) > _WIDE_SHARED_MEMORY else DEFAULT_TILES
+    )
 
 
 _SINGLE_STAGE_DQ_TOKENS = 8192
@@ -734,8 +740,9 @@ class RelativeAttention(torch.autograd.Function):
     place since (its version moved) is not taken; the kernel runs again."""
 
     @staticmethod
-    def forward(ctx, q, k, v, bias, sinks, first, last, valid, scale, rebuild=None, skewed_extent=None, keep=None,
-                window=None):
+    def forward(
+        ctx, q, k, v, bias, sinks, first, last, valid, scale, rebuild=None, skewed_extent=None, keep=None, window=None
+    ):
         batch, heads, length, dim = q.shape
         kept = None if keep is None else keep.pop(_KEPT, None)
         if kept is not None and (kept[0]._version != kept[2] or kept[0].shape != (batch, length, heads, dim)):
@@ -743,8 +750,10 @@ class RelativeAttention(torch.autograd.Function):
         if skewed_extent is None:
             extent, ring = bias.shape[-1], _ring_size(bias.shape[-1])
             # A kept output with logits rebuilt in backward reads no skewed copy now.
-            skewed = None if kept is not None and rebuild is not None else (
-                _skew(bias, bias.new_empty(batch, heads, length, ring), extent, ring, ring)
+            skewed = (
+                None
+                if kept is not None and rebuild is not None
+                else (_skew(bias, bias.new_empty(batch, heads, length, ring), extent, ring, ring))
             )
         else:  # made skewed by :func:`skewed_relative_logits`
             if bias.shape[-1] != _ring_size(skewed_extent) or not bias.is_contiguous():
@@ -774,7 +783,9 @@ class RelativeAttention(torch.autograd.Function):
         # The skewed copy stands for the logits, ``[B, H, L, ring]``: 48 KB a token at 24 heads. ``rebuild`` is the
         # ``(states, proj)`` whose product the logits are, 0.8 KB a token, so backward skews them again.
         ctx.rebuilds = rebuild is not None
-        ctx.save_for_backward(q, k, v, None if ctx.rebuilds else skewed, sinks, first, last, valid, out, lse, *(rebuild or ()))
+        ctx.save_for_backward(
+            q, k, v, None if ctx.rebuilds else skewed, sinks, first, last, valid, out, lse, *(rebuild or ())
+        )
         ctx.scale, ctx.bias_layout = scale, (bias.shape, bias.stride(), bias.dtype)
         ctx.extent, ctx.skewed, ctx.window = extent, skewed_extent is not None, window
         return out
@@ -858,7 +869,9 @@ class RelativeAttention(torch.autograd.Function):
                 if ctx.window is not None and ctx.window <= extent:  # every pair a query reaches has its ds stored
                     dq = relative_attention_v2.dq_v2(q, k, skewed_grad, first, valid, extent, ctx.scale)
                 else:
-                    dq = relative_attention_v2.dq_full_v2(q, k, v, skewed, first, valid, d_out, lse, delta, extent, ctx.scale)
+                    dq = relative_attention_v2.dq_full_v2(
+                        q, k, v, skewed, first, valid, d_out, lse, delta, extent, ctx.scale
+                    )
                 if ctx.skewed:
                     dbias = skewed_grad
                 else:

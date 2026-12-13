@@ -25,6 +25,7 @@ from halo.model_loading.tokenizer_backend import resolve_text_ids_encoder, verif
 
 logger = logging.getLogger(__name__)
 
+
 @dataclass
 class _Handoff:
     """What the kit's separate calls pass on: the tool's arguments (``announce_input``), the encoder build and the key of

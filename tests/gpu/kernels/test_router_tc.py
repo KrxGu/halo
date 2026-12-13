@@ -58,8 +58,10 @@ def test_logits_and_gradient(mode: str, experts: int) -> None:
             return (((t.double() - exact_grad).abs() - exact_grad.abs() * 2.0**-8).clamp_min(0) / scale).max().item()
 
         got, today = beyond(grad), beyond(base_grad)
-        assert got <= max(2 * today, experts * 2.0**-24), f"mode-2 grad error {got} beyond one rounding (today {today})"
-    flipped = (torch.topk(logits, TOP_K).indices.sort().values != torch.topk(base_logits, TOP_K).indices.sort().values)
+        assert got <= max(2 * today, experts * 2.0**-24), (
+            f"mode-2 grad error {got} beyond one rounding (today {today})"
+        )
+    flipped = torch.topk(logits, TOP_K).indices.sort().values != torch.topk(base_logits, TOP_K).indices.sort().values
     assert flipped.any(-1).float().mean().item() < 0.01, "more than 1% of rows changed their experts"
 
 

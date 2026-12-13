@@ -65,9 +65,7 @@ def _fwd_kernel(
             bits = y.to(tl.uint32, bitcast=True)
             rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16
             rounded = tl.where(y != y, 0x7FC0, rounded)
-            tl.store(
-                out_ptr + off, rounded.to(tl.uint16).to(tl.bfloat16, bitcast=True), mask=live[:, None] & cmask
-            )
+            tl.store(out_ptr + off, rounded.to(tl.uint16).to(tl.bfloat16, bitcast=True), mask=live[:, None] & cmask)
         else:
             tl.store(out_ptr + off, y.to(out_ptr.dtype.element_ty), mask=live[:, None] & cmask)
     else:

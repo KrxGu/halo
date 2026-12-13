@@ -60,7 +60,9 @@ class _GroupedMMFunction(Function):
             offs = offs.to(torch.int32)
         # ``grad_a`` reads the weights and ``grad_b`` the activations: a frozen bank (a LoRA run's experts) never reads
         # the activations again, which at top-8 are eight rows per token held per layer for nothing.
-        ctx.save_for_backward(mat_a if ctx.needs_input_grad[1] else None, mat_b if ctx.needs_input_grad[0] else None, offs)
+        ctx.save_for_backward(
+            mat_a if ctx.needs_input_grad[1] else None, mat_b if ctx.needs_input_grad[0] else None, offs
+        )
         return _grouped_mm_rows(mat_a, mat_b, offs)
 
     @staticmethod

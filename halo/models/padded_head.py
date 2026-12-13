@@ -43,7 +43,9 @@ class _PaddedHeadLinear(torch.autograd.Function):
         flat = grad.reshape(-1, columns)
         rows = flat.shape[0]
         grad_hidden = torch.empty(rows, padded_weight.shape[1], dtype=ctx.hidden_dtype, device=grad.device)
-        chunk = torch.empty(min(rows, _BACKWARD_CHUNK_ROWS), padded_weight.shape[0], dtype=padded_weight.dtype, device=grad.device)
+        chunk = torch.empty(
+            min(rows, _BACKWARD_CHUNK_ROWS), padded_weight.shape[0], dtype=padded_weight.dtype, device=grad.device
+        )
         for start in range(0, rows, _BACKWARD_CHUNK_ROWS):
             part = chunk[: min(_BACKWARD_CHUNK_ROWS, rows - start)]
             part[:, :columns].copy_(flat[start : start + part.shape[0]])

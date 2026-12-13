@@ -40,7 +40,16 @@ def _run(case, stages):
     else:
         os.environ["HALO_ATTN_DQ_STAGES"] = str(stages)
     out, _ = inkling2_relative_flex_attention(
-        None, q, k, v, padding, dim**-0.5, sliding_window=window, position_bias=bias, sinks=sinks, position_ids=positions
+        None,
+        q,
+        k,
+        v,
+        padding,
+        dim**-0.5,
+        sliding_window=window,
+        position_bias=bias,
+        sinks=sinks,
+        position_ids=positions,
     )
     return (out, *torch.autograd.grad((out * cotangent).sum(), (q, k, v, bias, sinks)))
 

@@ -47,9 +47,7 @@ def _run(monkeypatch, *, reentrant: bool, unchecked=(), calls=()):
     policy._wrap()
     assert policy.passes == {index: (_PASSES if index in _LOOPED else 1) for index in range(len(model.model.layers))}
     policy._set(set(unchecked), set(calls))
-    ids = torch.randint(
-        0, TINY_INKLING2_LOOP_TEXT["vocab_size"], (2, 24), generator=torch.Generator().manual_seed(1)
-    )
+    ids = torch.randint(0, TINY_INKLING2_LOOP_TEXT["vocab_size"], (2, 24), generator=torch.Generator().manual_seed(1))
     loss = model(input_ids=ids, labels=ids).loss
     loss.backward()
     grads = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}

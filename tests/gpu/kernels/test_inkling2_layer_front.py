@@ -18,7 +18,13 @@ def _inputs(rows: int, seed: int = 0):
     gen = torch.Generator(device="cuda").manual_seed(seed)
     r = lambda *s, scale=1.0: torch.randn(*s, device="cuda", generator=gen) * scale  # noqa: E731
     weight = (1 + 0.2 * r(WIDTH)).bfloat16()
-    return r(rows, WIDTH, scale=3), r(rows, WIDTH, scale=2), r(rows, WIDTH).bfloat16(), r(rows, WIDTH).bfloat16(), weight
+    return (
+        r(rows, WIDTH, scale=3),
+        r(rows, WIDTH, scale=2),
+        r(rows, WIDTH).bfloat16(),
+        r(rows, WIDTH).bfloat16(),
+        weight,
+    )
 
 
 def _reference_norm_cast(x, weight, dtype):
@@ -63,8 +69,9 @@ _MODEL = {"num_hidden_layers": 6, "loop_layer_index_start": 2, "loop_layer_index
 
 
 def _model_run(checkpointed: bool):
-    import halo.kernels.inkling2_layer_front as front  # noqa: PLC0415 - GPU test only
     from peft import LoraConfig, get_peft_model  # noqa: PLC0415
+
+    import halo.kernels.inkling2_layer_front as front  # noqa: PLC0415 - GPU test only
     from halo.model_loading.liger.family_specs import LIGER_FAMILY_SPECS  # noqa: PLC0415
     from halo.model_loading.liger.fused_modules import apply_fused_modules_to_model  # noqa: PLC0415
     from halo.models.families.inkling2 import apply_inkling2_patches  # noqa: PLC0415

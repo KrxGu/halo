@@ -13,7 +13,16 @@ from tests.common.harness import gpu_test_main, record_check
 
 H, KV, D, E, R = 24, 8, 128, 1024, 16
 # (batch, length, window (0 = full layer), heads, kv heads): length a multiple of 128 takes the v2 backward on window layers
-SHAPES = ((1, 1024, 256, 24, 8), (2, 2048, 1024, 24, 8), (1, 4096, 1024, 24, 8), (2, 1000, 0, 24, 8), (2, 777, 300, 8, 8), (1, 2048, 0, 24, 8), (1, 4096, 0, 24, 8), (2, 8192, 0, 24, 8))
+SHAPES = (
+    (1, 1024, 256, 24, 8),
+    (2, 2048, 1024, 24, 8),
+    (1, 4096, 1024, 24, 8),
+    (2, 1000, 0, 24, 8),
+    (2, 777, 300, 8, 8),
+    (1, 2048, 0, 24, 8),
+    (1, 4096, 0, 24, 8),
+    (2, 8192, 0, 24, 8),
+)
 REL_BOUND = 5e-4
 
 
@@ -32,9 +41,16 @@ def _inputs(batch, length, window, heads, kv, seed):
             at += n
         pos[b, cap:] = torch.arange(length - cap)
         valid[b, cap:] = 0
-    d = dict(q=rnd(batch, heads, length, D), k=rnd(batch, kv, length, D), v=rnd(batch, kv, length, D),
-             states=rnd(batch, length, heads, R), proj=rnd(R, E) * 0.1, sinks=rnd(batch, heads, length, 1),
-             gout=rnd(batch, length, heads, D), window=window)
+    d = {
+        "q": rnd(batch, heads, length, D),
+        "k": rnd(batch, kv, length, D),
+        "v": rnd(batch, kv, length, D),
+        "states": rnd(batch, length, heads, R),
+        "proj": rnd(R, E) * 0.1,
+        "sinks": rnd(batch, heads, length, 1),
+        "gout": rnd(batch, length, heads, D),
+        "window": window,
+    }
     d["reach"] = _row_reach(pos.to(dev), valid.to(dev), window or None, batch, length)
     return d
 
@@ -45,9 +61,11 @@ def _run(d, v2):
     q, k, v, st = (d[n].detach().clone().requires_grad_() for n in ("q", "k", "v", "states"))
     first, last, vld = d["reach"]
     logits = ra.skewed_relative_logits(st, d["proj"])
-    out = ra.RelativeAttention.apply(q, k, v, logits, d["sinks"], first, last, vld, D**-0.5, None, E, None, d["window"] or None)
+    out = ra.RelativeAttention.apply(
+        q, k, v, logits, d["sinks"], first, last, vld, D**-0.5, None, E, None, d["window"] or None
+    )
     out.backward(d["gout"])
-    return dict(out=out.detach(), dq=q.grad, dk=k.grad, dv=v.grad, dstates=st.grad)
+    return {"out": out.detach(), "dq": q.grad, "dk": k.grad, "dv": v.grad, "dstates": st.grad}
 
 
 def _close(shape, seed):

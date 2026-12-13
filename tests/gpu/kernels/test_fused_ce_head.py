@@ -34,7 +34,7 @@ def test_row_statistics_match_log_softmax(columns: int, rows: int, scale: float)
     plane, targets = _plane(rows, columns, scale), _targets(rows, columns)
     logits, predicted = softcap_forward(plane, columns, CAP, argmax=True)
     logp = torch.log_softmax(logits, dim=-1)
-    top, log_sum, index, logp_target = row_statistics(plane, targets, columns, CAP, LABEL_IGNORE_INDEX)
+    top, _, index, logp_target = row_statistics(plane, targets, columns, CAP, LABEL_IGNORE_INDEX)
     graded = targets != LABEL_IGNORE_INDEX
     expected = logp.gather(1, targets.clamp_min(0).unsqueeze(1)).squeeze(1)
     assert torch.equal(index[graded], predicted[graded]), "argmax"

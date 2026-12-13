@@ -190,13 +190,20 @@ class GateInput(torch.autograd.Function):
     def backward(ctx, grad):
         hidden_rows, message_rows, rstd = ctx.saved_tensors
         width = hidden_rows.shape[-1]
-        (dh, acc_h), (dm, acc_m) = (_slot_grad(s, t) for s, t in zip(ctx.slots, (hidden_rows, message_rows)))
+        (dh, acc_h), (dm, acc_m) = (
+            _slot_grad(s, t) for s, t in zip(ctx.slots, (hidden_rows, message_rows), strict=False)
+        )
         _norm_bwd_kernel[(rstd.shape[0], 2)](
             grad.contiguous(), hidden_rows, message_rows, rstd, dh, dm, width, hidden_rows.stride(0),
             message_rows.stride(0), ACC_H=acc_h, ACC_M=acc_m, EXACT=dh.is_cuda, **_row_launch(width),
         )  # fmt: skip
         return (
-            _settle(ctx.slots[0], dh, ctx.shapes[0]), _settle(ctx.slots[1], dm, ctx.shapes[1]), None, None, None, None
+            _settle(ctx.slots[0], dh, ctx.shapes[0]),
+            _settle(ctx.slots[1], dm, ctx.shapes[1]),
+            None,
+            None,
+            None,
+            None,
         )
 
 
@@ -223,7 +230,9 @@ class _GateMix(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad):
         hidden_rows, message_rows, forget_rows, gain_rows = ctx.saved_tensors
-        (dh, acc_h), (dm, acc_m) = (_slot_grad(s, t) for s, t in zip(ctx.slots, (hidden_rows, message_rows)))
+        (dh, acc_h), (dm, acc_m) = (
+            _slot_grad(s, t) for s, t in zip(ctx.slots, (hidden_rows, message_rows), strict=False)
+        )
         grads = [dh, dm] + [torch.empty(t.shape, device=t.device, dtype=t.dtype) for t in (forget_rows, gain_rows)]
         _mix_bwd_kernel[(triton.cdiv(grad.numel(), _ELEMENTS),)](
             grad.contiguous(), hidden_rows, message_rows, forget_rows, gain_rows, *grads, grad.numel(),

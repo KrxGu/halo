@@ -91,10 +91,15 @@ def _config(device: torch.device) -> dict:
     forced = os.environ.get("HALO_ATTN_V2_TILE")  # "block_m,block_n,stages" (benchmarks)
     if forced:
         bm, bn, st = (int(x) for x in forced.split(","))
-        return dict(block_m=bm, block_n=bn, warps=4, stages=st)
+        return {"block_m": bm, "block_n": bn, "warps": 4, "stages": st}
     if torch.cuda.get_device_properties(device).shared_memory_per_block_optin > 200 * 1024:
-        return dict(block_m=128, block_n=64, warps=4, stages=2)  # B300: 2.46 ms vs 2.63 (3 stages); 128 x 128 is slower
-    return dict(block_m=64, block_n=64, warps=4, stages=2)
+        return {
+            "block_m": 128,
+            "block_n": 64,
+            "warps": 4,
+            "stages": 2,
+        }  # B300: 2.46 ms vs 2.63 (3 stages); 128 x 128 is slower
+    return {"block_m": 64, "block_n": 64, "warps": 4, "stages": 2}
 
 
 def forward_v2(q, k, v, skewed, first, valid, sinks, out, lse, extent, scale, ws=None, **tiles):
@@ -208,7 +213,9 @@ def _dq_v2_kernel(
         allowed = (distance >= 0) & (distance < extent) & (kv_idx[None, :] >= first_q[:, None]) & ok[None, :]
         dq = tl.dot(tl.where(allowed, ds, 0.0).to(k.dtype), k, dq)
     dims = tl.arange(0, D)
-    tl.store(dq_ptr + (q_row + rows[:, None]).to(tl.int64) * D + dims[None, :], (dq * scale).to(dq_ptr.dtype.element_ty))
+    tl.store(
+        dq_ptr + (q_row + rows[:, None]).to(tl.int64) * D + dims[None, :], (dq * scale).to(dq_ptr.dtype.element_ty)
+    )
 
 
 @triton.jit(do_not_specialize=["length", "extent"])
@@ -249,18 +256,16 @@ def _dq_full_v2_kernel(
         ds = p * (dp - delta[:, None])
         dq = tl.dot(ds.to(k.dtype), k, dq)
     dims = tl.arange(0, D)
-    tl.store(dq_ptr + (q_row + rows[:, None]).to(tl.int64) * D + dims[None, :], (dq * scale).to(dq_ptr.dtype.element_ty))
+    tl.store(
+        dq_ptr + (q_row + rows[:, None]).to(tl.int64) * D + dims[None, :], (dq * scale).to(dq_ptr.dtype.element_ty)
+    )
 
 
 def supported_backward(q, k, skewed, window, extent) -> bool:
     """Whether the v2 backward takes these: the forward's cases, every length a multiple of the 128-row tile (the
     kernels write whole tiles). A window within the logits' extent takes the query-gradient kernel that reads ``ds``;
     a full layer (or a wider window) the one that recomputes the scores."""
-    return (
-        supported(q, skewed)
-        and q.shape[2] % 128 == 0
-        and k.dtype == skewed.dtype
-    )
+    return supported(q, skewed) and q.shape[2] % 128 == 0 and k.dtype == skewed.dtype
 
 
 def _desc(t, rows, cols, block):
@@ -271,9 +276,9 @@ def _backward_config(device: torch.device) -> dict:
     """Tiles per card. The B300's tensor memory is 512 columns: dk and dv hold 128 each, the scores and dp one column per
     query row of the tile, so (64, 128) needs 576 and does not launch; (64, 64) needs exactly 512."""
     cfg = (
-        dict(dkv=(64, 64, 4, 3), dq=(128, 128, 4, 3), dq_full=(128, 64, 4, 3))
+        {"dkv": (64, 64, 4, 3), "dq": (128, 128, 4, 3), "dq_full": (128, 64, 4, 3)}
         if torch.cuda.get_device_properties(device).shared_memory_per_block_optin > 200 * 1024
-        else dict(dkv=(32, 64, 4, 2), dq=(64, 64, 4, 2), dq_full=(64, 64, 4, 2))
+        else {"dkv": (32, 64, 4, 2), "dq": (64, 64, 4, 2), "dq_full": (64, 64, 4, 2)}
     )
     forced = os.environ.get("HALO_ATTN_V2_BWD_TILE")  # "dkv=bm,bn,stages;dq=bm,bn,stages" (benchmarks)
     for part in forced.split(";") if forced else ():

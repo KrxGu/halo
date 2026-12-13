@@ -6,6 +6,7 @@ the tiny Inkling-2-Mini, whose looped layers run three times, does both at 48 to
 one Inkling-2-Small attention call at 8,192 tokens runs forward and backward faster and in less memory than eager; and
 at 2,048 tokens its bf16 gradients are no further from the fp64 eager attention's than the bf16 eager attention's."""
 
+import os
 import time
 
 import torch
@@ -233,8 +234,6 @@ def check_small_key_tile_is_bit_equal() -> None:
     """One attention call at Inkling-2-Mini's grouping (24 query and 8 KV heads of 128, relative extent 1024) at 1,024
     and 2,048 tokens, bf16: the key-gradient kernel on its narrowed key tile (``HALO_ATTN_DKV_SMALL_TILE``, the default
     and fixed at 32) gives the output and every gradient bit for bit as on the card's tile."""
-    import os
-
     heads, kv_heads, head_dim, extent = 24, 8, 128, 1024
     for length in (1024, 2048):
         generator = torch.Generator(device=DEV).manual_seed(5)

@@ -7,8 +7,8 @@ from __future__ import annotations
 import pytest
 import torch
 
-from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 import halo.model_loading.inkling2_head_loss as inkling2_head_loss
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.model_loading.inkling2_head_loss import DEFAULT_HEAD_CHUNK_ROWS, apply_inkling2_fused_head_loss
 from halo.models.families.inkling2 import apply_inkling2_patches
 from tests.common.inkling2 import TINY_INKLING2_LOOP_TEXT, excite_messages

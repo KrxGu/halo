@@ -225,14 +225,16 @@ def test_a_file_without_rows_falls_back(tmp_path, tokenizer_dir, monkeypatch):
 @pytest.mark.parametrize("seed", range(6))
 def test_a_damaged_file_gives_the_ordinary_result_or_error(tmp_path, tokenizer_dir, monkeypatch, seed):
     path = _write_groups(tmp_path / "c.parquet", [_texts(80, seed=s) for s in range(4)], data_page_size=1024)
-    data = bytearray(open(path, "rb").read())
+    with open(path, "rb") as handle:
+        data = bytearray(handle.read())
     rng = random.Random(seed)
     size = len(data) - 600  # leave the footer alone
     for _ in range(3):
         data[rng.randrange(4, size)] = rng.randrange(256)
     if seed == 5:
         del data[len(data) // 2 :]  # truncated: no footer
-    open(path, "wb").write(data)
+    with open(path, "wb") as handle:
+        handle.write(data)
     outcomes = []
     for fused in (True, False):
         try:
@@ -290,7 +292,9 @@ def test_nfc_follows_tokenizers_unicode_tables_and_a_decoder_change_keeps_the_en
     backend.normalizer = normalizers.NFC()
     backend.pre_tokenizer = pre_tokenizers.ByteLevel(add_prefix_space=False)
     backend.decoder = decoders.ByteLevel()
-    trainer = trainers.BpeTrainer(vocab_size=500, special_tokens=[EOS], initial_alphabet=pre_tokenizers.ByteLevel.alphabet())
+    trainer = trainers.BpeTrainer(
+        vocab_size=500, special_tokens=[EOS], initial_alphabet=pre_tokenizers.ByteLevel.alphabet()
+    )
     backend.train_from_iterator(_texts(200, seed=1), trainer)
     directory = tmp_path / "tok"
     PreTrainedTokenizerFast(tokenizer_object=backend, eos_token=EOS).save_pretrained(directory)

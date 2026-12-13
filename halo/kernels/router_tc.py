@@ -33,9 +33,19 @@ def router_tc_mode() -> int:
 
 @triton.jit
 def _split_grad_kernel(
-    g_ptr, w_ptr, out_ptr, M, N, K,
-    stride_gm, stride_wk, stride_om,
-    BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr, MMA_DTYPE: tl.constexpr,
+    g_ptr,
+    w_ptr,
+    out_ptr,
+    M,
+    N,
+    K,
+    stride_gm,
+    stride_wk,
+    stride_om,
+    BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    MMA_DTYPE: tl.constexpr,
 ):
     """``out[M, N] = bf16(g[M, K] @ w[K, N])`` with ``g`` fp32 split exactly into three bf16 parts, fp32 accumulation.
     ``MMA_DTYPE`` is bf16 on a GPU; the interpreter multiplies bf16 bit patterns as integers, so there the parts are
@@ -48,8 +58,12 @@ def _split_grad_kernel(
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for k0 in range(0, K, BLOCK_K):
         kk = k0 + rk
-        g = tl.load(g_ptr + rm[:, None] * stride_gm + kk[None, :], mask=(rm[:, None] < M) & (kk[None, :] < K), other=0.0)
-        w = tl.load(w_ptr + kk[:, None] * stride_wk + rn[None, :], mask=(kk[:, None] < K) & (rn[None, :] < N), other=0.0)
+        g = tl.load(
+            g_ptr + rm[:, None] * stride_gm + kk[None, :], mask=(rm[:, None] < M) & (kk[None, :] < K), other=0.0
+        )
+        w = tl.load(
+            w_ptr + kk[:, None] * stride_wk + rn[None, :], mask=(kk[:, None] < K) & (rn[None, :] < N), other=0.0
+        )
         w = w.to(MMA_DTYPE)
         hi = g.to(tl.bfloat16).to(tl.float32)
         r = g - hi  # exact: hi is g's nearest bf16
@@ -63,8 +77,11 @@ def _split_grad_kernel(
     bits = acc.to(tl.uint32, bitcast=True)
     rounded = (bits + 0x7FFF + ((bits >> 16) & 1)) >> 16
     rounded = tl.where(acc != acc, 0x7FC0, rounded)
-    tl.store(out_ptr + rm[:, None] * stride_om + rn[None, :], rounded.to(tl.uint16).to(tl.bfloat16, bitcast=True),
-             mask=(rm[:, None] < M) & (rn[None, :] < N))
+    tl.store(
+        out_ptr + rm[:, None] * stride_om + rn[None, :],
+        rounded.to(tl.uint16).to(tl.bfloat16, bitcast=True),
+        mask=(rm[:, None] < M) & (rn[None, :] < N),
+    )
 
 
 # (BLOCK_M, BLOCK_N, BLOCK_K, num_warps, num_stages); the bench may swap it.
@@ -81,9 +98,23 @@ def split_grad_input(g: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
     out = torch.empty((M, N), dtype=torch.bfloat16, device=g.device)
     bm, bn, bk, warps, stages = SPLIT_CONFIG
     grid = (triton.cdiv(M, bm), triton.cdiv(N, bn))
-    _split_grad_kernel[grid](g, weight, out, M, N, K, g.stride(0), weight.stride(0), out.stride(0),
-                             BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, MMA_DTYPE=tl.bfloat16 if g.is_cuda else tl.float32,
-                             num_warps=warps, num_stages=stages)
+    _split_grad_kernel[grid](
+        g,
+        weight,
+        out,
+        M,
+        N,
+        K,
+        g.stride(0),
+        weight.stride(0),
+        out.stride(0),
+        BLOCK_M=bm,
+        BLOCK_N=bn,
+        BLOCK_K=bk,
+        MMA_DTYPE=tl.bfloat16 if g.is_cuda else tl.float32,
+        num_warps=warps,
+        num_stages=stages,
+    )
     return out
 
 
@@ -116,10 +147,7 @@ class _RouterLogitsTC(Function):
         g = grad.reshape(-1, grad.shape[-1])
         grad_x = grad_w = None
         if ctx.needs_input_grad[0]:
-            if ctx.split_grad:
-                grad_x = split_grad_input(g, weight)
-            else:
-                grad_x = g.mm(weight.float()).to(ctx.x_dtype)
+            grad_x = split_grad_input(g, weight) if ctx.split_grad else g.mm(weight.float()).to(ctx.x_dtype)
             grad_x = grad_x.view(ctx.x_shape)
         if ctx.needs_input_grad[1]:  # today's: fp32 grad of weight.float(), cast back to the weight dtype
             grad_w = g.t().mm(x.reshape(-1, x.shape[-1]).float()).to(weight.dtype)

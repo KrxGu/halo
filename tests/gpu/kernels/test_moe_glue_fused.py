@@ -10,7 +10,15 @@ from halo.kernels.moe_route_sort import sort_routing_by_expert
 from tests.common.harness import gpu_test_main, record_check
 
 # (tokens, top_k, local experts, hidden, fraction of slots routed to a non-local id)
-CASES = ((517, 8, 32, 2304, 0.0), (64, 4, 16, 100, 0.0), (33, 6, 8, 1025, 0.0), (1, 8, 32, 2304, 0.0), (700, 8, 32, 704, 0.3), (9000, 8, 32, 2304, 0.0), (9001, 6, 16, 1025, 0.0))
+CASES = (
+    (517, 8, 32, 2304, 0.0),
+    (64, 4, 16, 100, 0.0),
+    (33, 6, 8, 1025, 0.0),
+    (1, 8, 32, 2304, 0.0),
+    (700, 8, 32, 704, 0.3),
+    (9000, 8, 32, 2304, 0.0),
+    (9001, 6, 16, 1025, 0.0),
+)
 
 
 def _unfused(tokens, experts, weights, n_local, counts):
@@ -28,7 +36,9 @@ def check_case(n_tokens, top_k, n_local, hidden, dropped):
         counts = tuple(int(c) for c in torch.bincount(local, minlength=n_local).tolist())
     tokens = torch.randn(n_tokens, hidden, generator=generator, device="cuda", dtype=torch.bfloat16)
     weights = torch.rand(n_tokens, top_k, generator=generator, device="cuda")
-    grad = torch.randn(sum(counts) if counts else n_tokens * top_k, hidden, generator=generator, device="cuda").bfloat16()
+    grad = torch.randn(
+        sum(counts) if counts else n_tokens * top_k, hidden, generator=generator, device="cuda"
+    ).bfloat16()
     grad_w = torch.randn(grad.shape[0], generator=generator, device="cuda")
     results = []
     for run in (_unfused, sort_permute):
@@ -37,7 +47,7 @@ def check_case(n_tokens, top_k, n_local, hidden, dropped):
         torch.autograd.backward([outs[0], outs[2]], [grad, grad_w])
         results.append((outs, t.grad, w.grad))
     (ref, ref_gt, ref_gw), (got, got_gt, got_gw) = results
-    for name, a, b in zip(("tokens", "idx", "weights", "ids", "offs", "inv_map"), ref, got):
+    for name, a, b in zip(("tokens", "idx", "weights", "ids", "offs", "inv_map"), ref, got, strict=False):
         assert torch.equal(a, b), name
     assert torch.equal(ref_gt, got_gt), "grad tokens"
     assert torch.equal(ref_gw, got_gw), "grad weights"

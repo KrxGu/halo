@@ -538,7 +538,7 @@ def test_a_pass_left_unchecked_runs_outside_the_checkpoint_and_the_count_restart
 
 def test_a_per_pass_re_plan_that_runs_out_of_memory_rolls_back_its_passes(monkeypatch, caplog):
     """The re-plan added passes only, no whole layer: the roll-back still finds a plan to return to."""
-    policy, step, _ = _explicit_run(monkeypatch, "1", [236 * _GIB, (268 - 8 - 7) * _GIB])
+    policy, _, _ = _explicit_run(monkeypatch, "1", [236 * _GIB, (268 - 8 - 7) * _GIB])
     monkeypatch.setenv("HALO_SKIP_RECOMPUTE_PER_PASS", "1")
     monkeypatch.setenv("HALO_SKIP_REAL_PEAK_FILL", "1")
     policy.passes, policy._hooked = {0: 1, 1: 1, 2: 3, 3: 3}, {2, 3}

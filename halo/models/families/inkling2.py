@@ -11,9 +11,9 @@ import math
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch.utils.weak import WeakIdKeyDictionary
 import transformers.models.inkling2.modeling_inkling2 as inkling2_modeling
 import transformers.models.inkling2_loop.modeling_inkling2_loop as inkling2_loop_modeling
+from torch.utils.weak import WeakIdKeyDictionary
 
 from halo.env import env_flag
 from halo.kernels.fused_flag import fused_flag, uses_lean_copies
@@ -150,7 +150,8 @@ def _fuses_gate(hidden_states, message) -> bool:
     return fused_flag(message, hidden_states) and hidden_states.shape == message.shape
 
 
-def _message_gate_forward(self, hidden_states: torch.Tensor, message: torch.Tensor, front=None, tail: bool = False
+def _message_gate_forward(
+    self, hidden_states: torch.Tensor, message: torch.Tensor, front=None, tail: bool = False
 ) -> torch.Tensor:
     """Inkling-2-Mini's ``(1 - forget) * hidden + gain * message``. Upstream runs the two gate projections on fp32
     inputs against the weights it pins to fp32, which the run dtype casts. With ``front=(norm, dtype)`` (the layer's
@@ -304,7 +305,10 @@ def _relative_distance_forward(upstream):
 def _makes_skewed_logits(states: torch.Tensor, proj: torch.Tensor) -> bool:
     """The relative logits straight in the Triton attention's skewed layout, for a plain (not sharded) fixed ``proj`` and
     states of its dtype."""
-    from halo.kernels.relative_attention import skewed_logits_fit, skewed_logits_pay  # noqa: PLC0415 - Triton may be missing
+    from halo.kernels.relative_attention import (  # noqa: PLC0415 - Triton may be missing
+        skewed_logits_fit,
+        skewed_logits_pay,
+    )
 
     plain = type(states.detach()) is torch.Tensor and type(proj.detach()) is torch.Tensor
     return plain and fused_flag(states, proj) and skewed_logits_fit(states, proj) and skewed_logits_pay(states, proj)

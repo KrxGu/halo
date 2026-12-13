@@ -16,10 +16,9 @@ import os
 import subprocess
 import traceback
 
+import quack
 import torch
 import torch.nn.functional as F
-
-import quack
 from quack import gemm_interface, gemm_sm100
 from quack.gemm_config import GemmConfig
 
@@ -81,8 +80,15 @@ def _graph_ms(fn, reps: int, replays: int) -> float:
 
 def _quack_call(a, b, out, cu_seqlens, cfg):
     tile_m, tile_n, cluster_m, cluster_n, dynamic = cfg
-    fields = dict(tile_m=tile_m, tile_n=tile_n, cluster_m=cluster_m, cluster_n=cluster_n, pingpong=False,
-                  is_dynamic_persistent=dynamic, device_capacity=10)
+    fields = {
+        "tile_m": tile_m,
+        "tile_n": tile_n,
+        "cluster_m": cluster_m,
+        "cluster_n": cluster_n,
+        "pingpong": False,
+        "is_dynamic_persistent": dynamic,
+        "device_capacity": 10,
+    }
     accepted = inspect.signature(GemmConfig).parameters
     config = GemmConfig(**{k: v for k, v in fields.items() if k in accepted})
     return lambda: gemm_interface.gemm_tuned.fn(a, b, out, cu_seqlens_m=cu_seqlens, config=config)
@@ -98,8 +104,13 @@ def _describe_quack() -> None:
     print("gemm", inspect.signature(gemm_interface.gemm))
     print("gemm_tuned.fn", inspect.signature(gemm_interface.gemm_tuned.fn))
     print("GemmConfig", inspect.signature(GemmConfig))
-    print(subprocess.run(["grep", "-rn", "-i", "pdl", os.path.dirname(quack.__file__), "--include=*.py"],
-                         capture_output=True, text=True).stdout[:3000])
+    print(
+        subprocess.run(
+            ["grep", "-rn", "-i", "pdl", os.path.dirname(quack.__file__), "--include=*.py"],
+            capture_output=True,
+            text=True,
+        ).stdout[:3000]
+    )
 
 
 def main() -> None:
@@ -107,7 +118,9 @@ def main() -> None:
     parser.add_argument("--tokens", type=int, nargs="+", default=[1024, 2048, 4096, 8192, 49152])
     parser.add_argument("--reps", type=int, default=20)
     parser.add_argument("--replays", type=int, default=10)
-    parser.add_argument("--no-pdl", action="store_true", help="build QuACK's kernels without programmatic dependent launch")
+    parser.add_argument(
+        "--no-pdl", action="store_true", help="build QuACK's kernels without programmatic dependent launch"
+    )
     parser.add_argument("--out")
     args = parser.parse_args()
     if args.no_pdl:  # before any compile; run with QUACK_CACHE_ENABLED=0, as the cache key leaves use_pdl out
@@ -133,33 +146,58 @@ def main() -> None:
         cu_seqlens = torch.cat([torch.zeros(1, dtype=torch.int32, device="cuda"), offs])
         for name, (a, b) in _projections(rows, gate_up, down).items():
             ref = F.grouped_mm(a, b, offs=offs)
-            torch_ms = _graph_ms(lambda a=a, b=b: F.grouped_mm(a, b, offs=offs), args.reps, args.replays)
+            torch_ms = _graph_ms(lambda a=a, b=b, offs=offs: F.grouped_mm(a, b, offs=offs), args.reps, args.replays)
             print(f"{tokens:>6} {rows // EXPERTS:>5}r/e {name:<14} torch {torch_ms:8.4f} ms", flush=True)
             if uses_quack_grouped_mm(a, b, offs):
                 shipped = grouped_mm_quack(a, b, offs)
                 torch.cuda.synchronize()
-                shipped_ms = _graph_ms(lambda a=a, b=b: grouped_mm_quack(a, b, offs), args.reps, args.replays)
-                print(f"{'':>19} halo  {shipped_ms:8.4f} ms  {torch_ms / shipped_ms:5.2f}x  bit-equal "
-                      f"{torch.equal(shipped, ref)}", flush=True)
+                shipped_ms = _graph_ms(
+                    lambda a=a, b=b, offs=offs: grouped_mm_quack(a, b, offs), args.reps, args.replays
+                )
+                print(
+                    f"{'':>19} halo  {shipped_ms:8.4f} ms  {torch_ms / shipped_ms:5.2f}x  bit-equal "
+                    f"{torch.equal(shipped, ref)}",
+                    flush=True,
+                )
                 if args.out:
                     with open(args.out, "a") as handle:
-                        handle.write(json.dumps({"tokens": tokens, "gemm": name, "config": "halo", "torch_ms": torch_ms,
-                                                 "quack_ms": shipped_ms, "bit_equal": torch.equal(shipped, ref),
-                                                 "pdl": not args.no_pdl}) + "\n")
+                        handle.write(
+                            json.dumps(
+                                {
+                                    "tokens": tokens,
+                                    "gemm": name,
+                                    "config": "halo",
+                                    "torch_ms": torch_ms,
+                                    "quack_ms": shipped_ms,
+                                    "bit_equal": torch.equal(shipped, ref),
+                                    "pdl": not args.no_pdl,
+                                }
+                            )
+                            + "\n"
+                        )
             for cfg in CONFIGS:
                 if (name, cfg) in broken:
                     continue
                 out = torch.empty(rows, b.shape[-1], device="cuda", dtype=torch.bfloat16)
                 fn = _quack_call(a, b, out, cu_seqlens, cfg)
-                record = {"tokens": tokens, "rows_per_expert": rows // EXPERTS, "gemm": name, "config": list(cfg),
-                          "torch_ms": torch_ms, "pdl": not args.no_pdl}
+                record = {
+                    "tokens": tokens,
+                    "rows_per_expert": rows // EXPERTS,
+                    "gemm": name,
+                    "config": list(cfg),
+                    "torch_ms": torch_ms,
+                    "pdl": not args.no_pdl,
+                }
                 try:
                     fn()  # JIT compile outside timing
                     torch.cuda.synchronize()
                     record["max_abs"], record["max_rel"] = _diff(out, ref)
                     record["quack_ms"] = _graph_ms(fn, args.reps, args.replays)
-                    print(f"{'':>19} quack {cfg} {record['quack_ms']:8.4f} ms  {torch_ms / record['quack_ms']:5.2f}x"
-                          f"  abs {record['max_abs']:.2e} rel {record['max_rel']:.2e}", flush=True)
+                    print(
+                        f"{'':>19} quack {cfg} {record['quack_ms']:8.4f} ms  {torch_ms / record['quack_ms']:5.2f}x"
+                        f"  abs {record['max_abs']:.2e} rel {record['max_rel']:.2e}",
+                        flush=True,
+                    )
                 except Exception as error:  # noqa: BLE001 - one config failing must not end the session
                     broken.add((name, cfg))
                     record["error"] = repr(error)[:500]

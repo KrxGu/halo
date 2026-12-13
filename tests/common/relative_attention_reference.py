@@ -9,7 +9,7 @@ from contextlib import contextmanager
 import numpy as np
 import torch
 from peft import LoraConfig, get_peft_model
-from triton.runtime.interpreter import InterpretedFunction
+from triton.runtime.interpreter import InterpretedFunction, InterpreterBuilder, TensorHandle
 
 import halo.kernels.relative_attention as relative_attention
 from halo.models.attention.inkling2_relative_flex import (
@@ -200,8 +200,6 @@ def interpreted_unfilled_findings() -> list[str]:
 def fixed_order_dots():
     """The interpreter's ``tl.dot`` summing each entry over the shared dimension in one fixed order, as a GPU's
     matrix instructions do whatever the tile: numpy's matmul rounds an entry differently with the matrices' shapes."""
-    from triton.runtime.interpreter import InterpreterBuilder, TensorHandle
-
     original = InterpreterBuilder.create_dot
 
     def create_dot(self, a, b, d, input_precision, max_num_imprecise_acc):

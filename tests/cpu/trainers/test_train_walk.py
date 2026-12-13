@@ -6,8 +6,8 @@ import pytest
 import torch.nn as nn
 from peft import LoraConfig, get_peft_model
 
-from halo.models.families.inkling2 import apply_inkling2_patches
 import halo.trainers.train_walk as train_walk
+from halo.models.families.inkling2 import apply_inkling2_patches
 from halo.trainers.train_walk import TrainWalk
 from tests.common.tiny_models import TINY_MOE_FAMILIES, tiny_family_model
 

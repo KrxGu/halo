@@ -58,9 +58,7 @@ def grad_slots(*tensors: torch.Tensor | None) -> Iterator[None]:
     if not (uses_gate_grad_accum() and torch.is_grad_enabled()):
         yield
         return
-    slots = {
-        id(t): (t, GradSlot()) for t in tensors if t is not None and t.requires_grad and t.dtype == torch.float32
-    }
+    slots = {id(t): (t, GradSlot()) for t in tensors if t is not None and t.requires_grad and t.dtype == torch.float32}
     token = _SLOTS.set(slots)
     try:
         yield

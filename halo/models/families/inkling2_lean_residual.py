@@ -35,12 +35,18 @@ def uses_fused_layer_front() -> bool:
 def front_norm_params(norm: torch.nn.Module, x: torch.Tensor, tail: bool = False):
     """``(weight, eps)`` where the layer-front kernels may run ``norm`` on the fp32 state ``x``, else ``None``: the switch
     (the tail's ``HALO_FUSED_LAYER_TAIL_NORM`` with ``tail``, else the front's) is on, ``norm`` runs torch's rms norm with a frozen plain weight of ``x``'s width, and the kernels hold that width."""
-    if not (uses_fused_tail_norm() if tail else uses_fused_layer_front()) or x.dtype != torch.float32 or not hasattr(norm, "weight"):
+    if (
+        not (uses_fused_tail_norm() if tail else uses_fused_layer_front())
+        or x.dtype != torch.float32
+        or not hasattr(norm, "weight")
+    ):
         return None
     forward = norm.forward
     native = getattr(getattr(forward, "func", forward), "__name__", "") == "native_rms_norm_forward"
     weight = norm.weight
-    if not (native and getattr(norm, "native_rms_casting_mode", None) == "gemma" and getattr(norm, "with_scale", True)):
+    if not (
+        native and getattr(norm, "native_rms_casting_mode", None) == "gemma" and getattr(norm, "with_scale", True)
+    ):
         return None
     if weight.requires_grad or type(weight.detach()) is not torch.Tensor or weight.shape != x.shape[-1:]:
         return None
@@ -111,7 +117,9 @@ def _conv_sum(convolution, hidden_states, residual, dtype, conv_kwargs):
 def _layer_tail(self, block_residual, block_states, hidden_states, dtype, mlp_message, conv_kwargs):
     """Upstream's forward from the post-attention convolution on."""
     if self.is_block_boundary:
-        residual = hidden_states = _conv_sum(self.post_attention_convolution, hidden_states, None, torch.float32, conv_kwargs)
+        residual = hidden_states = _conv_sum(
+            self.post_attention_convolution, hidden_states, None, torch.float32, conv_kwargs
+        )
         block_states = torch.cat([block_states, block_residual.unsqueeze(-2)], dim=-2)
     else:
         residual = hidden_states = _conv_sum(
@@ -132,7 +140,14 @@ def _layer_tail(self, block_residual, block_states, hidden_states, dtype, mlp_me
 
 
 def _sliding_forward(
-    self, hidden_states, block_states, attention_mask=None, relative_distance=None, conv_mask=None, cache=None, **kwargs
+    self,
+    hidden_states,
+    block_states,
+    attention_mask=None,
+    relative_distance=None,
+    conv_mask=None,
+    cache=None,
+    **kwargs,
 ):
     dtype = hidden_states.dtype
     block_residual = hidden_states
@@ -151,7 +166,14 @@ def _sliding_forward(
 
 
 def _full_forward(
-    self, hidden_states, block_states, attention_mask=None, relative_distance=None, conv_mask=None, cache=None, **kwargs
+    self,
+    hidden_states,
+    block_states,
+    attention_mask=None,
+    relative_distance=None,
+    conv_mask=None,
+    cache=None,
+    **kwargs,
 ):
     dtype = hidden_states.dtype
     block_residual = hidden_states
@@ -266,7 +288,9 @@ def _full_loop_forward(
             else:
                 states = [
                     gate(state, message)
-                    for gate, state, message in zip(gates, states, (query_message, key_message, value_message), strict=True)
+                    for gate, state, message in zip(
+                        gates, states, (query_message, key_message, value_message), strict=True
+                    )
                 ]
     if attention_inputs is None:
         attention_inputs = [normed_copies(norm, state, dtype)[0] for norm, state in zip(norms, states, strict=True)]

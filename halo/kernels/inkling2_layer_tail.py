@@ -26,7 +26,7 @@ class _ConvSum(torch.autograd.Function):
             residual = residual.contiguous()
         ctx.save_for_backward(x, taps, positions)
         ctx.scale, ctx.res_dtype = scale, None if residual is None else residual.dtype
-        tokens, length, width, heads, block, has_dyn, has_pos = _launch_args(x, taps, None, positions)
+        tokens, length, width, _, block, _, has_pos = _launch_args(x, taps, None, positions)
         out = torch.empty(x.shape, device=x.device, dtype=dtype)
         _fwd_kernel[(triton.cdiv(width, block), triton.cdiv(tokens, _BT))](
             x, taps, taps, positions, out, x if residual is None else residual, tokens, length, width, taps.shape[0],
@@ -39,7 +39,7 @@ class _ConvSum(torch.autograd.Function):
     def backward(ctx, grad):
         x, taps, positions = ctx.saved_tensors
         grad = grad.contiguous()
-        tokens, length, width, heads, block, has_dyn, has_pos = _launch_args(x, taps, None, positions)
+        tokens, length, width, _, block, _, has_pos = _launch_args(x, taps, None, positions)
         k, stripes = taps.shape[0], triton.cdiv(tokens, _BT * _ITERS)
         write_g = ctx.res_dtype is not None and ctx.needs_input_grad[2]
         dx = torch.empty_like(x)
@@ -50,10 +50,7 @@ class _ConvSum(torch.autograd.Function):
             K=k, KP=triton.next_power_of_2(k), BT=_BT, BC=block, ITERS=_ITERS, HAS_DYN=False, HAS_POS=has_pos,
             WRITE_G=write_g,
         )  # fmt: skip
-        if uses_fewer_kernels() and not ctx.needs_input_grad[1]:
-            dtaps = None
-        else:
-            dtaps = dtaps[:, :k].sum(0)
+        dtaps = None if uses_fewer_kernels() and not ctx.needs_input_grad[1] else dtaps[:, :k].sum(0)
         return dx, dtaps, dg if write_g else None, None, None, None
 
 

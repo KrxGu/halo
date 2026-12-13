@@ -25,7 +25,11 @@ def _run(fused, x, w, a, b, dy, scaling):
     if fused:
         y = _FusedLoraLinear.apply(x, w, a, b, scaling)
     else:
-        y = torch.add(torch.nn.functional.linear(x, w), torch.nn.functional.linear(torch.nn.functional.linear(x, a), b), alpha=scaling)
+        y = torch.add(
+            torch.nn.functional.linear(x, w),
+            torch.nn.functional.linear(torch.nn.functional.linear(x, a), b),
+            alpha=scaling,
+        )
     y.backward(dy)
     return y, x.grad, a.grad, b.grad
 
@@ -39,14 +43,14 @@ def fused_fwd(request, monkeypatch):
 @pytest.mark.parametrize("scaling", [2.0, 0.75])
 def test_fused_matches_unfused_fp64(scaling):
     args = _inputs(torch.float64)
-    for want, got in zip(_run(False, *args, scaling), _run(True, *args, scaling)):
+    for want, got in zip(_run(False, *args, scaling), _run(True, *args, scaling), strict=False):
         torch.testing.assert_close(got, want, rtol=1e-12, atol=1e-12)
 
 
 def test_fused_matches_unfused_bf16():
     args = _inputs(torch.bfloat16)
     ref = _run(False, *(t.double() for t in args), 2.0)
-    for want, got, ref_t in zip(_run(False, *args, 2.0), _run(True, *args, 2.0), ref):
+    for want, got, ref_t in zip(_run(False, *args, 2.0), _run(True, *args, 2.0), ref, strict=False):
         assert got.dtype == torch.bfloat16
         # The fused sums round once, so they sit no farther from fp64 than the unfused ones, plus a bf16 ulp.
         scale = ref_t.abs().max()

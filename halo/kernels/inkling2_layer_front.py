@@ -207,7 +207,9 @@ class GateNormCast(torch.autograd.Function):
     def backward(ctx, grad):
         hidden_rows, message_rows, forget_rows, gain_rows, w, rstd = ctx.saved_tensors
         width = hidden_rows.shape[-1]
-        (dh, acc_h), (dm, acc_m) = (_slot_grad(s, t) for s, t in zip(ctx.slots, (hidden_rows, message_rows)))
+        (dh, acc_h), (dm, acc_m) = (
+            _slot_grad(s, t) for s, t in zip(ctx.slots, (hidden_rows, message_rows), strict=False)
+        )
         grads = [dh, dm] + [torch.empty(t.shape, device=t.device, dtype=t.dtype) for t in (forget_rows, gain_rows)]
         grad = grad.contiguous()
         _bwd_kernel[(hidden_rows.shape[0],)](

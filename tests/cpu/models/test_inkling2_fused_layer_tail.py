@@ -120,7 +120,9 @@ def model_findings(dtype_name: str) -> list[str]:
     if not off[1]:
         found.append("no gradients")
     if not ran_on.get("inkling2_residual_sum", 0) < ran_off.get("inkling2_residual_sum", 0):
-        found.append(f"residual-sum launches: {ran_off.get('inkling2_residual_sum')} off, {ran_on.get('inkling2_residual_sum')} on")
+        found.append(
+            f"residual-sum launches: {ran_off.get('inkling2_residual_sum')} off, {ran_on.get('inkling2_residual_sum')} on"
+        )
     return found
 
 

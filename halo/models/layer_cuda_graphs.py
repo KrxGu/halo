@@ -25,9 +25,13 @@ import torch.nn as nn
 from torch.utils._pytree import TreeSpec, tree_flatten, tree_map_only, tree_unflatten
 from transformers.modeling_layers import GradientCheckpointingLayer
 
-from halo.models.gradient_checkpointing import declares_non_reentrant, in_backward_pass, patch_layer_forward
 from halo.env import env_flag
-from halo.models.layer_graph_switches import auto_graphs, full_graphs, layer_cuda_graphs_enabled  # noqa: F401 (re-exported)
+from halo.models.gradient_checkpointing import declares_non_reentrant, in_backward_pass, patch_layer_forward
+from halo.models.layer_graph_switches import (  # noqa: F401 (re-exported)
+    auto_graphs,
+    full_graphs,
+    layer_cuda_graphs_enabled,
+)
 from halo.models.moe.balancing import BALANCING_BIASES_ATTR
 from halo.runtime.ranks import get_global_world_size
 

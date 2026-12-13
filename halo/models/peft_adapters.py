@@ -344,7 +344,10 @@ def _scaled_add_forward(self: Linear, x: torch.Tensor, *args, **kwargs) -> torch
     if uses_fused_lora() and not args and not kwargs and _fusable_lora(self, x, active):
         adapter = active[0]
         return _FusedLoraLinear.apply(
-            x, self.get_base_layer().weight, self.lora_A[adapter].weight, self.lora_B[adapter].weight,
+            x,
+            self.get_base_layer().weight,
+            self.lora_A[adapter].weight,
+            self.lora_B[adapter].weight,
             self.scaling[adapter],
         )
     kwargs.pop("adapter_names", None)

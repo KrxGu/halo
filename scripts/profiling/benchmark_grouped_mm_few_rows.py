@@ -97,12 +97,12 @@ def main() -> None:
         for name, (a, b) in _projections(rows).items():
             reference = _fp32_reference(a, b, offs)
             stock = F.grouped_mm(a, b, offs=offs)
-            stock_ms = _time_ms(lambda a=a, b=b: F.grouped_mm(a, b, offs=offs), args.iters)
+            stock_ms = _time_ms(lambda a=a, b=b, offs=offs: F.grouped_mm(a, b, offs=offs), args.iters)
             picked = pick_config(rows, EXPERTS)
             configs = [picked, *(c for c in SWEEP if c != picked)] if args.sweep else [picked]
             for cfg in configs:
                 out = grouped_mm_few_rows(a, b, offs, cfg)
-                ms = _time_ms(lambda a=a, b=b, cfg=cfg: grouped_mm_few_rows(a, b, offs, cfg), args.iters)
+                ms = _time_ms(lambda a=a, b=b, cfg=cfg, offs=offs: grouped_mm_few_rows(a, b, offs, cfg), args.iters)
                 record = {
                     "tokens": tokens,
                     "gemm": name,
