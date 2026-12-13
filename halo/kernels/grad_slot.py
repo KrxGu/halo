@@ -1,4 +1,4 @@
-"""Gradient slots (``HALO_GATE_GRAD_ACCUM``, off by default): an fp32 tensor whose every consumer is a Halo Function
+"""Gradient slots (``HALO_GATE_GRAD_ACCUM``, on by default): an fp32 tensor whose every consumer is a Halo Function
 that takes a slot gets its gradient summed inside those Functions' backward kernels, not by autograd's input buffer.
 
 Autograd sums a tensor's gradients in its input buffer as its consumers' backward nodes run: the first is stored, each

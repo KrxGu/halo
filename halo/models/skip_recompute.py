@@ -11,7 +11,7 @@ a B300), so the room a real step leaves is spent on more layers, smallest first,
 (8 GiB by default, against the first plan's 16), is filled; a re-planned step that still runs out of memory is redone fully checkpointed and the plan rolls back to the last one
 a step ran under, rather than turning the policy off.
 
-``HALO_SKIP_RECOMPUTE_PER_PASS`` (off by default) plans a looped layer per pass: each of its calls in a forward is a
+``HALO_SKIP_RECOMPUTE_PER_PASS`` (on by default) plans a looped layer per pass: each of its calls in a forward is a
 unit of its own, sized by that call's recompute, so the room too small for a whole looped layer's sets still takes some
 of its passes. A forward hook on each looped layer sets its checkpoint flag for its next pass, so a pass left unchecked
 takes the unchecked layer's path; a layer with every pass unchecked is unchecked whole."""
