@@ -11,7 +11,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Reference row (optimization tracks): inkling2-mini-sft-lora-1gpu
 - Best-use tracks: none
 - Team lead: @KrxGu
-- Branch of the public fork that holds the final code: submit/final (pushed Dec 14, 2026, after the cutoff; the measured result predates it)
+- Branch of the public fork that holds the final code: submit/final (pushed Dec 14, 2026, under the organizers' allowance; all code was committed before the cutoff, last code commit cd825856)
 
 ## What changed and why
 
