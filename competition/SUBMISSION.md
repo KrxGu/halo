@@ -11,7 +11,7 @@ update this file in the same commit as the manifest, and state no number here th
 - Reference row (optimization tracks): inkling2-mini-sft-lora-1gpu
 - Best-use tracks: none
 - Team lead: @KrxGu
-- Branch of the public fork that holds the final code: TODO (humans)
+- Branch of the public fork that holds the final code: submit/final (pushed Dec 14, 2026, after the cutoff; the measured result predates it)
 
 ## What changed and why
 
@@ -78,7 +78,7 @@ All of these except the crates come from the Halo 1.3.0 image. The kernels, the 
 
 - **Step time:** measured only on this row on a B300. The skipped recompute, kept attention and layer graphs act only on one process. The v2 attention and QuACK need sm_100 or sm_103, bf16 and head dim 128, with v1 Triton kernels and torch's grouped GEMM elsewhere. Batch-1 memory rises up to about 1.8x. Not tested on other GPUs or other Inkling-2 sizes.
 - **Tokenization:** text mode only, and the fused path only on the shapes it can prove id-exact. Otherwise the batched map runs.
-- **Trajectories:** TODO (humans).
+- **Trajectories:** not attached.
 
 ## Acknowledgment
 
